@@ -34,7 +34,8 @@ public enum DevModeError
     CertificateMismatch,
     /// <summary>Samsung: TV imza sertifikasını reddetti (internet, saat ya da sertifika).</summary>
     CertificateRejected,
-    /// <summary>Samsung: TV'nin saati geride; sertifika ona göre henüz geçerli değil.</summary>
+    /// <summary>TV'nin saati geride. Samsung: sertifika ona göre henüz geçerli değil. LG: TV paketi "ipk verified failed"
+    /// (errorCode -5) ile reddetti; paketteki dosya tarihleri TV'ye göre gelecekte.</summary>
     TvClockWrong,
     /// <summary>Samsung: TV, silinmiş eski kopyanın kaydı yüzünden uygulamayı kabul etmiyor ([118, -22]).</summary>
     PackageBlocked,
@@ -248,11 +249,68 @@ public sealed class DevModeInstaller(IRemoteShell shell, TimeSpan? pollInterval 
         "i=0; while [ -f " + AppInfoPath + " ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done";
 
     /// <summary>
+    /// TV'de açık com.couchsubs.tv'yi kapatır (ares-launch --close'un luna çağrısı) ve webOS'un süreci bırakması için kısa
+    /// bekler. beta.89 (LG): 0.9.81'den 0.9.84'e güncellenen TV'de appinfo.json 0.9.84 diyordu, açık uygulama ise 0.9.81'in
+    /// kodunu çalıştırmayı sürdürüyordu: kurulumdan sonra uygulama kapatılmıyordu, açma komutu açık uygulamayı yalnız öne
+    /// getiriyor (webOSRelaunch), sayfa diskten yeniden okunmuyordu. Mac, iPhone ve Android'deki komutla aynı.
+    /// </summary>
+    public const string CloseCommand =
+        "/usr/bin/luna-send-pub -n 1 'luna://com.webos.applicationManager/closeByAppId' '{\"id\":\"com.couchsubs.tv\"}'; sleep 2";
+
+    /// <summary>Uygulamayı kapatır; açık değilse ya da TV reddederse kurulum yine başarılıdır. TV'nin yanıtını döner.</summary>
+    public async Task<string> CloseAppAsync()
+    {
+        try { return (await SshAsync(CloseCommand)).Output.Trim(); }
+        catch (Exception error) when (error is not OperationCanceledException) { return error.Message; }
+    }
+
+    /// <summary>
     /// Paketi TV'ye yükler ve ares-install'un yaptığı gibi kurar: kurulum aboneliği TV "installed" ya da hata diyene kadar
     /// açık kalır, paket ancak bundan sonra silinir. Eskiden <c>luna-send -n 1</c> ilk yanıttan sonra çıkıyordu; abonelik
     /// kapanınca bazı webOS sürümleri kurulumu yarıda bırakıyor, biz de sürüm görünmeyince "boş alan" hatası veriyorduk.
     /// </summary>
-    public async Task InstallAsync(string package, string version)
+    /// <remarks>Full HD webOS 3.x TV'ye (#1098) paket 1280x720 çözünürlükle gider (<see cref="LgHdPackage"/>).</remarks>
+    /// <returns>TV'nin ekran bilgisi ve seçilen çözünürlük (günlük için).</returns>
+    public async Task<string> InstallAsync(string package, string version)
+    {
+        string reply;
+        try { reply = (await SshAsync(LgHdPackage.SystemInfoCommand)).Output; }
+        catch (DevModeException) { reply = ""; }
+        var screen = LgHdPackage.ScreenOf(reply);
+        var note = $"LG paketi: {screen.Summary}";
+        string? staged = null;
+        try
+        {
+            if (screen.Hd)
+            {
+                if (LgHdPackage.Adapt(await File.ReadAllBytesAsync(package)) is { } adapted)
+                {
+                    staged = Path.Combine(Path.GetTempPath(), $"couchsubs-lg-hd-{Guid.NewGuid():N}");
+                    Directory.CreateDirectory(staged);
+                    var file = Path.Combine(staged, Path.GetFileName(package));
+                    await File.WriteAllBytesAsync(file, adapted);
+                    package = file;
+                }
+                else
+                {
+                    note += " (paket uyarlanamadı, 1920x1080 kuruluyor)";
+                }
+            }
+            await UploadAndInstallAsync(package, version);
+            return note;
+        }
+        finally
+        {
+            if (staged is not null)
+            {
+                try { Directory.Delete(staged, recursive: true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
+
+    private async Task UploadAndInstallAsync(string package, string version)
     {
         var remote = RemotePackage(package);
         // Önceki denemelerden kalan paketler TV'de yer kaplamasın.
@@ -271,9 +329,19 @@ public sealed class DevModeInstaller(IRemoteShell shell, TimeSpan? pollInterval 
         var outcome = ParseInstallReplies(response.Output);
         if (outcome.Failed)
         {
+            var reason = string.IsNullOrWhiteSpace(outcome.Reason) ? $"kurulum başarısız: {Short(response.Output)}" : outcome.Reason;
+            // "ipk verified failed" (-5): TV'nin saati okunur; çok gerideyse kullanıcıya saati düzeltmesi söylenir.
+            if (IsPackageVerifyFailure(reason))
+            {
+                string? clock;
+                try { clock = (await SshAsync(ClockCommand)).Output; }
+                catch (DevModeException) { clock = null; }
+                await RemoveAsync(remote);
+                var (clockWrong, detail) = VerifyFailureDetail(reason, clock, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                throw new DevModeException(clockWrong ? DevModeError.TvClockWrong : DevModeError.InstallFailed, detail);
+            }
             await RemoveAsync(remote);
-            throw Failure(string.IsNullOrWhiteSpace(outcome.Reason) ? $"kurulum başarısız: {Short(response.Output)}" : outcome.Reason,
-                response.Output);
+            throw Failure(reason, response.Output);
         }
 
         // TV "installed" dese de (ya da sonucu okunamadıysa) sürüm appinfo.json'dan doğrulanır.
@@ -284,6 +352,8 @@ public sealed class DevModeInstaller(IRemoteShell shell, TimeSpan? pollInterval 
             if (await InstalledVersionAsync() == version)
             {
                 await RemoveAsync(remote);
+                // Açık (eski) uygulama kapatılır; sonra açılan uygulama yeni sürümü diskten yükler (bkz. CloseCommand).
+                await CloseAppAsync();
                 return;
             }
             if (timer.Elapsed >= limit) break;
@@ -358,6 +428,33 @@ public sealed class DevModeInstaller(IRemoteShell shell, TimeSpan? pollInterval 
         }
         return new(false, false, null);
     }
+
+    /// <summary>
+    /// TV'nin saati (UTC, saniye). webOS'un kurulum servisi paketi GNU tar ile açar ve tar'ın her uyarısını hata sayar:
+    /// paketteki dosya tarihleri TV'nin saatine göre gelecekteyse kurulum "ipk verified failed" (errorCode -5) ile
+    /// reddedilir (LG OLED CX/webOS 5'te ağ saati alınamayınca saat 2020-01-01'e döner). Paket artık tarihleri 2010'a
+    /// çekilmiş gelir (scripts/normalize-ipk.py); TV'nin saati yine de günlüğe yazılır ve çok gerideyse kullanıcıya
+    /// saati düzeltmesi söylenir. Mac, iPhone ve Android'deki komut, eşik ve ayrıntı metniyle aynı.
+    /// </summary>
+    public const string ClockCommand = "date +%s";
+    /// <summary>TV bu kadar saniyeden fazla geride ise sebep saattir.</summary>
+    public const long MaxClockLag = 600;
+
+    /// <summary>TV paketi doğrulayamadı mı ("ipk verified failed", errorCode -5)?</summary>
+    public static bool IsPackageVerifyFailure(string text) => Regex.IsMatch(text, @"verif|errorCode -5\b", RegexOptions.IgnoreCase);
+
+    /// <summary>-5 hatasının ayrıntısı: TV'nin sebebi ve iki saat; saat çok gerideyse <c>ClockWrong</c>.</summary>
+    public static (bool ClockWrong, string Detail) VerifyFailureDetail(string reason, string? tvClock, long nowSeconds)
+    {
+        if (!long.TryParse(tvClock?.Trim(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var tv))
+            return (false, $"{reason}; TV saati okunamadı");
+        var lag = nowSeconds - tv;
+        var side = lag >= 0 ? $"{lag} sn geride" : $"{-lag} sn ileride";
+        return (lag > MaxClockLag, $"{reason}; TV saati {Utc(tv)} UTC, bu cihaz {Utc(nowSeconds)} UTC (TV {side})");
+    }
+
+    private static string Utc(long seconds) =>
+        DateTimeOffset.FromUnixTimeSeconds(seconds).UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>TV ya da kabuk yer kalmadığını mı söylüyor?</summary>
     public static bool IsStorageProblem(string text) => Regex.IsMatch(text,

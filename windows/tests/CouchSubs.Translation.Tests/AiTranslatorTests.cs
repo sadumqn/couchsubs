@@ -1279,6 +1279,30 @@ public class AiTranslatorTests
         Assert.Equal(new AiTestResult(OnlineKeyState.Valid, "KRATOS: [tr] We go now. [tr] Stay close, boy."), result);
     }
 
+    /// <summary>
+    /// Yapıştırırken araya giren görünmez karakterler (BOM, sıfır genişlikli boşluk, satır sonu, bölünmez boşluk, araya
+    /// giren boşluk, yumuşak tire) her yerden silinip gönderilir; geriye görünür ASCII dışında karakter kalırsa istek hiç
+    /// gönderilmez (Mac/iPhone ve Android ile aynı kural).
+    /// </summary>
+    [Fact]
+    public async Task TestCleansInvisibleCharactersFromKey()
+    {
+        const string key = "AIzaSyFAKE-test_key_0123456789abcdefghij";
+        string[] pasted = ["﻿" + key + "\n", key[..20] + "​" + key[20..], key[..10] + " " + key[10..],
+                           key[..10] + "\n" + key[10..], " " + key + "‎", key[..5] + "­" + key[5..]];
+        foreach (var typed in pasted)
+        {
+            var fake = new FakeAi();
+            Assert.Equal(OnlineKeyState.Valid, (await AiTranslator.TestAsync(AiProvider.Gemini, typed, null, new HttpClient(fake))).State);
+            Assert.Equal(key, fake.Requests[0].Request.Headers.GetValues("x-goog-api-key").Single());
+        }
+
+        var unused = new FakeAi();
+        Assert.Equal(OnlineKeyState.Invalid, (await AiTranslator.TestAsync(AiProvider.Gemini, key.Replace('a', 'á'), null, new HttpClient(unused))).State);
+        Assert.Equal(OnlineKeyState.Invalid, (await AiTranslator.TestAsync(AiProvider.Gemini, "​ \n", null, new HttpClient(unused))).State);
+        Assert.Empty(unused.Requests);
+    }
+
     /// <summary>Anahtar hiçbir hata metninde ya da durumda görünmez.</summary>
     [Fact]
     public async Task KeyNeverAppearsInErrors()
@@ -1448,5 +1472,27 @@ public class AiTranslatorTests
     {
         public Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default) =>
             throw new TranslatorException(TranslatorStatus.EngineFailed);
+    }
+
+    /// <summary>Ekran çevirisi isteğinde yazı başına karakter bütçesi; küfür yumuşatılmaz (Mac ve Android ile aynı).</summary>
+    [Fact]
+    public void ScreenRequestCarriesCharacterBudget()
+    {
+        Assert.Equal([4, 18, 29], AiRequest.ScreenLimits(["MAP", "SET DESTINATION", "Keep an eye on the party."]));
+        var message = AiRequest.UserMessage(["MAP", "SET DESTINATION"], [], limits: [4, 18]);
+        Assert.Contains(AiRequest.LimitsNote + "\n[4,18]", message);
+        Assert.Contains("never censor or soften profanity", AiRequest.LimitsNote);
+        Assert.DoesNotContain(AiRequest.LimitsNote, AiRequest.UserMessage(["MAP"], []));
+    }
+
+    /// <summary>Ekran çevirisinin günlüğe düşen sorunları (Mac DropLogTests.testScreenIssue, Android DropLogTest aynı).</summary>
+    [Fact]
+    public void ScreenIssueNamesEmptyEchoedAndOverLimitTranslations()
+    {
+        Assert.Null(AiRequest.ScreenIssue("Open map", "Haritayı aç", 12));
+        Assert.Equal("motor boş çeviri döndü", AiRequest.ScreenIssue("Open map", " ", 10));
+        Assert.Equal("çeviri aslıyla aynı döndü, İngilizce kaldı", AiRequest.ScreenIssue("Open map", "open map", 10));
+        Assert.Null(AiRequest.ScreenIssue("42", "42", 4));
+        Assert.Equal("%115 sınırını aştı (17/10)", AiRequest.ScreenIssue("Open map", "Haritayı şimdi aç", 10));
     }
 }

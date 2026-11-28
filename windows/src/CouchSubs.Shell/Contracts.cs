@@ -253,7 +253,7 @@ public enum RemotePlayApp { Automatic, Sony, Chiaki }
 /// <summary>
 /// "Ekran yazılarını otomatik çevir" bir kerelik göçü (Mac/iPhone AutoScreenTextMigration, Android aynı kural):
 /// işareti olmayan ayar dosyasında ayar kapatılır ve işaret konur. Ayar açıksa (beta.63 varsayılanı) kullanıcıya bir
-/// kez "deneysel; Ayarlar'dan açabilirsiniz" bilgisi gösterilir.
+/// kez "kapatıldı; Ayarlar › Gelişmiş › Ekran yazıları'ndan açabilirsiniz" bilgisi gösterilir.
 /// </summary>
 public static class AutoScreenTextMigration
 {
@@ -263,17 +263,48 @@ public static class AutoScreenTextMigration
 }
 
 /// <summary>
-/// "Bilinen oyunlarda hazır alanları kullan" ve "GTA 6 telefonunu otomatik çevir" bir kerelik göçü (Mac/iPhone
-/// migratingScreenTextExtras, Android aynı kural); <see cref="AutoScreenTextMigration"/>'dan sonra uygulanır. Hazır alanlar
-/// beta.63–68'de varsayılan açık geliyordu ve otomatik ekran yazısı kapalıyken de GTA 6'da menüyü ve bildirimleri
-/// çeviriyordu. İşaret yoksa: otomatik ekran yazısı kapalıysa ikisi de kapatılır; kullanıcı onu açmışsa dokunulmaz. Sonra
-/// işaret konur; kullanıcı ikisini bilerek yeniden açabilir.
+/// "Bilinen oyunlarda hazır alanları kullan" bir kerelik göçü (Mac/iPhone migratingScreenTextExtras, Android aynı kural);
+/// <see cref="AutoScreenTextMigration"/>'dan sonra uygulanır. Hazır alanlar beta.63–68'de varsayılan açık geliyordu ve
+/// otomatik ekran yazısı kapalıyken de GTA 6'da menüyü ve bildirimleri çeviriyordu. İşaret yoksa: otomatik ekran yazısı
+/// kapalıysa hazır alanlar kapatılır; kullanıcı onu açmışsa dokunulmaz. Sonra işaret konur. GTA 6 telefonuna artık
+/// dokunulmaz (<see cref="GamePhoneMigration"/>): bu göç telefonu da kapatıyordu, telefon hiç okunmuyordu (#1202).
 /// </summary>
 public static class ScreenTextExtrasMigration
 {
     public static UserSettings Apply(UserSettings settings) => settings.ScreenTextExtrasReset ? settings
         : settings.AutoScreenText ? settings with { ScreenTextExtrasReset = true }
-        : settings with { GameAreaPresets = false, AutoReadGamePhone = false, ScreenTextExtrasReset = true };
+        : settings with { GameAreaPresets = false, ScreenTextExtrasReset = true };
+}
+
+/// <summary>
+/// "GTA 6 telefonunu otomatik çevir" bir kerelik açılışı (Mac/iPhone migratingGamePhone, Android aynı kural);
+/// <see cref="ScreenTextExtrasMigration"/>'dan sonra uygulanır. Eski göç otomatik ekran yazısı kapalıyken telefonu da
+/// kapatıyordu; GTA 6 oyuncularının telefonu hiç çevrilmiyordu (GitHub #1202, #1197, #1193, #1170). İşaret yoksa telefon
+/// açılır, işaret konur; kullanıcı sonra bilerek kapatabilir. Telefon izleyicisi yalnız GTA 6 seçiliyken çalışır.
+/// </summary>
+public static class GamePhoneMigration
+{
+    public static UserSettings Apply(UserSettings settings) => settings.GamePhoneReenabled ? settings
+        : settings with { TranslatesGamePhone = true, GamePhoneReenabled = true };
+}
+
+/// <summary>
+/// Eski iki telefon anahtarı ("GTA 6 telefonunu otomatik çevir" ve otomatik ekran yazısında "Telefon" türü) tek
+/// "GTA 6 Telefonunu Çevir"de birleşir (Mac/iPhone mergingGamePhoneSwitches, Android aynı kural). İkisi farklıysa telefonun o
+/// an gerçekten okunup okunmadığı (<see cref="UserSettings.ReadsGamePhone"/>) ikisine de yazılır; kullanıcının açık seçimi
+/// korunur. Her açılışta güvenle uygulanır; kayıt anahtarları değişmez.
+/// </summary>
+public static class GamePhoneSwitchMerge
+{
+    public static UserSettings Apply(UserSettings settings) => settings.AutoReadGamePhone == settings.ScreenTextPhone ? settings
+        : settings with { TranslatesGamePhone = settings.ReadsGamePhone };
+}
+
+/// <summary>"oturum başladı" günlük satırının ekran yazısı kısmı (Mac/iPhone SubtitleLog.areaSummary'nin sonu).</summary>
+public static class SessionSummary
+{
+    public static string ScreenText(UserSettings settings) =>
+        $"otomatik ekran yazısı: {(settings.AutoScreenText ? "açık" : "kapalı")}, telefon: {(settings.ReadsGamePhone ? "açık" : "kapalı")}";
 }
 
 public sealed record UserSettings
@@ -316,8 +347,11 @@ public sealed record UserSettings
     public int CpuTranslationThreads { get; init; } = CpuThreadOptions.Default;
     /// <summary>Değişmeyen altyazı bölgesinde tam OCR okumasını en fazla iki kare yeniden kullan.</summary>
     public bool FastSubtitleDetection { get; init; }
-    /// <summary>GTA 6'da ekrandaki telefon açılınca yazılarını otomatik çevirir (deneysel).</summary>
-    public bool AutoReadGamePhone { get; init; }
+    /// <summary>
+    /// GTA 6'da ekrandaki telefon açılınca yazılarını otomatik çevirir. Varsayılan açık (yalnız GTA 6 seçiliyken çalışır;
+    /// kapalı gelince telefon hiç çevrilmiyordu, #1202).
+    /// </summary>
+    public bool AutoReadGamePhone { get; init; } = true;
     /// <summary>
     /// "GTA 6 Telefon Mesajları": açıkken (Yanda Panel, varsayılan) telefonun mesajları telefonun yanındaki sohbet panelinde
     /// (karşı taraf solda, oyuncu sağda), kapalıyken (Balonların Üstünde) her mesajın çevirisi kendi balonunun üstünde
@@ -330,7 +364,7 @@ public sealed record UserSettings
     public bool PhoneChatCard { get => PhoneMessagesPanel; init => PhoneMessagesPanel = value; }
     /// <summary>
     /// Ekran yazıları kendiliğinden bulunup yerinde çevrilir (görev, yardım, mesaj; bütün oyunlarda, bkz.
-    /// <see cref="ScreenTextDetector"/>). Altyazı alanı Tam ekranken çalışmaz. Deneysel: varsayılan kapalı (beta.63'te açık
+    /// <see cref="ScreenTextDetector"/>). Altyazı alanı Tam ekranken çalışmaz. Varsayılan kapalı (beta.63'te açık
     /// geliyordu; oyun dünyasındaki poster ve plakaları da çeviriyordu). Kullanıcı Ayarlar'dan açar.
     /// </summary>
     public bool AutoScreenText { get; init; }
@@ -344,6 +378,8 @@ public sealed record UserSettings
     /// yoktur (false).
     /// </summary>
     public bool ScreenTextExtrasReset { get; init; }
+    /// <summary>GTA 6 telefonu bir kerelik açıldı (<see cref="GamePhoneMigration"/>). Eski dosyalarda yoktur (false).</summary>
+    public bool GamePhoneReenabled { get; init; }
     /// <summary>
     /// Otomatik ekran yazısında hangi türler çevrilir (bkz. <see cref="ScreenTextKind"/>); yalnız <see cref="AutoScreenText"/>
     /// açıkken geçerli. Eski ayar dosyalarında yoktur; varsayılanla gelir: telefon, görev, yardım/eylemler açık; menüler ve
@@ -354,6 +390,12 @@ public sealed record UserSettings
     public bool ScreenTextHelp { get; init; } = true;
     public bool ScreenTextMenus { get; init; }
     public bool ScreenTextOther { get; init; }
+    /// <summary>
+    /// "Menülerde Türkçeyi yanına yaz" (varsayılan kapalı): kapalıyken menü, görev kutusu, kart ve istem Türkçesi özgün
+    /// yazının kendi dikdörtgenine, o kutunun ölçülen zemin renginde örtülerek çizilir (RegionWatcher.WritesBeside). Eski
+    /// ayar dosyalarında yoktur (kapalı). Mac/iPhone (screenTextBeside) ve Android aynı.
+    /// </summary>
+    public bool ScreenTextBeside { get; init; }
 
     /// <summary>
     /// Bu tür ekran yazısı çevrilir mi. "Ekran yazılarını otomatik çevir" kapalıyken türler uygulanmaz (hazır alanlar ve
@@ -374,6 +416,20 @@ public sealed record UserSettings
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool ReadsGamePhone => AutoReadGamePhone || (AutoScreenText && ScreenTextPhone);
+    /// <summary>
+    /// Ayarlardaki tek "GTA 6 Telefonunu Çevir" anahtarı (dört platformda aynı): iki eski alan birlikte yazılır, kayıt
+    /// anahtarları değişmez. Okunan değer <see cref="ReadsGamePhone"/>'dur (iki alan eşitken onların değeri).
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool TranslatesGamePhone
+    {
+        get => ReadsGamePhone;
+        init
+        {
+            AutoReadGamePhone = value;
+            ScreenTextPhone = value;
+        }
+    }
     /// <summary>
     /// "Ekran yazılarını altyazıdan ayır": ek alan ve otomatik ekran yazısı kutuları özgün rengini ve zeminini korur,
     /// altyazı kutusuna benzemez (zemin yoksa zeminsiz, koyu gölgeli). Eski ayar dosyalarında yoktur; açık başlar.
@@ -757,6 +813,8 @@ public interface IKeeper
     void Start(TimeSpan interval);
     void Stop();
     void Reconnect();
+    /// <summary>LG: uygulama kapatıldı (kurulumdan sonra); bağlı görünse de bir kez açılır (TvKeeper.ReopenApp).</summary>
+    void ReopenApp() => Reconnect();
 }
 
 public enum GameConsoleKind { PlayStation, Xbox }
@@ -824,6 +882,9 @@ public interface IAppServices
     IReadOnlyList<WindowCaptureTarget> CaptureWindows() => [];
     /// <summary>Seçilen Remote Play uygulaması (PS Remote Play ya da chiaki-ng) bu bilgisayarda kurulu mu.</summary>
     bool RemotePlayInstalled(RemotePlayApp app) => true;
+    /// <summary>Bu bilgisayarda açık olan Remote Play uygulamasının adı (PS Remote Play ya da chiaki-ng); yoksa null. Yalnız
+    /// günlük için sorulur: CouchSubs o uygulamaya dokunmaz.</summary>
+    string? RunningRemotePlayApp() => null;
     /// <param name="appConnected">TV uygulaması bilgisayara bağlı mı (Samsung'da bağlıyken TV'ye dokunulmaz).</param>
     /// <param name="onMoved">TV ağda yeni bir adreste bulununca çağrılır.</param>
     /// <param name="onKey">TV bağlantıda yeni jeton verdi (Samsung); saklanır.</param>
@@ -851,6 +912,8 @@ public interface IAppServices
     /// önce kaldırılır. Üç markada da (bu ve aşağıdaki iki yük) onay yoksa hiçbir şey silinmez, ForeignApp fırlatılır.
     /// </summary>
     Task InstallTvAppAsync(string host, string devKey, bool replaceForeign) => InstallTvAppAsync(host, devKey);
+    /// <summary>LG: TV'de açık CouchSubs'ı kapatır (eski sürümde çalışıyorsa; kurulum bunu kendisi de yapar).</summary>
+    Task CloseTvAppAsync(string host, string devKey) => Task.CompletedTask;
     /// <summary>LG geliştirici modunun süresini baştan başlatır; kalan saati döner (bilinmiyorsa null).</summary>
     Task<int?> RenewDevSessionAsync(string host, string devKey);
     /// <summary>Samsung ve Android TV için uygulamayla gelen paket (geliştirici derlemesinde olmayabilir).</summary>
@@ -938,14 +1001,13 @@ public interface IAppServices
     GamePackLibrary? GamePacks => null;
     /// <summary>Satırın paketteki Türkçesi: konuşmacı etiketi, satır ve cümle parçalarıyla (CouchSubs.Translation.PackLookup).</summary>
     PackMatch? FindInPacks(string text) => null;
-    /// <summary>Çok satırlı okumanın yalnız bir satırı pakette yoksa satır satır sonuç (CouchSubs.Translation.PackLookup.MatchPartial).</summary>
-    PackPartial? FindPartialInPacks(string text) => null;
     /// <summary>Ortak havuz; testlerde null (hiçbir şey gönderilmez).</summary>
     LinePool? Pool => null;
     /// <summary>Kullanım verisi (GA4 Measurement Protocol); derlemede kimlik yoksa ve testlerde null (hiçbir şey gönderilmez).</summary>
     UsageStats? Usage => null;
-    /// <summary>PS5'te o an çalışan oyun (yalnız bağlı PS5'e keşif sorusu); bilinmiyorsa ve testlerde null.</summary>
-    Task<RunningGame?> RunningGameAsync(string host) => Task.FromResult<RunningGame?>(null);
+    /// <summary>PS5'te o an çalışan oyun (kayıtlı PS5'e keşif sorusu; adresi değiştiyse ağda kimliğiyle aranır ve kayıt
+    /// <see cref="ConsoleFinder.Changed"/> ile güncellenir); bilinmiyorsa ve testlerde null.</summary>
+    Task<RunningGame?> RunningGameAsync(ConsoleFinder finder) => Task.FromResult<RunningGame?>(null);
     /// <summary>Paket sunucusundan yeni paketler; adres yapılandırılmadıysa ve testlerde null.</summary>
     PackUpdater? PackUpdates => null;
     /// <summary>Altyazı geçmişinin dosyası (%LOCALAPPDATA%\CouchSubs\history.json); testlerde null (diske yazılmaz).</summary>

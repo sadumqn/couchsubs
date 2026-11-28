@@ -91,7 +91,7 @@ struct TVAppCard: View {
                 }
             case .failed(let error, let reason):
                 Card(title: "CouchSubs TV app") {
-                    ErrorText(error: Self.message(for: error, brand: brand, reason: reason))
+                    ErrorText(error: Self.message(for: error, brand: brand, reason: reason, address: model.computerAddress))
                     // TV bu Mac'i kabul etmediyse Host PC IP'ye yazılacak adres de görünür (#343).
                     if brand == .samsung, error == .unreachable {
                         HintText(text: "This computer's address (Host PC IP): \(model.computerAddress ?? "?")")
@@ -261,11 +261,19 @@ struct TVAppCard: View {
     /// `reason`: TV'nin verdiği sebep; varsa mesajın altına eklenir. Samsung'da ayrıntı (TV'nin kurulum çıktısı,
     /// Samsung'un yanıtı) da yazılır: hiçbir hata genel mesajda kalmasın. Gönderilecek günlük dosyası üç markada da
     /// yazılır (önceden yalnız Samsung'da).
-    static func message(for error: DevModeError, brand: TVBrand, reason: String?) -> String {
+    /// `address`: TV'nin göreceği bu Mac'in adresi; Samsung "TV kabul etmedi" hatasındaki adım satırına yazılır.
+    static func message(for error: DevModeError, brand: TVBrand, reason: String?, address: String? = nil) -> String {
         // Soru penceresinin metni; "Vazgeç"ten sonra kartta da bu kalır ("Yeniden dene" yine sorar).
         if error == .foreignApp { return message(for: error, brand: brand) }
         var text = message(for: error, brand: brand, hasReason: reason != nil)
         let samsung = brand == .samsung
+        // LG "ipk verified failed" (-5): saat yerindeyse de ne yapılacağı söylenir (iPhone, Windows, Android aynı).
+        if brand == .lg, error == .installFailed, let reason, DevModeInstaller.isPackageVerifyFailure(reason) {
+            text = String(localized: "The TV could not verify the TV app package (ipk verified failed). Check that the TV's date and time are right (Settings › General › System › Time & Timer), unplug the TV for 30 seconds, plug it back in and try again. If it fails again, send us the reason below.")
+        }
+        // Kurulum bağlantısı reddedildi ("IP hatası", #1158): menü, iki ayar ve bu cihazın adresi tek satırda (iPhone,
+        // Windows ve Android ile aynı).
+        if samsung, error == .unreachable { text += "\n\n" + hostPcSteps(address) }
         if let reason {
             let label = samsung ? String(localized: "Details:") : String(localized: "TV says:")
             text += "\n\n" + label + " " + reason
@@ -295,6 +303,12 @@ struct TVAppCard: View {
         return text + "\n\n" + send
     }
 
+    /// Samsung'da Host PC IP'nin nerede ve neye ayarlanacağı; adres bilinmiyorsa "?".
+    static func hostPcSteps(_ address: String?) -> String {
+        String(format: String(localized: "On the TV: Apps › press 1 2 3 4 5 › Developer mode On, Host PC IP = this device's IP (%@), then restart the TV."),
+               address ?? "?")
+    }
+
     static func message(for error: DevModeError, brand: TVBrand, hasReason: Bool = false) -> String {
         switch error {
         case .keyServerOff: String(localized: "Key Server is off. Turn it on in the Developer Mode app and keep the app on screen.")
@@ -321,6 +335,8 @@ struct TVAppCard: View {
             String(localized: "A CouchSubs TV app signed on another computer is still on the TV and could not be removed. On the TV, open Apps, select CouchSubs, delete it and try again.")
         case .certificateRejected:
             String(localized: "The TV did not accept the signing certificate. Make sure the TV is connected to the internet (it checks the certificate with Samsung) and its date and time are right (Settings › General › System Manager › Time), then try again. CouchSubs gets a new certificate, so you sign in to Samsung once more.")
+        case .tvClockWrong where brand == .lg:
+            String(localized: "The TV's date and time are wrong, so it rejected the TV app package (ipk verified failed). On the TV, open Settings › General › System › Time & Timer › Time, turn off Set Automatically, enter today's date and time, then restart the TV and try again.")
         case .tvClockWrong:
             String(localized: "The TV's clock is behind, so the new certificate is not valid for it yet. Set the TV's date and time (Settings › General › System Manager › Time) or wait a few minutes, then try again.")
         case .packageBlocked:

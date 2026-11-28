@@ -32,6 +32,14 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
         bundleIdentifiers(for: app).contains { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
     }
 
+    /// Bu Mac'te açık Remote Play uygulamasının adı (önce Sony'ninki); yoksa nil. Yalnız çalışan uygulamalar listesine
+    /// bakılır, uygulamaya dokunulmaz (PS5 modunda iki bağlantının çakıştığı günlükte görünsün).
+    static func runningAppName() -> String? {
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: sonyBundleIdentifier).isEmpty { return "PS Remote Play" }
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: chiakiBundleIdentifier).isEmpty { return "chiaki-ng" }
+        return nil
+    }
+
     /// Resmi indirme sayfaları: Sony PS Remote Play (Mac ve Windows sürümleri) ve chiaki-ng'nin son sürümü.
     static let sonyDownloadURL = URL(string: "https://remoteplay.dl.playstation.net/remoteplay/")!
     static let chiakiDownloadURL = URL(string: "https://github.com/chiaki-ng/chiaki-ng/releases/latest")!
@@ -50,13 +58,24 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
     /// Bu kaynakta PS5'in adresi bilinmez; hiç çağrılmaz.
     var onConsoleMoved: ((RegisteredConsole) -> Void)?
 
-    private let queue = DispatchQueue(label: "com.couchsubs.remoteplay-window", qos: .userInitiated)
+    /// Yakalama kuyruğu düşük öncelikte: kare kopyası oyunun (Remote Play) önüne geçmez (Windows'ta süreç "normalin altı").
+    /// Her kare işi kendi autorelease havuzunda (#1390): ScreenCaptureKit ve VideoToolbox kare başına nesne autorelease eder.
+    private let queue = DispatchQueue(label: "com.couchsubs.remoteplay-window", qos: .utility, autoreleaseFrequency: .workItem)
+    /// Karelerin kopyalanma sıklığı; okuma hattı kendi örneğini verir (`useCadence`).
+    private var cadence = FrameCadence()
+    private let cpu = SystemCpuLoad()
+    /// Sıklık sınırına takılan son kare. Görüntü durunca ScreenCaptureKit yeni kare göndermez: altyazı belirirken gelen son
+    /// kare atılsaydı yeni satır kamera oynayana dek okunmazdı (#1019). Sınır dolunca o okunur. Yalnız `queue`'da değişir.
+    private var held: (stream: SCStream, buffer: CMSampleBuffer)?
+    private var heldScheduled = false
     let lock = NSLock()
     /// Her başlatma/durdurma bir numara alır; eski aramanın ya da yakalamanın geç gelen sonucu yenisine karışmaz.
     private var generation = 0
     private var running = false
     private(set) var stream: SCStream?
     private(set) var window: (id: CGWindowID, size: CGSize)?
+    /// Okunan pencerenin uygulaması: pencere kaybolunca kapanıp kapanmadığı günlüğe yazılır (`lock` altında).
+    private var owner: (name: String, pid: pid_t)?
     /// Pencere arama ve izleme görevleri; yalnız ana iş parçacığında kurulur ve kaldırılır (`start`, `stop`,
     /// `reconnectNow` uygulama modelinden ana iş parçacığında çağrılır).
     private var search: Task<Void, Never>?
@@ -72,6 +91,35 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
     /// Seçilen pencereden kare gelmiyorsa nedeni günlüğe yazılır, siyah kareler uyarılır (bkz. `RemotePlayWindowStream+Selected`).
     var selectedCapture: SelectedCapture?
     var frameWatch: Task<Void, Never>?
+    /// "Ekranı yerinde Türkçe çiz": GTA 6 telefonunun çapası. Verilirse her yakalama karesi (okuma sıklığından bağımsız)
+    /// çapaya verilir; Türkçe çizim telefonla birlikte kıpırdar. `lock` altında.
+    private var anchor: PhoneAnchorSession?
+    /// Yerinde çizim açıkken pencere saniyede `trackingFramesPerSecond` kare yakalanır (okuma yine en çok 10). `lock` altında.
+    private var fastFrames = false
+    static let trackingFramesPerSecond: Int32 = 30
+
+    var trackAnchor: PhoneAnchorSession? {
+        get { lock.withLock { anchor } }
+        set { lock.withLock { anchor = newValue } }
+    }
+
+    /// Okunan pencerenin kimliği (yerinde çizim katmanı onun üstüne konur).
+    var windowID: CGWindowID? { lock.withLock { window?.id } }
+
+    /// Yakalama hızı: yerinde çizimde saniyede 30, yoksa 10. Yakalama sürüyorsa hemen uygulanır.
+    func setFastFrames(_ on: Bool) {
+        let (stream, window, changed) = lock.withLock { () -> (SCStream?, (id: CGWindowID, size: CGSize)?, Bool) in
+            let changed = fastFrames != on
+            fastFrames = on
+            return (self.stream, self.window, changed)
+        }
+        guard changed, let stream, let window else { return }
+        let configuration = Self.configuration(for: window.size, framesPerSecond: framesPerSecondNow)
+        Task { try? await stream.updateConfiguration(configuration) }
+    }
+
+    var framesPerSecondNow: Int32 { lock.withLock { fastFrames } ? Self.trackingFramesPerSecond : Self.framesPerSecond }
+
     /// Dakikalık kare sayımı (günlükte "pencere kareleri: N/dk"): kare aralığı bir dahaki sefere günlükte görünsün (#822).
     let frameCounts = WindowFrameCounts()
 
@@ -129,7 +177,7 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
             running = false
             generation += 1
         }
-        tearDown()
+        tearDown(why: "çeviri durdu")
         report(.disconnected(.stopped))
     }
 
@@ -141,7 +189,7 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
             return generation
         }
         guard let current else { return }
-        tearDown()
+        tearDown(why: "uyku, pencere değişimi ya da yeniden arama; yakalama yeniden kuruluyor")
         report(.connecting)
         startSearch(current)
     }
@@ -153,18 +201,21 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
         lock.withLock { running && generation == number }
     }
 
-    private func tearDown() {
+    private func tearDown(why: String) {
         search?.cancel()
         search = nil
         sizeWatch?.cancel()
         sizeWatch = nil
         frameWatch?.cancel()
         frameWatch = nil
-        let old = lock.withLock { () -> SCStream? in
-            defer { stream = nil; window = nil; selectedCapture = nil }
-            return stream
+        let (old, app) = lock.withLock { () -> (SCStream?, String?) in
+            defer { stream = nil; window = nil; selectedCapture = nil; owner = nil }
+            return (stream, owner?.name)
         }
-        if let old { Task { try? await old.stopCapture() } }
+        if let old {
+            RemotePlayLog.write("\(app ?? "Remote Play") penceresinin okunması bırakılıyor (\(why)); uygulama açık bırakılıyor, ona dokunulmuyor")
+            Task { try? await old.stopCapture() }
+        }
     }
 
     // MARK: - Pencereyi bulma
@@ -228,7 +279,8 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
         }
         guard let target = found else { return .noWindow }
         let filter = SCContentFilter(desktopIndependentWindow: target)
-        let stream = SCStream(filter: filter, configuration: Self.configuration(for: target.frame.size), delegate: self)
+        let stream = SCStream(filter: filter, configuration: Self.configuration(for: target.frame.size,
+                                                                                    framesPerSecond: framesPerSecondNow), delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await stream.startCapture()
@@ -239,6 +291,7 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
             guard running, generation == number else { return false }
             self.stream = stream
             window = (target.windowID, target.frame.size)
+            owner = target.owningApplication.map { ($0.applicationName, $0.processID) }
             if selected != nil { selectedCapture = SelectedCapture(filter: filter) }
             return true
         }
@@ -269,7 +322,7 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
     }
 
     /// Kare pencerenin oranında ve en çok `maximumWidth` genişliğinde (bölge oranları pencereye göre kalsın).
-    static func configuration(for size: CGSize) -> SCStreamConfiguration {
+    static func configuration(for size: CGSize, framesPerSecond: Int32 = framesPerSecond) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
         var width = size.width * scale
@@ -282,6 +335,9 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
         configuration.height = max(2, Int(height.rounded()))
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: framesPerSecond)
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
+        // Kare ekranın renk uzayında (Display P3, ekranın ICC profili) değil sRGB'de gelir: okuma, telefon araması ve renk
+        // örnekleri dosyadaki karelerle aynı değerleri görür (X, Mac mini, beta-101: canlıda telefon bulunmuyordu).
+        configuration.colorSpaceName = CGColorSpace.sRGB
         configuration.showsCursor = false
         configuration.capturesAudio = false
         configuration.queueDepth = 3
@@ -320,7 +376,7 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
                 guard let size = Self.currentSize(of: window.id) else { continue }
                 guard abs(size.width - window.size.width) > 2 || abs(size.height - window.size.height) > 2 else { continue }
                 self.lock.withLock { self.window = (window.id, size) }
-                try? await stream.updateConfiguration(Self.configuration(for: size))
+                try? await stream.updateConfiguration(Self.configuration(for: size, framesPerSecond: self.framesPerSecondNow))
             }
         }
     }
@@ -344,6 +400,10 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
 
     // MARK: - SCStreamOutput, SCStreamDelegate
 
+    func useCadence(_ cadence: FrameCadence) {
+        lock.withLock { self.cadence = cadence }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         let capture = lock.withLock { self.stream === stream ? selectedCapture : nil }
         if let capture {
@@ -358,6 +418,54 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
             frameCounts.idle()
             return
         }
+        // Yerinde çizim: her kare (kopyalanmadan, okuma sıklığından bağımsız) telefonun çapasına; çapa yoksa hemen geçilir.
+        if let anchor = lock.withLock({ self.stream === stream ? self.anchor : nil }), anchor.isActive {
+            var image: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
+            if let image { anchor.feed(image, at: SubtitleStabilizer.uptimeMs()) }
+        }
+        // Sıklık sınırı dolmadıysa kare kopyalanmaz; son kare tutulur, sınır dolunca okunur (oyun takılmasın).
+        let cadence = lock.withLock { self.cadence }
+        let now = SubtitleStabilizer.uptimeMs()
+        cpu.report(to: cadence, now: now)
+        guard cadence.admit(now: now) else {
+            frameCounts.idle()
+            hold(sampleBuffer, from: stream, cadence: cadence)
+            return
+        }
+        held = nil
+        deliver(sampleBuffer, pixels: pixels, from: stream, capture: capture)
+    }
+
+    /// Kareyi tutar (öncekini havuza bırakır) ve sıklık sınırı dolunca okunmasını zamanlar. `queue`'da çağrılır.
+    private func hold(_ sampleBuffer: CMSampleBuffer, from stream: SCStream, cadence: FrameCadence) {
+        held = (stream, sampleBuffer)
+        guard !heldScheduled else { return }
+        heldScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(cadence.intervalMs)) { [weak self] in
+            guard let self else { return }
+            self.heldScheduled = false
+            guard let pending = self.held else { return }
+            let (stream, buffer) = pending
+            let current = self.lock.withLock { self.stream === stream ? self.cadence : nil }
+            guard let current else {
+                self.held = nil
+                return
+            }
+            guard current.admit(now: SubtitleStabilizer.uptimeMs()) else {
+                self.hold(buffer, from: stream, cadence: current)
+                return
+            }
+            self.held = nil
+            guard let pixels = buffer.imageBuffer else { return }
+            let capture = self.lock.withLock { self.stream === stream ? self.selectedCapture : nil }
+            if let capture, capture.usesFallback { return }
+            self.deliver(buffer, pixels: pixels, from: stream, capture: capture)
+        }
+    }
+
+    /// Kareyi kendi belleğimize kopyalayıp okumaya verir.
+    private func deliver(_ sampleBuffer: CMSampleBuffer, pixels: CVPixelBuffer, from stream: SCStream, capture: SelectedCapture?) {
         capture?.watch.copyStarted(at: capture?.elapsed ?? 0)
         var image: CGImage?
         let status = VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
@@ -397,16 +505,28 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
 
     /// Pencere kapandı ya da Remote Play çıktı: pencere yeniden aranır (çeviri durmaz).
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        let current = lock.withLock { () -> Int? in
+        let ended = lock.withLock { () -> (Int, (name: String, pid: pid_t)?)? in
             guard running, self.stream === stream else { return nil }
             self.stream = nil
             window = nil
             selectedCapture = nil
+            defer { owner = nil }
             generation += 1
-            return generation
+            return (generation, owner)
         }
-        guard let current else { return }
+        guard let ended else { return }
+        let (current, app) = ended
         RemotePlayLog.write("\(selected == nil ? "Remote Play penceresi" : "Seçilen pencere") kapandı: \(error.localizedDescription)")
+        // Uygulama kapandı mı: "PS Remote Play kendiliğinden kapanıyor" bildirimlerinde günlükte görünsün (Windows'ta çıkış
+        // kodu da yazılır; Mac'te bilinmez). Kapanmakta olan uygulamaya iki saniye verilir.
+        if let app {
+            let why = error.localizedDescription
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                let exited = NSRunningApplication(processIdentifier: app.pid).map(\.isTerminated) ?? true
+                RemotePlayLog.write(RemotePlayCoexistence.windowGoneLine(app: app.name, pid: Int(app.pid), why: why,
+                                                                         exited: exited, exitCode: nil))
+            }
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrent(current) else { return }
             self.sizeWatch?.cancel()

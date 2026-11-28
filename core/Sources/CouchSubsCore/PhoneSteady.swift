@@ -11,6 +11,15 @@ enum PhoneSteady {
     static let missTurns = 3
     /// Tek turluk OCR sapması (düşen balon, yan yana bozuk harfler) en çok bu kadar tur bekletilir.
     static let holdTurns = 2
+    /// Sayfanın türü (sohbet listesi ya da sohbet) ancak bu kadar ardışık okuma aynı yeni türü verirse değişir: sallanan
+    /// telefonda tek okumada bölüm başlığı kaçınca TV'deki panel liste ile balonlar arasında her saniye gidip geliyordu
+    /// (LG, beta.93).
+    static let kindTurns = 2
+
+    /// Okumanın grupları sohbet listesi mi (kişi adı, önizleme, bölüm başlığı).
+    static func isList(_ roles: [ScreenPhoneCard.Role?]) -> Bool {
+        roles.contains { $0 == .contact || $0 == .preview || $0 == .heading }
+    }
     /// Aynı mesaj sayılmak için sadeleştirilmiş iki okumanın benzerliği (Levenshtein oranı) en az bu.
     static let sameMessage = 0.9
     /// Kısa satırda bir harf anlamı değiştirir ("Ok" / "On"): benzer okuma yalnız bu kadar harften uzun mesajda kullanılır.
@@ -42,8 +51,9 @@ enum PhoneSteady {
         if a == b { return true }
         let x = TextMatch.normalize(a), y = TextMatch.normalize(b)
         guard !x.isEmpty, !y.isEmpty, !TextMatch.addsMeaning(a, to: b), !TextMatch.addsMeaning(b, to: a) else { return false }
-        // "Ok?" / "Ok." aynı harfler, başka anlam: soru işareti ikisinde de olmalı.
-        if x == y { return a.contains("?") == b.contains("?") }
+        // "Ok?" / "Ok." aynı harfler, başka anlam: kısa satırda soru işareti ikisinde de olmalı. Uzun mesajda düşen soru
+        // işareti OCR'ın kaçırdığı noktalamadır: mesaj yeniden çevrilmiyor.
+        if x == y { return a.contains("?") == b.contains("?") || x.filter(\.isLetter).count >= minimumLetters }
         // "rn" / "m": OCR'ın en sık karıştırdığı çift; benzerlik ölçülürken birleştirilir.
         let folded = (x.replacingOccurrences(of: "rn", with: "m"), y.replacingOccurrences(of: "rn", with: "m"))
         return x.filter(\.isLetter).count >= minimumLetters && y.filter(\.isLetter).count >= minimumLetters
@@ -87,6 +97,29 @@ enum PhoneSteady {
         return result
     }
 
+    /// Kaydırma sayılmak için eşleşen balonların her biri en az satır yüksekliğinin bu katı kadar kaymalı.
+    static let scrollShare = 0.5
+
+    /// Telefonda sohbet kaydırıldı mı: önceki okumayla eşleşen balonların (aynı mesaj, `sameReading`) hepsi dikeyde aynı
+    /// yöne, satır yüksekliğinin `scrollShare`'inden fazla kaydı. Kaydırmada bekletme (`holdTurns`) ve konum sabitleme
+    /// (`steadyPositions`, `stableBlocks`) atlanır, görünen yeni balonlar tek istekte çevrilir (#1202, #1170, X: "kaydırınca
+    /// yenilenmiyor"). Üstler ve `lineHeight` telefon bölgesine oranlıdır (telefonun kendisi kıpırdasa da ölçü değişmez).
+    /// Her güncel balon, öncekilerden henüz eşlenmemiş ilk aynı mesajla eşlenir. Windows ve Android aynı kuralı uygular.
+    static func scrolled(previous: [(text: String, top: Double)], current: [(text: String, top: Double)],
+                         lineHeight: Double) -> Bool {
+        guard lineHeight > 0 else { return false }
+        var used = Set<Int>()
+        var shifts: [Double] = []
+        for bubble in current {
+            guard let index = previous.indices.first(where: { !used.contains($0) && sameReading(previous[$0].text, bubble.text) })
+            else { continue }
+            used.insert(index)
+            shifts.append(bubble.top - previous[index].top)
+        }
+        guard !shifts.isEmpty, shifts.allSatisfy({ abs($0) > scrollShare * lineHeight }) else { return false }
+        return shifts.allSatisfy { $0 > 0 } || shifts.allSatisfy { $0 < 0 }
+    }
+
     /// İki yazı rengi zeminin aynı yanında mı (ikisi de zeminden koyu ya da ikisi de açık; algılanan parlaklıkla).
     static func sameInk(_ a: String, _ b: String, on background: String) -> Bool {
         func brightness(_ hex: String) -> Int? {
@@ -120,16 +153,258 @@ enum PhoneSteady {
         return still ? anchor : pose
     }
 
-    /// İki gönderi TV'de ve masaüstünde aynı görünür mü. Panelin mesajları, kişi adı ve notları akışla çizilir: onların
-    /// yalnız sırası, yazısı ve rengi önemlidir; kutuları (telefondaki yere göre biraz oynar) önemsizdir. Panelin zemini ve
-    /// panel dışındaki her öğe yeriyle birlikte aynı olmalıdır.
+    // MARK: Kararlı çıktı (X, 22 Kas: "sağ tarafta kutu çıkarıyorsun ama her saniye şekli de hareketi de değişiyor").
+    // Telefonun yazısı değişmedikçe çizilen Türkçe birebir aynı kalır: aynı mesaj aynı çeviriyle ve bir kez, gruptaki
+    // bütün balonlar tek boyda; panelin kutusu yalnız telefon gerçekten kıpırdayınca kayar. Windows (PhoneSteady.cs) ve
+    // Android (PhoneSteady.kt) aynı kuralı, aynı eşikleri kullanır.
+
+    /// Art arda gelmeyen iki öğe ancak bu kadar harften uzunsa aynı mesaj sayılıp sonraki atılır (kısa "Ok" sohbette iki
+    /// kez gerçekten yazılmış olabilir).
+    static let repeatLetters = 12
+
+    /// Aynı mesaj panelde bir kez: telefondaki öğelerden (`phone` bilgisi olanlar) bir öncekiyle aynı mesajı taşıyan
+    /// (`sameReading`) art arda öğe atılır; araları açık iki öğeden sonraki ancak uzun mesajsa (`repeatLetters`) atılır.
+    /// Bir mesajın OCR'da iki kez gelmesi panelde aynı paragrafı art arda iki kez yazdırıyordu (X, 22 Kas). Telefon
+    /// dışındaki öğelere dokunulmaz.
+    static func withoutRepeats(_ items: [ScreenTranslation.Item]) -> [ScreenTranslation.Item] {
+        var kept: [ScreenTranslation.Item] = []
+        for item in items {
+            guard item.phone != nil else {
+                kept.append(item)
+                continue
+            }
+            let onPhone = kept.filter { $0.phone != nil }
+            let long = TextMatch.normalize(item.source).filter(\.isLetter).count >= repeatLetters
+            let repeated = onPhone.indices.contains { index in
+                sameReading(onPhone[index].source, item.source) && (index == onPhone.count - 1 || long)
+            }
+            if !repeated { kept.append(item) }
+        }
+        return kept
+    }
+
+    /// Önceki gönderide aynı mesaj (`sameReading`) varsa öğe onun kaynağını ve çevirisini aynen alır: aynı İngilizce
+    /// için Türkçe her okumada yeniden üretilmez; bir harfi oynayan okuma ya da paketin bir bulup bir bulamadığı satır
+    /// başka bir çeviri göstermez. Her önceki öğe en çok bir kez kullanılır; telefonun öğeleri yalnız telefonun öğeleriyle,
+    /// çevrilmemiş öğeler (`unchanged`) yalnız çevrilmemişlerle eşlenir.
+    static func keptTranslations(_ items: [ScreenTranslation.Item], previous: [ScreenTranslation.Item]) -> [ScreenTranslation.Item] {
+        var used = Set<Int>()
+        return items.map { item in
+            guard let index = previous.indices.first(where: { index in
+                let old = previous[index]
+                return !used.contains(index) && (old.phone != nil) == (item.phone != nil) && old.unchanged == item.unchanged
+                    && sameBubble(old.source, at: old.phone?.spot, item.source, at: item.phone?.spot)
+            }) else { return item }
+            used.insert(index)
+            var kept = item
+            kept.source = previous[index].source
+            kept.translation = previous[index].translation
+            kept.icons = previous[index].icons
+            return kept
+        }
+    }
+
+    /// Telefonda aynı yerde duran balonun okunuşları bu benzerlikten (Levenshtein oranı) yüksekse aynı mesajdır: yerini
+    /// bildiğimiz balonda daha bozuk okuma da (atılan rakamlı sözcük "fo1ding", kaçan harf) yeni mesaj sayılmaz.
+    static let sameSpotMessage = 0.8
+    /// Aynı yer: düz ekrandaki sol üst köşeleri bu kadar içinde.
+    static let sameSpot = 0.05
+
+    /// İki okuma aynı balon mu: aynı mesaj (`sameReading`) ya da telefonun ekranında aynı yerde (`sameSpot`) ve en az
+    /// `minimumLetters` harfli iki uzun okuma `sameSpotMessage` kadar benzer; sayı ya da olumsuzluk ekleyen/düşüren okuma
+    /// aynı sayılmaz.
+    static func sameBubble(_ a: String, at spotA: TextBox?, _ b: String, at spotB: TextBox?) -> Bool {
+        if sameReading(a, b) { return true }
+        guard let spotA, let spotB, abs(spotA.top - spotB.top) <= sameSpot, abs(spotA.left - spotB.left) <= sameSpot,
+              !TextMatch.addsMeaning(a, to: b), !TextMatch.addsMeaning(b, to: a) else { return false }
+        let x = TextMatch.normalize(a), y = TextMatch.normalize(b)
+        return x.filter(\.isLetter).count >= minimumLetters && y.filter(\.isLetter).count >= minimumLetters
+            && TextMatch.isSimilar(x, y, threshold: sameSpotMessage)
+    }
+
+    /// Ekranda aynı yerde duran aynı balonun gösterilen çevirisi (`sameBubble`); yoksa nil. Simgeli çeviri (yeri simgeye
+    /// göre kurulmuş) kullanılmaz.
+    static func shownTranslation(of source: String, at spot: TextBox?, in shown: [ScreenTranslation.Item]) -> String? {
+        shown.first { $0.phone != nil && !$0.unchanged && $0.icons == nil && !$0.translation.contains("\n")
+            && sameBubble($0.source, at: $0.phone?.spot, source, at: spot) }?.translation
+    }
+
+    /// Gruptaki bütün mesaj balonları tek yazı boyunda (`line`: kilitli ölçüm, `PhonePanelSteady.steadyLine`): her balonun
+    /// OCR satır yüksekliği okumadan okumaya oynuyor, balonların üstündeki yazı bir küçük bir büyük çiziliyordu. Kişinin
+    /// adı ve telefon dışı öğeler kendi boyunda kalır.
+    static func uniformLine(_ items: [ScreenTranslation.Item], line: Double?) -> [ScreenTranslation.Item] {
+        guard let line, line > 0 else { return items }
+        return items.map { item in
+            guard let role = item.phone?.role, role.inCard, role != .header, role != .contact else { return item }
+            var same = item
+            same.lineHeight = line
+            return same
+        }
+    }
+
+    /// Panelin zemini (kart) kısalmaz: yeni düzenin kartı öncekiyle aynı yanda, aynı genişlikte ve onun içinde kalıyorsa
+    /// önceki kart kalır. Bir mesajın tek okumada düşmesi kartın boyunu her saniye değiştiriyordu; çiziciler mesajları
+    /// kartın içinde akışla dizdiği için uzun kalan kart hiçbir mesajı kaydırmaz. Telefon gerçekten kıpırdayınca (kartın
+    /// yanı ya da eni değişince) yeni kart geçer.
+    static func steadyCard(_ shown: [ScreenTranslation.Item], previous: [ScreenTranslation.Item]) -> [ScreenTranslation.Item] {
+        guard let index = shown.firstIndex(where: { $0.panel == .card }),
+              let old = previous.first(where: { $0.panel == .card })?.box else { return shown }
+        let box = shown[index].box, near = 1e-9
+        guard abs(box.left - old.left) < near, abs(box.right - old.right) < near,
+              box.top >= old.top - near, box.bottom <= old.bottom + near else { return shown }
+        var result = shown
+        result[index].box = old
+        return result
+    }
+
+    /// İki gönderi TV'de ve masaüstünde aynı görünür mü. Akışla çizilen panelde mesajların, kişi adının ve notların yalnız
+    /// sırası, yazısı ve rengi önemlidir; kutuları (telefondaki yere göre biraz oynar) önemsizdir. Hizalı panelde
+    /// (`aligned`) her parça kendi kutusunda çizilir: kutular da aynı olmalıdır (küçük oynamayı `steadyPositions` zaten
+    /// tutar). Panelin zemini ve panel dışındaki her öğe yeriyle birlikte aynı olmalıdır.
     static func samePicture(_ a: [ScreenTranslation.Item], _ b: [ScreenTranslation.Item]) -> Bool {
         guard a.count == b.count else { return false }
         return zip(a, b).allSatisfy { x, y in
             guard x.panel == y.panel, x.translation == y.translation, x.style == y.style, x.look == y.look,
-                  x.icons == y.icons, x.bubble == y.bubble, x.lineHeight == y.lineHeight else { return false }
-            if let part = x.panel, part != .card { return true }
+                  x.icons == y.icons, x.bubble == y.bubble, x.lineHeight == y.lineHeight, x.aligned == y.aligned,
+                  x.listRow == y.listRow else { return false }
+            if let part = x.panel, part != .card, !a.contains(where: { $0.panel == .card && $0.aligned }) { return true }
             return x.box == y.box
         }
+    }
+}
+
+/// Yanda Panel'in yazı boyu ve yeri oturum boyunca kararlı (#1152, GTA 6: "telefon titreyince sohbet panelinin yazıları
+/// büyüyüp küçülüyor, balonlar yer değiştiriyor"). Panelin yazı boyu her turda telefondaki satır yüksekliklerinin
+/// ortancasından, yeri ve eni telefonun bulunan kutusundan geliyordu; yakın kamerada el titremesi `PhoneSteady.poseSlack`
+/// eşiğini ve telefon boyundaki %3'lük "yakınlaşma" eşiğini her turda aşıyor, panel her turda yeniden diziliyordu.
+/// Artık ilk ölçümde kilitlenir: telefonun yeri ancak telefon belirgin biçimde (boyu `sizeShare`'den, ortası boyunun
+/// `moveShare`'inden fazla) ve kesintisiz `settleMs` boyunca başka yerdeyse, satır yüksekliği ancak ölçülen değer
+/// kilitliden `sizeShare`'den fazla ve kesintisiz `settleMs` boyunca farklıysa yenilenir. Telefon gerçekten yakınlaşınca
+/// (boy `sizeShare`'den fazla değişip yeni yer benimsenince) yazı boyu yeniden ölçülür. Windows (PhoneSteady.cs) ve
+/// Android (PhoneSteady.kt) aynı kuralı, aynı eşikleri kullanır.
+struct PhonePanelSteady: Sendable {
+    /// Bu paydan büyük boy değişimi belirgindir (yakınlaşma/uzaklaşma, yanlış ilk ölçüm).
+    static let sizeShare = 0.25
+    /// Telefonun ortası boyunun bu payından (yatayda eninin iki katı payından) fazla kaydıysa yer değişimi belirgindir.
+    static let moveShare = 0.1
+    /// Belirgin değişim bu kadar (ms) kesintisiz sürmeden benimsenmez; arada eski yere dönen tur sayacı sıfırlar.
+    static let settleMs = 1000
+
+    private(set) var pose: GamePhoneGeometry.Pose?
+    private(set) var line: Double?
+    private var poseSince: Int?
+    private var lineSince: Int?
+    /// Son kilitli yazı boyu ve o andaki telefon boyu: telefon kapanıp açılınca (ya da ekran bir an silinince) yazı boyu
+    /// baştan ölçülmez; telefon aynı boydaysa (`sizeShare` içinde) aynı boy kalır. `reset` bunu silmez, `forget` siler.
+    private(set) var remembered: (line: Double, height: Double)?
+
+    init() {}
+
+    /// Panelin dayanacağı telefon yeri. `resized`: telefonun boyu belirgin değişti (ya da ilk yer), balonların görünüşü
+    /// baştan ölçülmeli.
+    mutating func steadyPose(_ found: GamePhoneGeometry.Pose, now: Int) -> (pose: GamePhoneGeometry.Pose, resized: Bool) {
+        guard let locked = pose else {
+            pose = found
+            poseSince = nil
+            // Aynı boydaki telefon yeniden açıldı: yazı boyu öncekiyle aynı kalır.
+            if line == nil, let remembered, remembered.height > 0,
+               abs(Self.height(found) / remembered.height - 1) <= Self.sizeShare {
+                line = remembered.line
+                return (found, false)
+            }
+            return (found, true)
+        }
+        if Self.sameSpot(found, locked) {
+            poseSince = nil
+            return (locked, false)
+        }
+        guard let since = poseSince, now - since >= Self.settleMs else {
+            if poseSince == nil { poseSince = now }
+            return (locked, false)
+        }
+        poseSince = nil
+        if Self.resized(found, locked) {
+            pose = found
+            line = nil
+            lineSince = nil
+            return (found, true)
+        }
+        // Boyu aynı kalan telefon yalnız yer değiştirdi: panel telefona sabit uzaklıkla, aynı boyda izler (kartın eni ve
+        // boyu her yer değişiminde telefonun titreyen ölçüsünden yeniden kurulmaz).
+        let moved = Self.shifted(locked, toward: found)
+        pose = moved
+        return (moved, false)
+    }
+
+    /// Telefonun yüksekliği (kareye oranla).
+    static func height(_ pose: GamePhoneGeometry.Pose) -> Double { pose.bounds.bottom - pose.bounds.top }
+
+    /// `locked` telefonun, ortası `found`'unkine gelecek biçimde kaydırılmış hali (boyu ve eğikliği aynı).
+    static func shifted(_ locked: GamePhoneGeometry.Pose, toward found: GamePhoneGeometry.Pose) -> GamePhoneGeometry.Pose {
+        // Biçimi birebir aynı telefon: bulunan yer olduğu gibi.
+        if abs((found.bottomY - found.topY) - (locked.bottomY - locked.topY)) < 1e-9,
+           abs((found.bottomX - found.topX) - (locked.bottomX - locked.topX)) < 1e-9 { return found }
+        let a = locked.bounds, b = found.bounds
+        let dx = (b.left + b.right - a.left - a.right) / 2, dy = (b.top + b.bottom - a.top - a.bottom) / 2
+        return GamePhoneGeometry.Pose(topX: locked.topX + dx, topY: locked.topY + dy,
+                                      bottomX: locked.bottomX + dx, bottomY: locked.bottomY + dy)
+    }
+
+    /// Panelin satır yüksekliği (kare yüksekliğine oranla; `ScreenPhoneCard.measuredLine`). Ölçüm yoksa kilitli değer.
+    mutating func steadyLine(_ measured: Double?, now: Int) -> Double? {
+        let result = lockedLine(measured, now: now)
+        if let result, let pose { remembered = (result, Self.height(pose)) }
+        return result
+    }
+
+    private mutating func lockedLine(_ measured: Double?, now: Int) -> Double? {
+        guard let measured, measured > 0 else { return line }
+        guard let locked = line else {
+            line = measured
+            lineSince = nil
+            return measured
+        }
+        if abs(measured / locked - 1) <= Self.sizeShare {
+            lineSince = nil
+            return locked
+        }
+        guard let since = lineSince, now - since >= Self.settleMs else {
+            if lineSince == nil { lineSince = now }
+            return locked
+        }
+        line = measured
+        lineSince = nil
+        return measured
+    }
+
+    /// Telefon kayboldu: sonraki bulunuşta yeri yeniden ölçülür; aynı boydaki telefonun yazı boyu hatırlanır (`remembered`).
+    mutating func reset() {
+        let remembered = self.remembered
+        self = PhonePanelSteady()
+        self.remembered = remembered
+    }
+
+    /// Çeviri durdu: her şey unutulur.
+    mutating func forget() {
+        self = PhonePanelSteady()
+    }
+
+    /// İki telefon yeri aynı sayılır mı: kenarlar `PhoneSteady.poseSlack` içinde ya da boy `sizeShare` içinde ve ortası
+    /// boyunun `moveShare`'inden (yatayda eninin `2 * moveShare`'inden) az kaymış.
+    static func sameSpot(_ a: GamePhoneGeometry.Pose, _ b: GamePhoneGeometry.Pose) -> Bool {
+        let x = a.bounds, y = b.bounds
+        if abs(x.left - y.left) <= PhoneSteady.poseSlack && abs(x.right - y.right) <= PhoneSteady.poseSlack
+            && abs(x.top - y.top) <= PhoneSteady.poseSlack && abs(x.bottom - y.bottom) <= PhoneSteady.poseSlack { return true }
+        let height = y.bottom - y.top, width = y.right - y.left
+        guard height > 0, width > 0, !resized(a, b) else { return false }
+        return abs((x.top + x.bottom) - (y.top + y.bottom)) / 2 <= moveShare * height
+            && abs((x.left + x.right) - (y.left + y.right)) / 2 <= 2 * moveShare * width
+    }
+
+    /// Telefonun boyu belirgin değişti mi.
+    static func resized(_ a: GamePhoneGeometry.Pose, _ b: GamePhoneGeometry.Pose) -> Bool {
+        let x = a.bounds.bottom - a.bounds.top, y = b.bounds.bottom - b.bounds.top
+        guard y > 0 else { return true }
+        return abs(x / y - 1) > sizeShare
     }
 }

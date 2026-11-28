@@ -205,6 +205,8 @@ struct HomeNotices: View {
     @EnvironmentObject private var model: AppModel
     /// Xbox'ta oyun seçilmediyse "oyunu seçin" notu (seçilince kalkar).
     @ObservedObject var choice: GameChoice
+    /// Uygulanamayan güncelleme ya da güncellenemeyen kopya (AppUpdateNotice).
+    @ObservedObject private var updateNotice = AppUpdateNotice.shared
 
     var body: some View {
         let items = notices
@@ -220,12 +222,14 @@ struct HomeNotices: View {
     }
 
     private enum Notice: Hashable {
-        case crash, tvUpdate, tvOutdated, tvReinstall, testNotConnected, mainAccount, xboxGame, autoScreenText, usage, online, areas, setup
+        case crash, appUpdate, tvUpdate, tvOutdated, tvReinstall, testNotConnected, mainAccount, xboxGame, autoScreenText, gamePhone, usage, online,
+             areas, setup
     }
 
     private var notices: [Notice] {
         var list: [Notice] = []
         if CrashNotice.shared.report != nil { list.append(.crash) }
+        if updateNotice.issue != nil { list.append(.appUpdate) }
         if model.tvAppUpdating && model.settings.output.showsOnTV { list.append(.tvUpdate) }
         else if model.hasTV, model.tvAppOutdated != nil, model.settings.output.showsOnTV { list.append(.tvOutdated) }
         else if model.hasTV, model.canReinstallTVApp, !model.isRunning, model.settings.output.showsOnTV { list.append(.tvReinstall) }
@@ -238,6 +242,7 @@ struct HomeNotices: View {
         if model.gameAreas.offeredGame != nil { list.append(.areas) }
         if model.isRunning, model.onlineIssue != nil { list.append(.online) }
         if model.showsAutoScreenTextNotice { list.append(.autoScreenText) }
+        if model.showsGamePhoneHint { list.append(.gamePhone) }
         if model.showsUsageNotice { list.append(.usage) }
         if !model.canStart && !model.isRunning && !model.demoMode { list.append(.setup) }
         return list
@@ -246,6 +251,18 @@ struct HomeNotices: View {
     @ViewBuilder private func notice(_ notice: Notice) -> some View {
         switch notice {
         case .crash: CrashReportCard()
+        case .appUpdate:
+            if let issue = updateNotice.issue {
+                let notice = AppUpdateNoticeText(issue: issue, currentPath: Bundle.main.bundlePath)
+                NoticeCard(text: notice.text) {
+                    if let other = notice.otherCopy {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([other]) }.buttonStyle(.dsSecondary)
+                    } else {
+                        Button("Download CouchSubs") { NSWorkspace.shared.open(AppUpdateNotice.downloadPage) }.buttonStyle(.dsSecondary)
+                    }
+                    Button("OK") { updateNotice.dismiss() }.buttonStyle(.dsSecondary)
+                }
+            }
         case .tvUpdate:
             VStack(alignment: .leading, spacing: DS.space("xs")) {
                 TVAppCard()
@@ -255,8 +272,12 @@ struct HomeNotices: View {
             }
             .noticeCard()
         case .tvOutdated:
-            NoticeCard(text: String(format: String(localized: "TV app is out of date (%@ → %@)"),
-                                    model.tvAppOutdated?.installed ?? "", model.tvAppOutdated?.bundled ?? "")) {
+            // LG: paket güncel ama TV eski sürümü çalıştırmayı sürdürüyor (kapatıp açtıktan sonra da): TV'de kapatıp açın.
+            NoticeCard(text: model.tvAppStaleRunning
+                       ? String(format: String(localized: "CouchSubs on the TV is still running an old version (%@). On the TV, close CouchSubs and open it again."),
+                                model.tvAppOutdated?.installed ?? "")
+                       : String(format: String(localized: "TV app is out of date (%@ → %@)"),
+                                model.tvAppOutdated?.installed ?? "", model.tvAppOutdated?.bundled ?? "")) {
                 Button("Update the TV App") { Task { await model.updateTVApp() } }
                     .buttonStyle(.dsSecondary)
                     .disabled(model.tvAppUpdating && model.tvApp == .working)
@@ -290,11 +311,16 @@ struct HomeNotices: View {
                 Button("No") { model.gameAreas.declineOffered() }.buttonStyle(.dsSecondary)
             }
         case .online:
-            NoticeCard(text: String(format: String(localized: "%@ is not translating right now"), model.settings.onlineEngine.displayName) + ". "
-                       + (model.onlineIssue.map { TranslationCard.describe($0, engine: model.settings.onlineEngine, server: model.settings.localAIServer) } ?? "")
-                       + " " + String(localized: "Meanwhile the free translation is used.")) { EmptyView() }
+            NoticeCard(text: OnlineIssueText.notice(model.onlineIssue, engine: model.settings.onlineEngine, server: model.settings.localAIServer,
+                                                    keychainFailure: String(localized: "The API key could not be saved to the Mac keychain."),
+                                                    freeTranslation: Translator.isAvailable)) { EmptyView() }
         case .autoScreenText:
-            NoticeCard(text: String(localized: "Automatic on-screen text translation is experimental; you can turn it on in Settings.")) { EmptyView() }
+            NoticeCard(text: String(localized: "Automatic on-screen text translation was turned off; you can turn it on in Settings › Advanced › On-screen text.")) { EmptyView() }
+        case .gamePhone:
+            NoticeCard(text: String(localized: "The phone translation is off. Turn it on?")) {
+                Button("Turn On") { model.enableGamePhone() }.buttonStyle(.dsPrimary)
+                Button("No") { model.dismissGamePhoneHint() }.buttonStyle(.dsSecondary)
+            }
         case .usage:
             NoticeCard(text: String(localized: "CouchSubs measures how the app is used without linking it to you; no subtitle text, picture or account data is sent. You can turn this off in Settings › Game packs › Usage data.")) { EmptyView() }
         case .setup:

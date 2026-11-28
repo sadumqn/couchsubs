@@ -91,6 +91,17 @@ public static class SamsungMessages
         };
     }
 
+    /// <summary>8001 yanıtından TV kaydı (ad ve kimlik: <c>device.id</c> ya da <c>id</c>, <c>device.wifiMac</c>); Samsung TV değilse null.</summary>
+    public static LgTv? Tv(string host, string json)
+    {
+        if (DeviceName(json) is not { } name) return null;
+        string? top = null;
+        try { top = JsonNode.Parse(json)?["id"]?.GetValue<string>(); }
+        catch (Exception error) when (error is JsonException or InvalidOperationException) { }
+        return new LgTv(name, host, TvBrand.Samsung, TvIdentity.NormalizedUuid(DeviceField(json, "id")) ?? TvIdentity.NormalizedUuid(top),
+            TvIdentity.NormalizedMac(DeviceField(json, "wifiMac")));
+    }
+
     /// <summary><c>http://TV:8001/api/v2/</c> yanıtındaki TV adı.</summary>
     public static string? DeviceName(string json)
     {
@@ -221,8 +232,47 @@ public static class SamsungAppKnowledge
     public static void Forget(string? host)
     {
         if (string.IsNullOrWhiteSpace(host)) return;
-        lock (hosts) hosts.Remove(host.Trim());
+        lock (hosts)
+        {
+            hosts.Remove(host.Trim());
+            unconfirmed.Remove(host.Trim());
+            staleReported.Remove(host.Trim());
+        }
     }
+
+    /// <summary>İki adres aynı TV mi (boşluk ve büyük/küçük harf gözetmeden).</summary>
+    public static bool SameHost(string? a, string? b) =>
+        !string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b) && string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// TV, CouchSubs'ın artık kurulu olmadığını söyledi; uygulama katmanı kendi "kurulu" kaydını siler
+    /// (<c>TvAppVersion</c>, <c>TvAppSeen</c>).
+    /// </summary>
+    public static Action<string>? Missing { get; set; }
+
+    /// <summary>
+    /// Kurulu olduğu bilinen TV'de son listesiz açmadan sonra uygulama bağlanmadı ve TV'nin kurulu uygulama listesi de
+    /// CouchSubs yok diyor: uygulama TV'den silinmiş (güncelleme sırasında ya da elle, #1158). "Kurulu" bilgisi kalınca
+    /// uygulama kurulu görünüyor, kurulum adımı hiç önerilmiyordu. Bilgi silinir, <see cref="Missing"/> çağrılır; true:
+    /// bilgi silindi. Mac/iPhone ve Android ile aynı.
+    /// </summary>
+    public static bool AppMissing(string? host)
+    {
+        if (!IsKnown(host)) return false;
+        var key = host!.Trim();
+        Forget(key);
+        var line = MissingLine(key);
+        Log?.Invoke(line);
+        InstallLog?.Invoke(line);
+        Missing?.Invoke(key);
+        return true;
+    }
+
+    /// <summary>Listedeki "CouchSubs yok" kurulu bilgisini siler mi: yalnız kesin "yok" (yanıtsız liste silmez).</summary>
+    public static bool ForgetsOnList(SamsungAppPresence? presence) => presence is { IsInstalled: false };
+
+    public static string MissingLine(string host) =>
+        $"Samsung {host}: TV'nin kurulu uygulama listesinde CouchSubs yok; TV uygulaması silinmiş, \"kurulu\" bilgisi silindi (kurulum adımı önerilecek).";
 
     /// <summary>Açma komutundan önce TV'nin kurulu uygulama listesine bakılsın mı: yalnız kurulu olduğu bilinmeyen TV'de.</summary>
     public static bool ChecksList(bool knownInstalled) => !knownInstalled;
@@ -388,6 +438,8 @@ public sealed class SamsungClient(Uri url, TimeSpan? approvalTimeout = null) : I
             return;
         }
         var presence = await InstalledAppAsync(socket, appId, cancellationToken);
+        // Bilinen TV'de bayat bilgi yüzünden listeye bakıldıysa ve liste "yok" diyorsa uygulama silinmiş (#1158).
+        if (KnownInstalled is null && SamsungAppKnowledge.ForgetsOnList(presence)) SamsungAppKnowledge.AppMissing(host);
         if (SamsungAppKnowledge.ActionFor(false, presence) is null)
         {
             SamsungAppKnowledge.ReportNotSent(host, presence);
@@ -501,10 +553,10 @@ public static class SamsungDiscovery
         var tvs = new List<LgTv>();
         foreach (var host in hosts.Distinct().Order(StringComparer.Ordinal))
         {
-            string? name = null;
-            try { name = SamsungMessages.DeviceName(await Http.GetStringAsync($"http://{host}:8001/api/v2/", cancellationToken)); }
+            LgTv? tv = null;
+            try { tv = SamsungMessages.Tv(host, await Http.GetStringAsync($"http://{host}:8001/api/v2/", cancellationToken)); }
             catch (Exception) { /* ad okunamazsa genel ad kullanılır */ }
-            tvs.Add(new LgTv(name ?? "Samsung TV", host, TvBrand.Samsung));
+            tvs.Add(tv ?? new LgTv("Samsung TV", host, TvBrand.Samsung));
         }
         if (tvs.Count > 0) return tvs;
 
@@ -514,8 +566,8 @@ public static class SamsungDiscovery
         {
             try
             {
-                if (SamsungMessages.DeviceName(await Http.GetStringAsync($"http://{host}:8001/api/v2/", cancellationToken)) is { } name)
-                    tvs.Add(new LgTv(name, host, TvBrand.Samsung));
+                if (SamsungMessages.Tv(host, await Http.GetStringAsync($"http://{host}:8001/api/v2/", cancellationToken)) is { } tv)
+                    tvs.Add(tv);
             }
             catch (Exception error) when (error is HttpRequestException or TaskCanceledException) { }
         }

@@ -50,7 +50,10 @@ public sealed class AppearanceEditor : Grid
     private readonly WrapPanel textSwatches = new();
     private readonly StackPanel nameArea = new();
     private readonly RadioButton[] darknessButtons = new RadioButton[3];
-    private readonly RadioButton[] nameModes = new RadioButton[3];
+    /// <summary>"Örtsün"de en yeni satırın hep tam koyu kaldığını söyleyen not (Mac/iPhone/Android aynı).</summary>
+    private readonly TextBlock darknessNote = new() { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+    private SubtitlePlacement shownPlacement;
+    private readonly RadioButton[] nameModes = new RadioButton[4];
     private int background;
     private int text;
     private int nameMode = 1;
@@ -66,6 +69,8 @@ public sealed class AppearanceEditor : Grid
         ColumnDefinitions.Add(new ColumnDefinition());
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Sp.V("l")) });
         ColumnDefinitions.Add(new ColumnDefinition());
+        // Dar pencerede ayarlar önizlemenin altına iner (SettingsView'daki iki sütunlu sayfalarla aynı eşik).
+        Responsive.SetStackBelow(this, Responsive.TwoColumnMin);
         var l = Localizer.Current;
 
         // Sol: önizleme (Mac: "TV'deki altyazılar" kartı).
@@ -126,11 +131,15 @@ public sealed class AppearanceEditor : Grid
         }
         backgroundName.SetResourceReference(StyleProperty, "HintText");
         right.Children.Add(Unit("Background Color", backgroundSwatches, backgroundName));
+        // "Örtsün"de en yeni satır her koyulukta tam opak (OverlayPlacement.BoxOpacity); ayar bunu söylemeyince "koyuluk
+        // ayarlanamıyor" sanılıyordu (X ve Google Play, beta.107). Not yerleşime göre Preview'da açılır.
+        darknessNote.Text = l["With Cover, the newest line's box always stays fully dark so the English subtitle can't show through. Darkness applies to earlier lines and to the other placements."];
+        darknessNote.SetResourceReference(StyleProperty, "HintText");
         right.Children.Add(Unit("Darkness", Segments(["Light", "Medium", "Dark"], darknessButtons, index =>
         {
             SaveBackground();
             Preview();
-        })));
+        }), darknessNote));
 
         for (var i = 0; i < TextColors.Length; i++)
         {
@@ -150,7 +159,7 @@ public sealed class AppearanceEditor : Grid
         textName.SetResourceReference(StyleProperty, "HintText");
         right.Children.Add(Unit("Text Color", textSwatches, textName));
 
-        var modes = Segments(["Same as Text", "Single Color", "By Character"], nameModes, index =>
+        var modes = Segments(["Same as Text", "Single Color", "By Character", "Whole Line"], nameModes, index =>
         {
             nameMode = index;
             SaveNames();
@@ -170,6 +179,13 @@ public sealed class AppearanceEditor : Grid
         loading = false;
         ShowNameArea();
         Preview();
+        // Yerleşim Ayarlar'ın başka biriminde değişir; önizleme ve not yeni yerleşime göre yeniden çizilir.
+        shownPlacement = controller.Settings.Style.Placement;
+        controller.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName != nameof(AppController.Settings) || controller.Settings.Style.Placement == shownPlacement) return;
+            Dispatcher.BeginInvoke(Preview);
+        };
     }
 
     /// <summary>Kayıttan: boyut eşlemesi, zemin rengi ve koyuluğu, yazı rengi, karakter adı.</summary>
@@ -187,7 +203,7 @@ public sealed class AppearanceEditor : Grid
         text = Math.Max(0, Array.FindIndex(TextColors, item => Hex(item.Value) == style.TextRgb));
         if (style.TextHex is null && style.TextColor == SubtitleTextColor.Yellow) text = 2;
         ((ColorSwatch)textSwatches.Children[text]).IsChecked = true;
-        nameMode = !settings.SpeakerColors || style.NameColorMode == NameColorMode.Text ? 0 : style.NameColorMode == NameColorMode.Single ? 1 : 2;
+        nameMode = !settings.SpeakerColors || style.NameColorMode == NameColorMode.Text ? 0 : style.NameColorMode == NameColorMode.Single ? 1 : style.NameColorMode == NameColorMode.Line ? 3 : 2;
         singleName = Math.Max(0, Array.FindIndex(NameColors, item => Hex(item.Value) == SubtitleStyle.Hex(style.NameHex)));
         var known = controller.SpeakerBook.Known;
         if (known.Count > 0) characters = [.. known.Take(8).Select(person => Title(person.Key))];
@@ -227,7 +243,7 @@ public sealed class AppearanceEditor : Grid
     /// <summary>Karakter adı: Yazıyla Aynı konuşan renklerini kapatır; Tek Renk ve Karaktere Göre açar.</summary>
     private void SaveNames()
     {
-        var mode = nameMode switch { 0 => NameColorMode.Text, 1 => NameColorMode.Single, _ => NameColorMode.Speaker };
+        var mode = nameMode switch { 0 => NameColorMode.Text, 1 => NameColorMode.Single, 3 => NameColorMode.Line, _ => NameColorMode.Speaker };
         var chosen = characters.Select((name, index) => (name.ToLowerInvariant(), Hex(NameColors[perCharacter[index]].Value)))
             .ToDictionary(item => item.Item1, item => item.Item2);
         Save(style => style with { NameColorMode = mode, NameHex = Hex(NameColors[singleName].Value), CharacterColors = chosen }, speakerColors: nameMode != 0);
@@ -288,9 +304,12 @@ public sealed class AppearanceEditor : Grid
     {
         if (loading) return;
         var l = Localizer.Current;
-        var darkness = Darkness[Math.Max(0, Array.FindIndex(darknessButtons, b => b.IsChecked == true))] / 100.0;
+        var darknessPercent = Darkness[Math.Max(0, Array.FindIndex(darknessButtons, b => b.IsChecked == true))];
+        var darkness = darknessPercent / 100.0;
         // Önizleme (Mac ile aynı): kaydırıcıdaki boyun yarısı.
         var bg = Backgrounds[background].Value;
+        var placement = shownPlacement = controller.Settings.Style.Placement;
+        darknessNote.Visibility = OverlayPlacement.DarknessFixedByCover(placement, bg is null ? 0 : darknessPercent) ? Visibility.Visible : Visibility.Collapsed;
         var fg = TextColors[text].Value;
         backgroundName.Text = l.Format("Selected: %@.", l[Backgrounds[background].Name]);
         textName.Text = l.Format("Selected: %@.", l[TextColors[text].Name]);
@@ -300,14 +319,20 @@ public sealed class AppearanceEditor : Grid
             var nameColor = nameMode == 0 ? fg : nameMode == 1 ? NameColors[singleName].Value : NameColors[perCharacter[i % perCharacter.Length]].Value;
             var line = new TextBlock { FontWeight = FontWeights.SemiBold, FontSize = Math.Round(size.Value * 0.5), Foreground = new SolidColorBrush(fg), TextAlignment = TextAlignment.Center };
             line.Inlines.Add(new System.Windows.Documents.Run(Sample[i].Name + ":") { Foreground = new SolidColorBrush(nameColor) });
-            line.Inlines.Add(new System.Windows.Documents.Run(" " + Sample[i].Line));
+            // Tüm Satır: cümle de karakterin renginde.
+            line.Inlines.Add(new System.Windows.Documents.Run(" " + Sample[i].Line) { Foreground = new SolidColorBrush(nameMode == 3 ? nameColor : fg) });
             // Zeminsizken okunurluk gölgesi; zeminliyken plakanın yumuşak gölgesi (Mac SubtitlePreviewBox).
             if (bg is null) line.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 3, ShadowDepth = 1, Opacity = 0.85, Color = Colors.Black };
             previewLines.Children.Add(new Border
             {
                 Effect = bg is null ? null : new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 16, ShadowDepth = 5, Direction = 270, Opacity = 0.3, Color = Colors.Black },
                 Child = line, Padding = Sp.T("s", "titleBody", "s", "titleBody"), CornerRadius = new CornerRadius(10), Margin = Sp.T("0", "titleBody", "0", "0"), HorizontalAlignment = HorizontalAlignment.Center,
-                Background = bg is { } color ? new SolidColorBrush(Color.FromArgb((byte)(darkness * 255), color.R, color.G, color.B)) : Brushes.Transparent,
+                // Zemin TV'deki gibi (OverlayPlacement.BoxOpacity; Mac SubtitlePreviewBox aynı): "Örtsün"de en alttaki (en yeni)
+                // satır her koyulukta tam opak, önceki satırlar koyuluğun %83'ü. Eskiden hepsi koyulukla çiziliyordu.
+                Background = bg is { } color
+                    ? new SolidColorBrush(Color.FromArgb((byte)Math.Round(OverlayPlacement.BoxOpacity(darknessPercent, placement == SubtitlePlacement.Cover, i == Sample.Length - 1) * 255),
+                        color.R, color.G, color.B))
+                    : Brushes.Transparent,
             });
         }
         // Yarı saydam zemin TV görüntüsüyle (orta ton) karışır; kontrast karışık renge göre.

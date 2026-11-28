@@ -6,15 +6,110 @@
   var NETWORK_STATUS = ['luna://com.webos.service.connectionmanager/getStatus', 'luna://com.palm.connectionmanager/getStatus'];
 
   // connectionmanager/getStatus yanıtındaki adres: bağlı kablolu, sonra bağlı kablosuz, sonra herhangi biri; yoksa null.
-  function addressFromStatus(msg) {
+  function networkFromStatus(msg) {
     var status;
     try { status = JSON.parse(msg) || {}; } catch (e) { return null; }
     var wired = status.wired || {};
     var wifi = status.wifi || {};
-    if (wired.state === 'connected' && wired.ipAddress) return wired.ipAddress;
-    if (wifi.state === 'connected' && wifi.ipAddress) return wifi.ipAddress;
-    return wired.ipAddress || wifi.ipAddress || null;
+    var pick = null;
+    if (wired.state === 'connected' && wired.ipAddress) pick = wired;
+    else if (wifi.state === 'connected' && wifi.ipAddress) pick = wifi;
+    else if (wired.ipAddress) pick = wired;
+    else if (wifi.ipAddress) pick = wifi;
+    // Ağ maskesi (connectionmanager "netmask", ör. "255.255.252.0"): app.js /24'ten büyük ağları da tarar (en çok /22).
+    return pick ? { ip: pick.ipAddress, mask: pick.netmask || null } : null;
   }
+
+  // --- Ekran ölçüsü (#1098) ---
+  // Ortak index.html'deki <meta name="viewport" content="width=1920"> Android TV'nin WebView'i için eklendi (#7) ama LG
+  // paketine de giriyor. LG 43LH590V'de (webOS 3.x, 05.70.50) sayfa ekranın yalnız sol üst kısmına çiziliyordu: panelin
+  // alt yarısı ekranın ortasında kesik, yalnız sol üstteki çeviriler görünüyor. Bu TV'nin tarayıcısı ekranı 1920'den dar
+  // bildirince sabit 1920 görünüm küçültülmeden büyük çiziliyor. Ekran 1920 ya da daha genişse (piksel oranı ne olursa
+  // olsun) hiçbir şey değişmez. Değilse görünüm
+  // ekran genişliğinde açılır, sayfa CSS zoom ile 1920x1080 uzayına sığdırılır; app.js ölçüleri COUCHSUBS_ZOOM'a böler
+  // (fitPanel, altyazı ve ek alanlar 1920x1080 uzayında kalır).
+  var PAGE_WIDTH = 1920;
+  // LG'nin tek görüntü modu (Android TV'deki "Katman"/"Uygulama içinde" seçimi LG'de yok).
+  var DISPLAY_MODE = 'in-app';
+  var PAGE_HEIGHT = 1080;
+  var screenFit = { content: 'width=' + PAGE_WIDTH, zoom: 1 };
+
+  // Ekranın bildirdiği ölçü (CSS pikseli) ve piksel oranı → { content: görünüm ya da null (dokunulmaz), zoom }.
+  function viewportPlan(screenWidth, screenHeight, ratio) {
+    if (!(screenWidth > 0) || !(screenHeight > 0)) return { content: null, zoom: 1 };
+    // LG siyah ekran (X, 27 Kas; LG C6 2026, webOS 26 ve güncellemeden sonra başka LG'ler): ekranı 1920 ya da daha geniş
+    // bildiren TV'ye piksel oranı ne olursa olsun dokunulmaz. 0.9.114'ten beri oranı 1 olmayan 1920/4K TV'de de görünüm
+    // ekran genişliğine alınıyordu; 0.9.114'ten önce hiçbir 1920 LG'nin görünümü değişmiyordu. Sığdırma yalnız grafik
+    // katmanı gerçekten dar olan TV içindir (#1098: 43LH590V "scr 1280x720 dpr 1"; 960x540 oran 2).
+    if (screenWidth >= PAGE_WIDTH) return { content: null, zoom: 1 };
+    var zoom = Math.round(Math.min(screenWidth / PAGE_WIDTH, screenHeight / PAGE_HEIGHT) * 10000) / 10000;
+    return { content: 'width=device-width', zoom: zoom > 0 && zoom < 1 ? zoom : 1 };
+  }
+
+  function fitScreen() {
+    try {
+      var scr = window.screen || {};
+      var plan = viewportPlan(scr.width, scr.height, window.devicePixelRatio);
+      if (!plan.content) return;
+      var meta = document.querySelector('meta[name="viewport"]');
+      if (meta) meta.setAttribute('content', plan.content);
+      screenFit.content = plan.content;
+      screenFit.zoom = plan.zoom;
+      if (plan.zoom !== 1) {
+        document.documentElement.style.zoom = String(plan.zoom);
+        window.COUCHSUBS_ZOOM = plan.zoom;
+      }
+    } catch (e) {}
+  }
+  fitScreen();
+
+  // Tanı satırı: ekranın bildirdiği ölçü, piksel oranı, görünüm ve sayfanın gördüğü alan
+  // ("scr 1920x1080 dpr 1 vp 1920 iw 1920x1080"; düzeltildiyse "vp device z 0.5").
+  function screenText() {
+    try {
+      var scr = window.screen || {};
+      var dpr = window.devicePixelRatio || 1;
+      var root = document.documentElement || {};
+      var iw = root.clientWidth || window.innerWidth || 0;
+      var ih = root.clientHeight || window.innerHeight || 0;
+      var text = 'scr ' + (scr.width || '?') + 'x' + (scr.height || '?') + ' dpr ' + Math.round(dpr * 100) / 100 +
+        ' vp ' + (screenFit.content === 'width=device-width' ? 'device' : PAGE_WIDTH) +
+        (screenFit.zoom !== 1 ? ' z ' + screenFit.zoom : '') + ' iw ' + iw + 'x' + ih;
+      // Ölçek varsa (#1098): görünüm sayfa ayrıştırılırken mi alındı (early), tarayıcının görünüm alanı (in: innerWidth x
+      // innerHeight; LG grafik çözünürlüğü) ve ekranın sağ alt köşesinin sayfaya düşüp düşmediği (br: oradaki öğe, "-"
+      // ise sayfa orada çizilmiyor; 43LH590V'de sayfa yalnız sol üst 1280x720'de çiziliyordu).
+      if (screenFit.zoom !== 1 || window.COUCHSUBS_EARLY_VIEWPORT) {
+        var corner = null;
+        try {
+          var w = window.innerWidth || 0;
+          var h = window.innerHeight || 0;
+          corner = document.elementFromPoint ? document.elementFromPoint(Math.floor(w * 0.95), Math.floor(h * 0.95)) : null;
+        } catch (e) {}
+        text += (window.COUCHSUBS_EARLY_VIEWPORT ? ' early' : '') + ' in ' + (window.innerWidth || 0) + 'x' +
+          (window.innerHeight || 0) + ' br ' + (corner ? (corner.id || corner.tagName || '?') : '-');
+      }
+      return text;
+    } catch (e) {
+      return 'scr ?';
+    }
+  }
+
+  // #1098: tanı satırı yalnız TV'deki bilgi panelinde görünüyordu; 0.9.120'nin günlüğünde 43LH590V'nin "iw/in/br"
+  // değerleri yoktu. Sayfa ölçekliyse ya da görünüm 1920 değilse satır açılıştan 2 sn sonra bir kez bilgisayarın/telefonun
+  // günlüğüne de yazılır ("screen scr 1280x720 dpr 1 vp device z 0.6667 iw 1920x1080 early in 1280x720 br subtitle ·
+  // webOS 3.0.0 43LH590V-ZE cr38"). 1280x720 paketle (appinfo resolution, LgHdPackage) "in 1280x720" ve dolu br beklenir.
+  setTimeout(function () {
+    try {
+      var odd = screenFit.zoom !== 1 || window.COUCHSUBS_EARLY_VIEWPORT ||
+        (window.innerWidth > 0 && window.innerWidth !== PAGE_WIDTH);
+      if (odd) tvLog('screen ' + screenText() + ' · ' + systemText());
+    } catch (e) {}
+    // LG siyah ekran (X, 27 Kas; LG C6 2026 ve güncellemeden sonra başka LG'ler; günlük yoktu): TV'nin sürümü, modeli,
+    // görüntü modu ve ekranı her açılışta bir kez bilgisayarın/telefonun günlüğüne gider ("tv webOS 26.0.0 OLED65C6...
+    // cr120 dev 3840x2160 uhd · mode in-app · scr 1920x1080 dpr 1 vp 1920 iw 1920x1080"). LG'de Katman yok: PS5'in
+    // görüntüsü hep uygulamanın içinde, <video> (ext://hdmi) ile çizilir.
+    try { tvLog('tv ' + systemText() + ' · mode ' + DISPLAY_MODE + ' · ' + screenText()); } catch (e2) {}
+  }, 2000);
 
   // --- Konsolun girişi ---
   // luna://com.webos.service.eim/getAllInputStatus LG'nin TV belgelerinde yok (LG'nin geliştirici forumu: "giriş durumunu
@@ -76,7 +171,8 @@
     lastTime: -1, lastAdvanceAt: 0, advances: 0, playTried: false, sawUnpaused: false,
     pending: null, building: null, checkTimer: null, soonTimer: null, soonStrict: false, wasHidden: false,
     stalls: 0, stallNote: '', stallRebuiltAt: 0, stallTimer: null,
-    stallVideo: null, stallTime: 0, stallRebuilds: [], firstFrameAt: 0
+    stallVideo: null, stallTime: 0, stallFrames: -1, stallAt: 0, stallRebuilds: [], firstFrameAt: 0,
+    lastFrames: -1, flowing: false, stallAge: -1, stallBlind: false, noPictureLogged: null
   };
 
   function nowMs() { return new Date().getTime(); }
@@ -201,18 +297,176 @@
   var NOISE_LEARN_MS = 2 * 60000;
   var NOISE_DOUBT_MS = 3 * 60000;
   var NOISE_KEY = 'couchsubs.hdmiStallNoise';
-  var noise = { known: readNoise(), learnTimer: null, ignoredAt: 0, doubted: false };
+  var noise = { known: readFlag(NOISE_KEY), learnTimer: null, ignoredAt: 0, doubted: false };
+  //
+  // 0.9.87 (#1055, aynı TV, 0.9.84 + beta.89): "çeviriyi başlattığımda ve PS tuşuna bastığımda hâlen 3-4 kez siyah
+  // ekran gidip geliyor; üçü art arda, sonuncusu ~10 sn sonra". 0.9.82'nin öğrenmesi ancak ilk oturumda sınır dolup
+  // NOISE_LEARN_MS geçtikten sonra yazıyordu: ilk oturum (ve öğrenme hiç bitmediyse her oturum) hâlâ üç kurmaydı. Ayrıca
+  // 'stalled' sonrası tek ölçüt 1,5 sn içinde currentTime'ın ilerlemesiydi; kare sayacını (getVideoPlaybackQuality,
+  // webkitDecodedFrameCount) ilerleten ya da currentTime'ı seyrek/yeni görüntüde geç ilerleten TV'de akan görüntü
+  // "donmuş" sayılıyordu. Artık:
+  // - Görüntünün akışı currentTime YA DA kare sayacıyla ölçülür (progressMark/progressedSince); gözcünün durmuş sayaç
+  //   işareti ve öne gelişin sıkı denetimi de ikisine bakar.
+  // - Akışını ölçebildiğimiz TV'de (bu <video>'da ya da daha önce sayaç ilerledi; FLOW_KEY ile saklanır) 'stalled'dan
+  //   sonra STALL_FREEZE_MS boyunca STALL_POLL_MS'de bir bakılır: sayaç bir kez ilerlerse görüntü akıyordur, dokunulmaz
+  //   ve sınırdan düşülmez ("stall <n> ok"). Yalnız bu süre boyunca hiç ilerlemezse (görüntü gerçekten dondu) kurulur.
+  //   Bu ilk oturumda da böyledir; öğrenmeyi beklemez.
+  // - Sayacı hiç ilerlemeyen TV'de (#643, t=) sayfa akan görüntüyü siyah ekrandan ayıramaz: 0.9.82 gibi.
+  // - Tanıda "fr <n>" (kare sayacı varsa) ve "flow" (t= iken akış yine ölçülebiliyor: kare sayacı ya da kayıt).
+  var STALL_FREEZE_MS = 4000;
+  var STALL_POLL_MS = 500;
+  var FLOW_KEY = 'couchsubs.hdmiFlowCounter';
+  var flow = { known: readFlag(FLOW_KEY) };
 
-  function readNoise() {
-    try { return window.localStorage.getItem(NOISE_KEY) === '1'; } catch (e) { return false; }
+  function readFlag(key) {
+    try { return window.localStorage.getItem(key) === '1'; } catch (e) { return false; }
+  }
+
+  function writeFlag(key, on) {
+    try {
+      if (on) window.localStorage.setItem(key, '1');
+      else window.localStorage.removeItem(key);
+    } catch (e) {}
   }
 
   function saveNoise(known) {
     noise.known = known;
+    writeFlag(NOISE_KEY, known);
+  }
+
+  // <video>'nun çözülen/gösterilen kare sayısı; TV vermiyorsa -1.
+  function frameCount(video) {
+    var count = -1;
     try {
-      if (known) window.localStorage.setItem(NOISE_KEY, '1');
-      else window.localStorage.removeItem(NOISE_KEY);
+      if (typeof video.getVideoPlaybackQuality === 'function') {
+        var quality = video.getVideoPlaybackQuality();
+        if (quality && typeof quality.totalVideoFrames === 'number') count = Math.max(count, quality.totalVideoFrames);
+      }
     } catch (e) {}
+    try {
+      if (typeof video.webkitDecodedFrameCount === 'number') count = Math.max(count, video.webkitDecodedFrameCount);
+    } catch (e2) {}
+    return count;
+  }
+
+  function progressMark(video) {
+    return { time: Number(video.currentTime) || 0, frames: frameCount(video) };
+  }
+
+  // Görüntü işaretten bu yana aktı mı (currentTime ya da kare sayacı ilerledi). Aktıysa TV'nin akışı ölçülebilir.
+  function progressedSince(video, mark) {
+    var now = progressMark(video);
+    var moved = now.time > mark.time || now.frames > Math.max(mark.frames, 0);
+    if (moved) noteFlow();
+    return moved;
+  }
+
+  // Bu TV görüntünün akışını gösteriyor (sayaç en az bir kez ilerledi).
+  function noteFlow() {
+    hdmi.flowing = true;
+    if (flow.known) return;
+    flow.known = true;
+    writeFlag(FLOW_KEY, true);
+  }
+
+  // 'stalled'dan sonra akış ölçülerek beklenebilir mi.
+  function flowMeasurable() {
+    return hdmi.flowing || flow.known;
+  }
+
+  // 0.9.94 (#1055; LG 65UR91006LA webOS 33.31.75, OLED65C46LA): "hdmi playing rs4 1920x1080 t= fr 0 · rebuilt 1 (resume)
+  // · ev stalled · stall 2 noise". Bu TV'ler kare sayacını veriyor ama hep 0 (fr 0) ve currentTime'ı ilerletmiyor (t=):
+  // sayfa akışı hiç ölçemiyor. Öne gelişin sıkı denetimi "sayaç ilerlemedi" diye sağlam görüntüyü her PS tuşunda yeniden
+  // kuruyor, 'stalled' da çeviri başında kurduruyordu (ekran art arda kararıyordu). Artık böyle bir TV'de görüntü
+  // "oynuyor" (rs>=2, duraklamamış, hata yok) iken ne öne geliş ne 'stalled' kurdurur ("stall <n> blind"); kurma yalnız
+  // <video> hatası/bitmesi/boşalması (gözcü), giriş değişmesi ya da kullanıcının girişi yeniden seçmesiyle olur. Kare
+  // sayacı hiç olmayan (#643) ya da akışı ölçülebilen (#1153) TV'lerde davranış aynı.
+  function flowBlind(video) {
+    return !!video && !flowMeasurable() && frameCount(video) === 0 && !video.error && !video.paused && !video.ended &&
+      (video.readyState >= 2 || video.videoWidth > 0);
+  }
+
+  // 0.9.111 (#1323; LG OLED55CS3VA, webOS 43.21.96, telefonla, 0.9.108): çeviri sırasında ekran kararıp öyle kalıyor.
+  // Panel: "hdmi playing rs4 1920x1080 t= fr 0 · ev stalled · stall 1 blind · rl 3", bg 3; sonrakinde bg 5, rl 7,
+  // "saver reply failed: The response is too late @2", bağlantı yok/bağlı. "rebuilt" hiç yok: sayfa <video>'ya hiç
+  // dokunmadı (yeniden kurma, sayfa yenileme, giriş açma yok). Bu TV de akışı göstermiyor (t=, fr 0); 0.9.94'ten beri
+  // böyle TV'de ne 'stalled' ne öne geliş kurdurur, siyah ekran kendiliğinden toparlanmazsa kullanıcı girişi yeniden
+  // seçene kadar siyah kalır. Ekran koruyucu sorusu ilk karartmadan sonra geldi (ilk fotoğrafta "saver registered",
+  // ekran zaten siyah): geç yanıt kararmanın nedeni değil, sayfanın o sırada arka planda/askıda kalmasının (bg) izi;
+  // yanıtı yalnız denetimi öne çeker, kurdurmaz. 65UR91006LA'da (#1055) aynı kural PS tuşundan dönüşteki kararmayı
+  // gidermişti: sayfa iki TV'yi ayıramaz. Artık:
+  // - Akışı görünmeyen TV'de oturmuş görüntüde (ilk kareden STALL_FRESH_MS sonra) ve öne gelişten BLIND_RETURN_MS sonra
+  //   gelen 'stalled' görüntünün gerçekten düştüğü andır (ör. uzaktan oynatma başlarken HDMI yeniden el sıkışır): <video>
+  //   STALL_CHECK_MS sonra bir kez yeniden kurulur, STALL_REBUILD_WINDOW_MS içinde en çok BLIND_STALL_MAX kez. Yeni
+  //   <video>'nun taze 'stalled'ı ve öne gelişteki 'stalled' eskisi gibi dokunulmaz (#1055'in kararmaları).
+  // - Dokunulmayan 'stalled' ya da öne gelişten BLIND_DOUBT_MS içinde kullanıcı aynı girişi yeniden seçerse (ekran
+  //   siyahtı) TV "öne gelişte kararan TV" olarak saklanır (BLACK_KEY): artık öne gelişte ve oturmuş görüntüdeki
+  //   'stalled'da 0.9.94 öncesi gibi kurulur; taze 'stalled' yine dokunulmaz.
+  // - Tanıda 'stalled'ın ilk kareden kaç sn sonra geldiği ("stall 1 blind 42s"), öne gelişte dokunulmayan görüntü
+  //   ("blind resume <n>") ve öğrenilmiş TV ("blk") yazar.
+  //
+  // 0.9.116 (beta.102-104, iki kullanıcı: "son TV güncellemesinden sonra ekran sürekli göz kırpıyor, gidip geliyor"):
+  // 0.9.111'in kuralı akışı görünmeyen TV'de oturmuş görüntünün her 'stalled'ını görüntünün düşmesi sayıyordu. Bu TV'lerin
+  // bir kısmı (#1055: 65UR91006LA, OLED65C46LA) 'stalled'ı sağlam görüntüde de gönderiyor; sayfa ikisini ayıramaz. Sınır
+  // 10 dakikada iki kurmaydı ve pencere kaydıkça baştan doluyordu: sağlam görüntü oyun boyunca 10 dakikada iki kez
+  // kararıp HDR rozetiyle geri geliyordu (kod yolu; gerçek TV günlüğüyle doğrulanmadı, "TV olayları" satırları doğrular).
+  // Öğrenilmiş TV'de (BLACK_KEY) ise her öne geliş (PS tuşu, bekçinin yeniden açması) <video>'yu kuruyordu; yeniden
+  // kurulan HDMI el sıkışması konsolun CEC ile TV'yi yine kendi girişine geçirmesine, bekçinin uygulamayı yine öne
+  // getirmesine yol açabilir (döngü). Artık:
+  // - Öğrenilmemiş TV'de oturmuş görüntünün 'stalled'ı bir HDMI oturumunda (giriş açılışından ya da kullanıcının girişi
+  //   yeniden seçmesinden beri) en çok BLIND_SESSION_MAX kez kurdurur (#1323'ün ilk kararması yine düzelir). Sonrakiler
+  //   dokunulmaz ("blind"); ardından kullanıcı girişi yeniden seçerse (ekran siyahtı) TV öğrenilir ve sınır öğrenilmiş
+  //   TV'ninkine çıkar.
+  // - Öğrenilmiş TV'de öne gelişteki kurma BLIND_RESUME_WINDOW_MS içinde en çok BLIND_RESUME_MAX kez; fazlası döngüdür,
+  //   dokunulmaz ("blind loop <n>").
+  // - Her yeniden kurma, giriş açılışı, sayfa yenilemesi ve uygulamanın yeniden açılması nedeniyle birlikte TV olay
+  //   günlüğüne yazılır (app.js tvLog; bilgisayarın/telefonun günlüğüne gider).
+  var BLIND_RETURN_MS = 30000;
+  var BLIND_STALL_MAX = 2;
+  var BLIND_SESSION_MAX = 1;
+  var BLIND_RESUME_MAX = 3;
+  var BLIND_RESUME_WINDOW_MS = 5 * 60000;
+  var BLIND_DOUBT_MS = 3 * 60000;
+  var BLACK_KEY = 'couchsubs.hdmiBlindBlack';
+  var black = { known: readFlag(BLACK_KEY), skippedAt: 0, resumeSkips: 0, returnedAt: 0, rebuilds: [],
+    sessionRebuilds: 0, resumes: [], loopSkips: 0 };
+
+  // TV olay günlüğü (app.js; yoksa sessiz).
+  function tvLog(text) {
+    try { if (typeof window.COUCHSUBS_TVLOG === 'function') window.COUCHSUBS_TVLOG(text); } catch (e) {}
+  }
+
+  // Akışı görünmeyen TV'de dokunulmayan görüntü: kullanıcı kısa süre içinde girişi yeniden seçerse siyahtı.
+  function noteBlindSkip(now) {
+    black.skippedAt = now;
+  }
+
+  // Kullanıcı aynı girişi yeniden seçti (showHdmi): dokunulmayan görüntüden kısa süre sonraysa TV saklanır.
+  function noteBlindReselect(now) {
+    if (!black.skippedAt || now - black.skippedAt >= BLIND_DOUBT_MS) return;
+    black.skippedAt = 0;
+    if (black.known) return;
+    black.known = true;
+    writeFlag(BLACK_KEY, true);
+    tvLog('hdmi blind black learned (same input reselected)');
+  }
+
+  // Akışı görünmeyen TV'de bu 'stalled' görüntüyü yeniden kurdurur mu (oturmuş görüntü, öne gelişin hemen ardı değil).
+  function blindStallActs(now) {
+    if (freshPicture(now)) return false;
+    if (!black.known) {
+      if (black.returnedAt && now - black.returnedAt < BLIND_RETURN_MS) return false;
+      // 0.9.116: öğrenilmemiş TV'de oturum başına bir kez (sağlam görüntüde de 'stalled' gönderen TV göz kırpmasın).
+      if (black.sessionRebuilds >= BLIND_SESSION_MAX) return false;
+    }
+    while (black.rebuilds.length && now - black.rebuilds[0] >= STALL_REBUILD_WINDOW_MS) black.rebuilds.shift();
+    return black.rebuilds.length < BLIND_STALL_MAX;
+  }
+
+  // Öğrenilmiş TV'de öne gelişte görüntü yeniden kurulsun mu (0.9.116): kısa sürede çok öne geliş döngüdür.
+  function blindResumeActs(now) {
+    while (black.resumes.length && now - black.resumes[0] >= BLIND_RESUME_WINDOW_MS) black.resumes.shift();
+    return black.resumes.length < BLIND_RESUME_MAX;
   }
 
   // Görüntünün ilk karesinden bu yana STALL_FRESH_MS geçmedi.
@@ -435,6 +689,17 @@
     readVolume(function (muted) { if (sound.mutedBefore === null) sound.mutedBefore = muted; });
   }
 
+  // 0.9.98 (X, üç bildirim: LG webOS; Hi-Level Android TV + AV yükseltici; Android TV): "TV uygulaması açıkken görüntü
+  // var, ses yok; PS5'in kendi girişine geçince ses geliyor". Bu sayfa <video>'yu kısmıyor (audioText "snd on v100"),
+  // ses adımları varsayılan kapalı (#643). Kök neden doğrulanmadı; tahmin, TV'nin uygulama içindeki HDMI yolunun PS5'in
+  // sıkıştırılmış sesini (Dolby/DTS) ARC/eARC'a geçirmemesi. Ses adımları kapalıyken TV'nin ses çıkışı, dijital ses çıkışı
+  // ve ses düzeyi hiç okunmuyordu, tanı satırında "out/dig/tv" boş kalıyordu. Artık açılışta (HDMI <video>'su yokken)
+  // bir kez okunur: #643'ün şüphelendiği an (görüntü oynarken okuma) değil. <video>'ya ve TV sesine dokunulmaz.
+  function readSoundAtLaunch() {
+    if (soundEnabled()) return;
+    try { readSoundSettings(); } catch (e) {}
+  }
+
   function buildVideo() {
     // Görüntü gelene kadar 0.9.46'daki kurulumun aynısı (ses adımları: soundSoon).
     var video = document.createElement('video');
@@ -450,6 +715,8 @@
     hdmi.lastTime = -1;
     hdmi.lastAdvanceAt = hdmi.builtAt;
     hdmi.advances = 0;
+    hdmi.lastFrames = -1;
+    hdmi.flowing = false;
     hdmi.playTried = false;
     hdmi.sawUnpaused = false;
     hdmi.firstFrameAt = 0;
@@ -459,6 +726,11 @@
     function picture(kind) {
       return function () {
         if (!current()) return;
+        // HDMI katmanının durumu günlüğe (LG siyah ekran, 27 Kas): bu <video>'nun ilk karesi, ölçüsü ve kaç ms'de geldiği.
+        if (!hdmi.firstFrameAt) {
+          tvLog('hdmi picture ' + hdmi.port + ' ' + (video.videoWidth || 0) + 'x' + (video.videoHeight || 0) + ' rs' +
+            video.readyState + ' ' + kind + ' after ' + (nowMs() - hdmi.builtAt) + 'ms');
+        }
         if (!hdmi.firstFrameAt) hdmi.firstFrameAt = nowMs();
         hdmi.played = true;
         hdmi.everPlayed = true;
@@ -479,12 +751,14 @@
     video.addEventListener('error', function () {
       if (!current()) return;
       hdmi.lastError = describeError(video.error) || 'error';
+      tvLog('hdmi error ' + hdmi.port + ' ' + hdmi.lastError);
       hdmi.onStatus('inputError');
       schedule('error');
     });
     source.addEventListener('error', function () {
       if (!current()) return;
       hdmi.lastError = 'source';
+      tvLog('hdmi source error ' + hdmi.port);
       hdmi.onStatus('sourceError');
     });
     // Bu olaylar çalışan görüntüde de gelebilir: tek başlarına yeniden kurdurmaz, yalnız denetimi öne çeker.
@@ -507,6 +781,16 @@
     }
     // Denetim zaten bekliyorsa ya da kurma sıradaysa art arda gelen olay onu ertelemez.
     if (hdmi.stallTimer !== null || hdmi.pending !== null || hdmi.building !== null) return;
+    var blind = flowBlind(video);
+    if (blind) {
+      var at = nowMs();
+      hdmi.stallAge = hdmi.firstFrameAt ? Math.round((at - hdmi.firstFrameAt) / 1000) : -1;
+      if (!blindStallActs(at)) {
+        hdmi.stallNote = 'blind';
+        noteBlindSkip(at);
+        return;
+      }
+    }
     var now = nowMs();
     var fresh = freshPicture(now);
     // Bu TV her yeni <video>'da 'stalled' gönderiyor ve görüntü sağlam kalıyordu (0.9.82, öğrenildi): taze olaya dokunulmaz.
@@ -525,21 +809,34 @@
       return;
     }
     var waiting = !!hdmi.stallRebuiltAt && nowMs() - hdmi.stallRebuiltAt < STALL_EVENT_WAIT_MS;
-    hdmi.stallNote = waiting ? 'wait' : 'check';
+    hdmi.stallNote = blind ? 'blind check' : waiting ? 'wait' : 'check';
+    hdmi.stallBlind = blind;
     hdmi.stallVideo = video;
-    hdmi.stallTime = Number(video.currentTime);
+    var mark = progressMark(video);
+    hdmi.stallTime = mark.time;
+    hdmi.stallFrames = mark.frames;
+    hdmi.stallAt = now;
     clearTimeout(hdmi.stallTimer);
-    hdmi.stallTimer = setTimeout(function () {
+    // Görüntü akıyorsa (sayaç ilerledi) dokunulmaz. Akışı ölçülebilen TV'de STALL_FREEZE_MS boyunca beklenir; sayacı hiç
+    // ilerlemeyen TV'de 0.9.61'den beri olduğu gibi STALL_CHECK_MS sonra karar verilir.
+    function poll() {
       hdmi.stallTimer = null;
       if (hdmi.video !== video || !hdmi.host || pageHidden()) return;
       if (stallRecovered()) {
         hdmi.stallNote = 'ok';
         return;
       }
+      var waited = nowMs() - hdmi.stallAt;
+      var limit = flowMeasurable() ? STALL_FREEZE_MS : STALL_CHECK_MS;
+      if (waited < limit) {
+        hdmi.stallTimer = setTimeout(poll, Math.min(STALL_POLL_MS, limit - waited));
+        return;
+      }
       if (hdmi.pending !== null || hdmi.building !== null || !schedule('ev stalled', !waiting, true)) {
         hdmi.stallNote = 'busy';
       }
-    }, STALL_CHECK_MS);
+    }
+    hdmi.stallTimer = setTimeout(poll, STALL_POLL_MS);
   }
 
   // 'stalled' yüzünden son STALL_REBUILD_WINDOW_MS içinde STALL_REBUILD_MAX kez kuruldu mu.
@@ -551,7 +848,8 @@
   // 'stalled' olayından sonra görüntü kendiliğinden akmaya devam etti mi (sayaç ilerledi ve başka bozulma yok).
   function stallRecovered() {
     var video = hdmi.video;
-    return !!video && hdmi.stallVideo === video && Number(video.currentTime) > hdmi.stallTime && health(nowMs()) === '';
+    return !!video && hdmi.stallVideo === video &&
+      progressedSince(video, { time: hdmi.stallTime, frames: hdmi.stallFrames }) && health(nowMs()) === '';
   }
 
   // Görüntü sağlamsa '', değilse neden.
@@ -561,7 +859,16 @@
     if (!video.parentNode) return 'detached';
     if (video.error) return 'error';
     if (now - hdmi.builtAt < GRACE_MS) return '';
-    if (!(video.readyState >= 2 || video.videoWidth > 0)) return hdmi.played ? 'lost' : 'no picture';
+    if (!(video.readyState >= 2 || video.videoWidth > 0)) {
+      // Bu <video>'da görüntü hiç gelmedi: bir kez günlüğe (HDMI katmanının durumu; LG siyah ekran, 27 Kas).
+      if (!hdmi.played && hdmi.noPictureLogged !== video) {
+        hdmi.noPictureLogged = video;
+        tvLog('hdmi no picture ' + hdmi.port + ' rs' + video.readyState + ' ns' + video.networkState +
+          (video.paused ? ' paused' : '') + (hdmi.lastEvent ? ' ev ' + hdmi.lastEvent : '') + ' after ' +
+          Math.round((now - hdmi.builtAt) / 1000) + 's');
+      }
+      return hdmi.played ? 'lost' : 'no picture';
+    }
     if (video.paused || video.ended) {
       // Bu <video> hiç "oynuyor" görünmediyse (TV görüntüyü duraklamış sayarak gösteriyor olabilir) işaret sayılmaz.
       if (!hdmi.sawUnpaused) return '';
@@ -577,9 +884,15 @@
     hdmi.playTried = false;
     hdmi.sawUnpaused = true;
     var time = Number(video.currentTime);
-    if (time > hdmi.lastTime) {
-      if (hdmi.lastTime >= 0) hdmi.advances++;
-      hdmi.lastTime = time;
+    var frames = frameCount(video);
+    var framesMoved = frames >= 0 && hdmi.lastFrames >= 0 && frames > hdmi.lastFrames;
+    if (frames >= 0) hdmi.lastFrames = frames;
+    if (time > hdmi.lastTime || framesMoved) {
+      if (hdmi.lastTime >= 0) {
+        hdmi.advances++;
+        noteFlow();
+      }
+      hdmi.lastTime = Math.max(time, hdmi.lastTime, 0);
       hdmi.lastAdvanceAt = now;
     } else if (hdmi.advances >= 3 && now - hdmi.lastAdvanceAt >= STALL_MS) {
       // Sayaç bu <video>'da ilerliyordu, artık ilerlemiyor. Sayacı hiç ilerletmeyen TV'de bu işaret kullanılmaz.
@@ -602,7 +915,16 @@
       hdmi.stallRebuiltAt = nowMs();
       hdmi.stallRebuilds.push(hdmi.stallRebuiltAt);
       hdmi.stallNote = 'rebuilt';
+      // Akışı görünmeyen TV'de oturmuş görüntünün 'stalled'ı yüzünden kuruldu (#1323): ayrı sınır.
+      if (hdmi.stallBlind) {
+        black.rebuilds.push(hdmi.stallRebuiltAt);
+        black.sessionRebuilds++;
+      }
     }
+    tvLog('hdmi rebuild (' + reason + (reason === 'ev stalled' && hdmi.stallBlind ? ' blind' : '') +
+      (hdmi.stallAge >= 0 && reason === 'ev stalled' ? ' ' + hdmi.stallAge + 's' : '') + (black.known ? ' blk' : '') +
+      ' #' + hdmi.rebuilds + ')');
+    hdmi.stallBlind = false;
     clearTimeout(hdmi.stallTimer);
     hdmi.stallTimer = null;
     var old = hdmi.video;
@@ -683,13 +1005,31 @@
       if (reason) return schedule(reason, true);
       if (!strict || now - hdmi.builtAt < GRACE_MS) return;
       var video = hdmi.video;
-      var before = Number(video.currentTime);
+      var before = progressMark(video);
       hdmi.soonStrict = true;
       hdmi.soonTimer = setTimeout(function () {
         hdmi.soonTimer = null;
         hdmi.soonStrict = false;
         if (pageHidden() || hdmi.video !== video || hdmi.pending !== null || hdmi.building !== null) return;
-        if (Number(video.currentTime) > before) return;
+        if (progressedSince(video, before)) return;
+        // Akışı görünmeyen TV'de oynayan görüntüye dokunulmaz (0.9.94); öne gelişte kararan TV öğrenildiyse kurulur (#1323),
+        // kısa sürede çok öne gelişte değil (0.9.116, döngü).
+        if (flowBlind(video)) {
+          var at = nowMs();
+          if (!black.known) {
+            black.resumeSkips++;
+            noteBlindSkip(at);
+            return;
+          }
+          if (!blindResumeActs(at)) {
+            black.loopSkips++;
+            noteBlindSkip(at);
+            tvLog('hdmi resume skipped (blind loop ' + black.loopSkips + ')');
+            return;
+          }
+          if (schedule('resume', true)) black.resumes.push(at);
+          return;
+        }
         schedule('resume', true);
       }, 1500);
     }, delay);
@@ -697,10 +1037,14 @@
 
   function onVisibility() {
     if (pageHidden()) {
+      // Uygulama arkaya düştü (TV kendi girişine geçti, ana ekran ya da çökme öncesi): günlüğe bir kez.
+      if (!hdmi.wasHidden) tvLog('page hidden' + (hdmi.host ? ' (hdmi ' + (hdmi.played ? 'playing' : 'no picture') + ')' : ''));
       hdmi.wasHidden = true;
       return;
     }
+    if (hdmi.wasHidden) tvLog('page visible');
     var strict = hdmi.wasHidden;
+    if (strict) black.returnedAt = nowMs();
     hdmi.wasHidden = false;
     checkSoon(1500, strict);
   }
@@ -708,7 +1052,11 @@
   if (document.addEventListener) {
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('webkitvisibilitychange', onVisibility);
-    document.addEventListener('webOSRelaunch', function () { relaunches++; checkSoon(1500, false); });
+    document.addEventListener('webOSRelaunch', function () {
+      relaunches++;
+      tvLog('relaunch (webOS, rl ' + relaunches + ')');
+      checkSoon(1500, false);
+    });
   }
   if (window.addEventListener) window.addEventListener('focus', function () { checkSoon(1500, false); });
 
@@ -720,7 +1068,14 @@
       text += ' ' + (info.platformVersion || '?') + (info.modelName ? ' ' + info.modelName : '');
     } catch (e) {}
     var chrome = /Chrom(?:e|ium)\/(\d+)/.exec((window.navigator && window.navigator.userAgent) || '');
-    return text + (chrome ? ' cr' + chrome[1] : '');
+    text += chrome ? ' cr' + chrome[1] : '';
+    // Panelin TV'nin bildirdiği ölçüsü ve UHD (deviceInfo screenWidth/screenHeight/uhd; webOSTV.js'in okuduğu alanlar).
+    try {
+      var device = JSON.parse(window.PalmSystem.deviceInfo);
+      if (device.screenWidth && device.screenHeight) text += ' dev ' + device.screenWidth + 'x' + device.screenHeight;
+      if (device.uhd === true || device.uhd === 'true') text += ' uhd';
+    } catch (e2) {}
+    return text;
   }
 
   function hdmiText() {
@@ -735,18 +1090,90 @@
     if (video) {
       text += ' rs' + video.readyState + ' ' + (video.videoWidth || 0) + 'x' + (video.videoHeight || 0) +
         (hdmi.advances >= 3 ? ' t+' : ' t=');
+      var frames = frameCount(video);
+      if (frames >= 0) text += ' fr ' + frames;
+      // t+ zaten akışı gösteriyor; sayacı kare sayacından ya da önceki oturumdan biliniyorsa ayrıca yazılır.
+      if (hdmi.advances < 3 && flowMeasurable()) text += ' flow';
     }
     if (hdmi.rebuilds) text += ' · rebuilt ' + hdmi.rebuilds + ' (' + hdmi.reason + ')';
     if (hdmi.lastError) text += ' · last error ' + hdmi.lastError;
     if (hdmi.lastEvent) text += ' · ev ' + hdmi.lastEvent;
-    if (hdmi.stalls) text += ' · stall ' + hdmi.stalls + (hdmi.stallNote ? ' ' + hdmi.stallNote : '');
+    if (hdmi.stalls) {
+      text += ' · stall ' + hdmi.stalls + (hdmi.stallNote ? ' ' + hdmi.stallNote : '') +
+        (hdmi.stallAge >= 0 ? ' ' + hdmi.stallAge + 's' : '');
+    }
+    if (black.resumeSkips) text += ' · blind resume ' + black.resumeSkips;
+    if (black.loopSkips) text += ' · blind loop ' + black.loopSkips;
+    if (black.known) text += ' · blk';
     if (relaunches) text += ' · rl ' + relaunches;
     if (video) text += ' · ' + audioText(video);
     return text;
   }
 
+  // --- Eski sürümde kalan sayfa ---
+  // beta.89 (LG, Mac): TV uygulaması 0.9.81'den 0.9.84'e güncellendi; TV'deki appinfo.json 0.9.84 diyordu, açık uygulama
+  // ise 0.9.81'i gösteriyor ve 0.9.81'in kodunu çalıştırıyordu (LG kararma düzeltmesi devreye girmiyordu). Kurulumdan
+  // sonra çalışan uygulama kapatılmıyordu; bilgisayarın ve telefonun açma komutu açık uygulamayı yalnız öne getirip
+  // webOSRelaunch gönderiyor, sayfa diskten yeniden okunmuyordu. Açılışta ve her webOSRelaunch'ta kurulu paketin sürümü
+  // (appinfo.json, diskten) okunur; bu sayfanın sürümünden yeniyse sayfa yeniden yüklenir. Aynı sürüm çifti için yalnız
+  // bir kez: yeniden yüklenen sayfa yine eskiyse döngüye girilmez (bilgisayar/telefon "kapatıp açın" der).
+  var STALE_RELOAD_KEY = 'couchsubs.staleReload';
+
+  function versionIsNewer(a, b) {
+    var x = String(a).split('.');
+    var y = String(b).split('.');
+    for (var i = 0; i < Math.max(x.length, y.length); i++) {
+      var p = parseInt(x[i], 10) || 0;
+      var q = parseInt(y[i], 10) || 0;
+      if (p !== q) return p > q;
+    }
+    return false;
+  }
+
+  // Kurulu paketin sürümü (appinfo.json); okunamazsa null.
+  function readInstalledVersion(callback) {
+    var done = false;
+    function finish(version) {
+      if (done) return;
+      done = true;
+      callback(version);
+    }
+    var xhr;
+    try {
+      xhr = new XMLHttpRequest();
+      xhr.open('GET', 'appinfo.json?t=' + nowMs(), true);
+    } catch (e) {
+      finish(null);
+      return;
+    }
+    xhr.onreadystatechange = function () {
+      if (xhr.readyState !== 4) return;
+      var version = null;
+      try { version = JSON.parse(xhr.responseText).version; } catch (e) {}
+      finish(typeof version === 'string' && version ? version : null);
+    };
+    try { xhr.send(); } catch (e) { finish(null); }
+  }
+
   window.COUCHSUBS_PLATFORM = {
     backKey: 461,
+
+    // Kurulu paket bu sayfadan yeniyse sayfa bir kez yeniden yüklenir (yukarıdaki açıklama).
+    reloadIfStale: function (pageVersion) {
+      readInstalledVersion(function (installed) {
+        if (!installed || !versionIsNewer(installed, pageVersion)) return;
+        var pair = installed + '>' + pageVersion;
+        try {
+          if (window.localStorage.getItem(STALE_RELOAD_KEY) === pair) return;
+          window.localStorage.setItem(STALE_RELOAD_KEY, pair);
+        } catch (e) {
+          // Kayıt tutulamıyorsa yeniden yüklenmez: döngüye girebilirdi.
+          return;
+        }
+        tvLog('page reload (stale ' + pair + ')');
+        window.location.reload(true);
+      });
+    },
 
     // HDMI görüntüsü gelmezse app.js nedenini ve giriş seçimini gösterir (Android TV bunu kendi ekranında yapar).
     noPictureHelp: true,
@@ -861,6 +1288,8 @@
       }
 
       try { register(); } catch (e) {}
+      // Ses durumu açılışta, HDMI <video>'su kurulmadan önce bir kez okunur (yalnız tanı; bkz. readSoundAtLaunch).
+      readSoundAtLaunch();
     },
 
     launchParams: function () {
@@ -876,6 +1305,13 @@
     showHdmi: function (port, host, onStatus) {
       // Dokunulmayan taze 'stalled'dan hemen sonra giriş yeniden seçildiyse ekran siyahtı: TV "gürültülü" sayılmaz.
       if (hdmi.host) noteReselect(nowMs());
+      // Akışı görünmeyen TV'de dokunulmayan görüntüden hemen sonra aynı giriş yeniden seçildiyse ekran siyahtı (#1323).
+      var reselect = !!(hdmi.host && hdmi.video && port === hdmi.port && host === hdmi.host);
+      if (reselect) noteBlindReselect(nowMs());
+      tvLog('hdmi open ' + port + (reselect ? ' (same input reselected)' : hdmi.host ? ' (input changed)' : ' (start)'));
+      // Yeni HDMI oturumu: öğrenilmemiş TV'nin oturum başına kurma hakkı ve öne geliş döngüsü baştan (0.9.116).
+      black.sessionRebuilds = 0;
+      black.resumes = [];
       clearTimeout(hdmi.pending);
       clearTimeout(hdmi.building);
       clearTimeout(hdmi.soonTimer);
@@ -920,13 +1356,16 @@
       if (hdmi.checkTimer === null) hdmi.checkTimer = setTimeout(tick, CHECK_MS);
     },
 
-    // Bilgi panelindeki ikinci tanı satırı: HDMI görüntüsünün durumu, yeniden kurma sayısı, son hata ve webOS sürümü.
+    // Bilgi panelindeki ikinci tanı satırı: HDMI görüntüsünün durumu, yeniden kurma sayısı, son hata, webOS sürümü,
+    // ekran ve görüntü modu (LG'de hep "in-app": PS5 uygulamanın içinde, ext://hdmi <video> ile).
     diagnostics: function () {
-      return hdmiText() + ' · ' + systemText();
+      return hdmiText() + ' · ' + systemText() + ' · ' + screenText() + ' · mode ' + DISPLAY_MODE;
     },
 
     // Birim testi için (scripts/tv-webos-hdmi.test.js).
     rankInputs: rankInputs,
+    // Birim testi için (scripts/tv-webos-screen.test.js).
+    viewportPlan: viewportPlan,
 
     // Son okunan giriş listesindeki etiket (bilgi panelinde "HDMI 2 — PS5"); bilinmiyorsa ''.
     inputLabel: function (port) {
@@ -970,10 +1409,10 @@
     // belgelediği ad) sorulur. Eskiden yalnız ilki soruluyordu; eski LG'lerde adres hiç bilinmiyordu (#469).
     localAddress: function (callback) {
       var done = false;
-      function finish(ip) {
+      function finish(ip, mask) {
         if (done) return;
         done = true;
-        callback(ip || null);
+        callback(ip || null, ip ? mask || null : null);
       }
       function ask(services, index) {
         if (done) return;
@@ -988,10 +1427,10 @@
           var bridge = new PalmServiceBridge();
           bridge.onservicecallback = function (msg) {
             if (answered) return;
-            var ip = addressFromStatus(msg);
-            if (ip) {
+            var network = networkFromStatus(msg);
+            if (network) {
               answered = true;
-              return finish(ip);
+              return finish(network.ip, network.mask);
             }
             next();
           };

@@ -111,7 +111,7 @@ function startTv(options = {}) {
   const host = new Element('div');
 
   const tv = {
-    platform, document, videos, statuses, host, calls, sent,
+    platform, document, window, videos, statuses, host, calls, sent,
     get video() { return videos[videos.length - 1]; },
     show(port) { platform.showHdmi(port || 3, host, (kind) => statuses.push(kind)); },
     // Saati ilerletir; her adımda (varsa) canlı görüntünün sayacı da ilerler.
@@ -149,7 +149,7 @@ test('webOS HDMI: sağlam görüntüye dokunulmaz (sayaç ilerlese de ilerlemese
     assert.strictEqual(tv.videos.length, 1, moving ? 'sayaç ilerlerken' : 'sayaç hiç ilerlemezken');
     assert.strictEqual(tv.video.attributes.src, undefined);
     assert.strictEqual(tv.video.children[0].attributes.src, 'ext://hdmi:3');
-    assert.match(tv.platform.diagnostics(), /^hdmi playing rs4 1920x1080 t[+=] · snd on sx no · webOS 7\.4\.0 55NANO756PA cr79$/);
+    assert.match(tv.platform.diagnostics(), /^hdmi playing rs4 1920x1080 t[+=] · snd on sx no · webOS 7\.4\.0 55NANO756PA cr79 · scr [^ ]+ dpr [0-9.]+ vp 1920 iw [0-9]+x[0-9]+ · mode in-app$/);
   }
 });
 
@@ -492,6 +492,34 @@ test('webOS HDMI #643: ses adımları varsayılanda hiç yapılmaz; ses ayarı/s
   assert.match(tv.platform.diagnostics(), /^hdmi playing rs4 1920x1080 t= · snd on v100 tr0\/1 sx no · webOS/);
 });
 
+// 0.9.98 (X: LG ve Android TV'de "TV uygulaması açıkken ses yok, PS5'in kendi girişinde var"): ses adımları kapalıyken
+// TV'nin ses çıkışı tanı satırına hiç yazılmıyordu. Açılışta, <video> yokken bir kez okunur; görüntü oynarken okunmaz.
+test('webOS HDMI: ses çıkışı ve ses düzeyi açılışta bir kez okunur, görüntü oynarken okunmaz', () => {
+  const tv = startTv({ mediaFocus: true, luna: (uri, params) => {
+    if (uri.indexOf('settingsservice') >= 0) {
+      const key = params.keys[0];
+      return { returnValue: true, settings: { [key]: key === 'soundOutput' ? 'external_arc' : 'passThrough' } };
+    }
+    if (uri.indexOf('com.webos.audio/getVolume') >= 0) return { returnValue: true, volumeStatus: { volume: 12, muteStatus: false } };
+    return null;
+  } });
+  tv.platform.init();
+  assert.strictEqual(lunaCalls(tv, 'settingsservice').length, 2, 'soundOutput ve soundOutputDigital');
+  assert.strictEqual(lunaCalls(tv, 'com.webos.audio/getVolume').length, 1);
+  const before = lunaCalls(tv, 'com.webos.audio').length + lunaCalls(tv, 'settingsservice').length;
+  tv.show(2);
+  const video = tv.video;
+  const touched = watchSound(video);
+  video.start();
+  tv.advance(10 * 60000);
+  assert.deepStrictEqual(touched, [], '<video>\'nun ses özelliklerine dokunulmaz');
+  assert.strictEqual(lunaCalls(tv, 'com.webos.audio').length + lunaCalls(tv, 'settingsservice').length, before,
+    'görüntü oynarken ses okunmaz');
+  assert.strictEqual(lunaCalls(tv, 'setMuted').length, 0);
+  assert.strictEqual(video.webosMediaFocus, false);
+  assert.match(tv.platform.diagnostics(), / · snd on v100 tr0\/1 out external_arc dig passThrough tv 12 sx no · webOS/);
+});
+
 test('webOS HDMI #643: görüntü gelip stalled olursa <video> eski yolla yeniden kurulur, ses adımı yok', () => {
   const tv = startTv({ luna: () => ({ returnValue: false }) });
   tv.show(2);
@@ -725,6 +753,355 @@ test('webOS HDMI 0.9.82: localStorage yoksa ya da hata verirse ilk oturum 0.9.73
   assert.strictEqual(stallOnEveryBuild(tv2, 5 * 60).length - 1, 3);
 });
 
+// 0.9.87 (#1055, 0.9.84 + beta.89): öğrenme ilk oturumda sınır dolduktan sonra yazıldığı için ilk oturum hâlâ üç
+// kurmaydı. Akışı ölçülebilen TV'de (kare sayacı ya da currentTime ilerliyor) 'stalled' akan görüntüyü kurdurmaz.
+// Kare sayacını (webkitDecodedFrameCount) ilerleten, currentTime'ı ilerletmeyen sağlam görüntü.
+function decoding(tv) {
+  return () => {
+    const v = tv.video;
+    if (v && v.readyState >= 2 && !v.frozen) v.webkitDecodedFrameCount = (v.webkitDecodedFrameCount || 0) + 30;
+  };
+}
+
+// stallOnEveryBuild gibi, ama her adımda eachStep çağrılır (sayaç ilerler).
+function stallOnEveryBuildFlowing(tv, seconds, eachStep) {
+  const built = [];
+  let seen = tv.videos.length - 1;
+  for (let t = 0; t < seconds; t++) {
+    if (tv.videos.length > seen) {
+      seen = tv.videos.length;
+      tv.video.start();
+      tv.video.stallAt = t + 3;
+      built.push(t);
+    } else if (tv.video && tv.video.stallAt === t) {
+      tv.video.fire('stalled');
+    }
+    eachStep();
+    tv.advance(1000, eachStep);
+  }
+  return built;
+}
+
+test('webOS HDMI 0.9.87 (#1055): kare sayacı ilerleyen TV\'de ilk oturumda da taze stalled sağlam görüntüyü kurdurmaz', () => {
+  const storage = {};
+  const tv = startTv({ storage });
+  tv.show(2);
+  const built = stallOnEveryBuildFlowing(tv, 5 * 60, decoding(tv));
+  assert.deepStrictEqual(built, [0], 'ilk oturumda kurma yok: ' + built.join(','));
+  assert.match(tv.platform.diagnostics(), /t\+ fr \d+ · ev stalled · stall 1 ok/);
+  assert.strictEqual(storage['couchsubs.hdmiFlowCounter'], '1', 'akış ölçülebilir diye saklandı');
+  assert.strictEqual(storage[NOISE_KEY], undefined, 'gürültü öğrenmesine gerek kalmadı');
+});
+
+test('webOS HDMI 0.9.87: currentTime\'ı ilerleten TV\'de ilk oturumda üç kurma yok; PS tuşundan dönüşte de kurulmaz', () => {
+  const tv = startTv({ storage: {} });
+  tv.show(2);
+  const step = ticking(tv);
+  assert.deepStrictEqual(stallOnEveryBuildFlowing(tv, 3 * 60, step), [0]);
+  for (let press = 0; press < 3; press++) {
+    tv.hide();
+    tv.advance(8000);
+    tv.unhide();
+    tv.document.fire('webOSRelaunch');
+    tv.focus();
+    tv.video.fire('stalled');
+    for (let s = 0; s < 60; s++) { step(); tv.advance(1000, step); }
+  }
+  assert.strictEqual(tv.videos.length, 1, 'akan görüntüye hiç dokunulmadı');
+});
+
+test('webOS HDMI 0.9.87: sayaç stalled\'dan 1,5 sn sonra değil ama birkaç sn içinde ilerlerse görüntü akıyordur', () => {
+  const storage = { 'couchsubs.hdmiFlowCounter': '1' };
+  const tv = startTv({ storage });
+  tv.show(2);
+  tv.video.start();
+  tv.advance(3000);
+  assert.match(tv.platform.diagnostics(), /t= flow/, 'önceki oturumdan biliniyor');
+  tv.video.fire('stalled');
+  tv.advance(2500);
+  assert.strictEqual(tv.videos.length, 1, 'akışı bilinen TV\'de 1,5 sn sonra kurulmaz');
+  tv.video.webkitDecodedFrameCount = 90;
+  tv.advance(10000);
+  assert.strictEqual(tv.videos.length, 1);
+  assert.match(tv.platform.diagnostics(), /stall 1 ok/);
+});
+
+test('webOS HDMI 0.9.87: akan görüntü gerçekten donarsa (birkaç sn kare yok) stalled yine kurdurur', () => {
+  const tv = startTv({ storage: {} });
+  tv.show(2);
+  const step = decoding(tv);
+  tv.video.start();
+  for (let s = 0; s < 30; s++) { step(); tv.advance(1000, step); }
+  tv.video.frozen = true;
+  tv.video.fire('stalled');
+  tv.advance(3500);
+  assert.strictEqual(tv.videos.length, 1, 'donma birkaç sn sürmeden kurulmaz');
+  tv.advance(2000);
+  assert.strictEqual(tv.videos.length, 2, 'donan görüntü yeniden kuruldu');
+  assert.match(tv.platform.diagnostics(), /rebuilt 1 \(ev stalled\)/);
+});
+
+test('webOS HDMI 0.9.87: kare sayacı duran görüntü (siyah ekran) gözcü tarafından kurulur', () => {
+  const tv = startTv();
+  tv.show(2);
+  const step = decoding(tv);
+  tv.video.start();
+  for (let s = 0; s < 30; s++) { step(); tv.advance(1000, step); }
+  tv.video.frozen = true;
+  tv.advance(30000);
+  assert.strictEqual(tv.videos.length, 2);
+  assert.match(tv.platform.diagnostics(), /rebuilt 1 \(stalled\)/);
+});
+
+test('webOS HDMI 0.9.94 (#1055): kare sayacı hep 0 olan TV\'de (t= fr 0) çeviri başında ve PS tuşundan dönüşte görüntü yeniden kurulmaz', () => {
+  // LG 65UR91006LA webOS 33.31.75: getVideoPlaybackQuality var ama totalVideoFrames hep 0, currentTime hep 0.
+  const tv = startTv({ storage: {} });
+  tv.show(2);
+  tv.video.webkitDecodedFrameCount = 0;
+  tv.video.start();
+  tv.advance(3000);
+  tv.video.fire('stalled');
+  tv.advance(30000);
+  assert.strictEqual(tv.videos.length, 1, 'taze stalled kurdurmadı');
+  for (let press = 0; press < 3; press++) {
+    tv.hide();
+    tv.advance(8000);
+    tv.unhide();
+    tv.document.fire('webOSRelaunch');
+    tv.focus();
+    tv.video.fire('stalled');
+    tv.advance(60000);
+  }
+  assert.strictEqual(tv.videos.length, 1, 'PS tuşundan dönüşte (resume) kurulmadı');
+  assert.match(tv.platform.diagnostics(), /hdmi playing rs4 1920x1080 t= fr 0 · ev stalled · stall \d+ blind/);
+  assert.doesNotMatch(tv.platform.diagnostics(), /rebuilt/);
+
+  // Gerçek hata olunca yine kurulur.
+  tv.video.error = { code: 4 };
+  tv.video.fire('error');
+  tv.advance(5000);
+  assert.strictEqual(tv.videos.length, 2, 'hata verince kuruldu');
+});
+
+// 0.9.111 (#1323): LG OLED55CS3VA webOS 43.21.96, kare sayacı hep 0 (t= fr 0). Panel: "ev stalled · stall 1 blind · rl 7",
+// bg 5, "saver reply failed: The response is too late @2", bağlantı yok; "rebuilt" hiç yok.
+const BLACK_KEY = 'couchsubs.hdmiBlindBlack';
+const SAVER_REGISTER = 'luna://com.webos.service.tvpower/power/registerScreenSaverRequest';
+const SAVER_RESPONSE = 'luna://com.webos.service.tvpower/power/responseScreenSaverRequest';
+
+function blindTv(options = {}) {
+  const tv = startTv({ storage: options.storage || {}, luna: options.luna });
+  tv.show(2);
+  tv.video.webkitDecodedFrameCount = 0;
+  tv.video.start();
+  return tv;
+}
+
+test('webOS HDMI #1323: geç gelen ekran koruyucu yanıtı, öne gelişler ve yeniden açılışlar görüntüyü kurdurmaz, sayfayı yenilemez', () => {
+  const tv = blindTv({
+    luna: (uri) => {
+      if (uri === SAVER_REGISTER) return { returnValue: true, subscribed: true };
+      if (uri === SAVER_RESPONSE) return { returnValue: false, errorCode: -1, errorText: 'The response is too late' };
+      return null;
+    }
+  });
+  tv.platform.init();
+  tv.advance(3000);
+  tv.video.fire('stalled');
+  tv.advance(2 * 60000);
+  for (let ask = 1; ask <= 2; ask++) {
+    // TV boşta sayıp ekran koruyucuyu soruyor; yanıt geç kalıyor, TV ekran koruyucuya geçip sayfayı arkaya atıyor.
+    tv.window.__screenSaverBridge.onservicecallback(JSON.stringify({ state: 'Active', timestamp: 1000 + ask }));
+    tv.advance(500);
+    tv.hide();
+    tv.advance(20000);
+    tv.unhide();
+    tv.advance(60000);
+  }
+  // Telefonun bekçisi uygulamayı art arda yeniden açıyor (rl 7).
+  for (let i = 0; i < 7; i++) {
+    tv.document.fire('webOSRelaunch');
+    tv.advance(5000);
+  }
+  tv.advance(5 * 60000);
+  assert.match(tv.window.__screenSaverStatus, /reply failed: The response is too late @2 \(new\)/);
+  assert.strictEqual(tv.videos.length, 1, 'görüntü yeniden kurulmadı');
+  assert.strictEqual(tv.video.loads, 0, 'boru hattı bırakılmadı');
+  assert.strictEqual(tv.host.children.length, 1);
+  assert.doesNotMatch(tv.platform.diagnostics(), /rebuilt/);
+  assert.match(tv.platform.diagnostics(), /t= fr 0 · ev stalled · stall 1 blind 3s · blind resume 2 · rl 7 · snd/);
+});
+
+test('webOS HDMI #1323: olay akışı (stalled) taze görüntüde ve öne gelişin ardından dokunulmaz; oturmuş görüntüde bir kez kurdurur', () => {
+  const tv = blindTv();
+  // Yeni <video>'nun taze 'stalled'ı (#1055): dokunulmaz.
+  tv.advance(3000);
+  tv.video.fire('stalled');
+  tv.advance(60000);
+  assert.strictEqual(tv.videos.length, 1);
+  // PS tuşundan dönüş ve hemen ardından gelen 'stalled': dokunulmaz.
+  tv.hide();
+  tv.advance(8000);
+  tv.unhide();
+  tv.advance(2000);
+  tv.video.fire('stalled');
+  tv.advance(60000);
+  assert.strictEqual(tv.videos.length, 1, 'öne gelişin ardındaki stalled kurdurmadı');
+  // Oyunun ortasında (uzaktan oynatma başlarken HDMI yeniden el sıkışır) gelen 'stalled': görüntü düştü, bir kez kurulur.
+  tv.advance(60000);
+  tv.video.fire('stalled');
+  tv.advance(1000);
+  assert.strictEqual(tv.videos.length, 1, 'hemen değil');
+  tv.advance(3000);
+  assert.strictEqual(tv.videos.length, 2, 'oturmuş görüntüde stalled kurdurdu');
+  assert.match(tv.platform.diagnostics(), /rebuilt 1 \(ev stalled\)/);
+  // Yeni <video>'nun taze 'stalled'ı yine dokunulmaz: döngü yok.
+  tv.video.webkitDecodedFrameCount = 0;
+  tv.video.start();
+  tv.advance(3000);
+  tv.video.fire('stalled');
+  tv.advance(60000);
+  assert.strictEqual(tv.videos.length, 2, 'yeni görüntünün taze stalled\'ı kurdurmadı');
+  // 0.9.116: öğrenilmemiş TV'de oturum başına bir kez; oturmuş görüntünün ikinci 'stalled'ı dokunulmaz.
+  tv.video.fire('stalled');
+  tv.advance(5000);
+  assert.strictEqual(tv.videos.length, 2, 'aynı oturumda ikinci kez kurulmadı');
+  assert.match(tv.platform.diagnostics(), /stall \d+ blind \d+s/);
+  // Görüntü gerçekten siyahtı: kullanıcı girişi yeniden seçer (TV öğrenilir, yeni oturum).
+  tv.advance(30000);
+  tv.show(2);
+  tv.advance(2000);
+  assert.strictEqual(tv.videos.length, 3, 'girişi yeniden seçmek kurdu');
+  tv.video.webkitDecodedFrameCount = 0;
+  tv.video.start();
+  // Öğrenilmiş TV'de oturmuş görüntüde 10 dakikada en çok iki kez.
+  for (let i = 0; i < 3; i++) {
+    tv.advance(60000);
+    tv.video.fire('stalled');
+    tv.advance(5000);
+    if (tv.video.readyState === 0) {
+      tv.video.webkitDecodedFrameCount = 0;
+      tv.video.start();
+    }
+  }
+  assert.strictEqual(tv.videos.length, 4, 'öğrenilmiş TV: 10 dakikada iki (öncekiyle birlikte)');
+  assert.match(tv.platform.diagnostics(), /blk/);
+});
+
+// 0.9.116 (beta.102-104): "son TV güncellemesinden sonra ekran sürekli göz kırpıyor, gidip geliyor". 0.9.111'de sağlam
+// görüntüde de 'stalled' gönderen akışı görünmeyen TV, oyun boyunca her 10 dakikada iki kez yeniden kuruluyordu.
+test('webOS HDMI 0.9.116: sağlam görüntüde düzenli stalled gönderen TV oyun boyunca göz kırpmaz (oturumda en çok bir kurma)', () => {
+  const storage = {};
+  const lines = [];
+  const tv = blindTv({ storage });
+  tv.window.COUCHSUBS_TVLOG = (text) => lines.push(text);
+  // İki saat, her 2 dakikada bir 'stalled' (görüntü sağlam; kullanıcı hiçbir şey yapmıyor).
+  for (let minute = 0; minute < 120; minute += 2) {
+    tv.advance(2 * 60000);
+    tv.video.fire('stalled');
+    tv.advance(5000);
+    if (tv.video.readyState === 0) {
+      tv.video.webkitDecodedFrameCount = 0;
+      tv.video.start();
+    }
+  }
+  tv.advance(60000);
+  // 0.9.111-0.9.115: 10 dakikada iki, iki saatte 24 kurma.
+  assert.strictEqual(tv.videos.length, 2, 'iki saatte yalnız bir kez yeniden kuruldu');
+  assert.strictEqual(storage[BLACK_KEY], undefined, 'TV öğrenilmedi');
+  // Her kurma nedeniyle günlüğe yazılır.
+  const rebuilds = lines.filter((l) => /^hdmi rebuild/.test(l));
+  assert.strictEqual(rebuilds.length, 1);
+  assert.match(rebuilds[0], /^hdmi rebuild \(ev stalled blind \d+s #1\)$/);
+  // Girişin yeniden seçilmesi (yeniden açma) de yazılır.
+  tv.show(2);
+  assert.strictEqual(lines[lines.length - 1], 'hdmi open 2 (same input reselected)');
+});
+
+test('webOS HDMI 0.9.116: öğrenilmiş TV\'de öne geliş döngüsü (PS/CEC, bekçi) görüntüyü durmadan yeniden kurmaz', () => {
+  const storage = { [BLACK_KEY]: '1' };
+  const lines = [];
+  const tv = blindTv({ storage });
+  tv.window.COUCHSUBS_TVLOG = (text) => lines.push(text);
+  tv.advance(60000);
+  // Konsol TV'yi her 20 sn'de kendi girişine geçiriyor, bekçi uygulamayı geri getiriyor (10 dakika).
+  for (let i = 0; i < 30; i++) {
+    tv.hide();
+    tv.advance(3000);
+    tv.unhide();
+    tv.document.fire('webOSRelaunch');
+    tv.advance(4000);
+    if (tv.video.readyState === 0) {
+      tv.video.webkitDecodedFrameCount = 0;
+      tv.video.start();
+    }
+    tv.advance(13000);
+  }
+  const resumes = lines.filter((l) => /^hdmi rebuild \(resume/.test(l)).length;
+  // 5 dakikada en çok üç: 10 dakikada en çok altı (eskiden her öne gelişte, 30).
+  assert.ok(resumes >= 1 && resumes <= 6, 'öne gelişte kurma sınırlı: ' + resumes);
+  assert.match(tv.platform.diagnostics(), /blind loop \d+/);
+  assert.ok(lines.some((l) => /^hdmi resume skipped \(blind loop \d+\)$/.test(l)));
+  assert.ok(lines.some((l) => /^relaunch \(webOS, rl \d+\)$/.test(l)));
+  // Tek öne geliş (seyrek PS tuşu) eskisi gibi kurulur.
+  tv.advance(10 * 60000);
+  const before = tv.videos.length;
+  tv.hide();
+  tv.advance(3000);
+  tv.unhide();
+  tv.advance(5000);
+  assert.strictEqual(tv.videos.length, before + 1, 'seyrek öne gelişte kuruldu');
+});
+
+test('webOS HDMI #1323: öne gelişte kararan TV kullanıcı girişi yeniden seçince öğrenilir; sonra öne gelişte kurulur', () => {
+  const storage = {};
+  const tv = blindTv({ storage });
+  tv.advance(60000);
+  tv.hide();
+  tv.advance(10000);
+  tv.unhide();
+  tv.advance(5000);
+  assert.strictEqual(tv.videos.length, 1, '0.9.94 gibi dokunulmadı');
+  assert.match(tv.platform.diagnostics(), /blind resume 1/);
+  // Ekran siyah: kullanıcı kumandada 2'ye basar.
+  tv.advance(30000);
+  tv.show(2);
+  tv.advance(2000);
+  assert.strictEqual(storage[BLACK_KEY], '1', 'TV saklandı');
+  assert.match(tv.platform.diagnostics(), /blk/);
+
+  // Sonraki açılış: öne gelişte görüntü bir kez yeniden kurulur, taze stalled yine dokunulmaz.
+  const next = blindTv({ storage });
+  next.advance(3000);
+  next.video.fire('stalled');
+  next.advance(60000);
+  assert.strictEqual(next.videos.length, 1, 'taze stalled kurdurmadı');
+  next.hide();
+  next.advance(10000);
+  next.unhide();
+  next.advance(5000);
+  assert.strictEqual(next.videos.length, 2, 'öne gelişte kuruldu');
+  assert.match(next.platform.diagnostics(), /rebuilt 1 \(resume\)/);
+});
+
+test('webOS HDMI #1323: girişi yeniden seçmeyen TV (#1055, 65UR91006LA) öğrenilmez; uzun süre sonra yeniden seçim de saymaz', () => {
+  const storage = {};
+  const tv = blindTv({ storage });
+  for (let press = 0; press < 3; press++) {
+    tv.advance(60000);
+    tv.hide();
+    tv.advance(8000);
+    tv.unhide();
+    tv.document.fire('webOSRelaunch');
+    tv.advance(60000);
+  }
+  assert.strictEqual(tv.videos.length, 1);
+  tv.advance(10 * 60000);
+  tv.show(2);
+  tv.advance(2000);
+  assert.strictEqual(storage[BLACK_KEY], undefined);
+});
+
 test('webOS HDMI #643: ses adımları açıkken stalled olursa adımlar kapanır, yeni <video>\'ya dokunulmaz', () => {
   const tv = startTv({ steps: {}, luna: () => ({ returnValue: true }) });
   tv.show(2);
@@ -789,4 +1166,38 @@ test('webOS findConsolePort: seçilen giriş, adı ve görüntü gelmezse sıray
   reply.devices = inputs([1, 'HDMI 1', false], [2, 'HDMI 2', false]);
   tv.platform.findConsolePort((...args) => { result = JSON.parse(JSON.stringify(args)); });
   assert.deepStrictEqual(result, [null, null, null, []]);
+});
+
+// LG siyah ekran (X, 27 Kas; LG C6 2026, webOS 26 ve güncellemeden sonra başka LG'ler; günlük yoktu): HDMI katmanının
+// durumu, TV'nin sürümü/modeli ve görüntü modu bilgisayarın/telefonun günlüğüne gider.
+test('webOS HDMI günlüğü: açılışta TV satırı (webOS, model, mod), ilk kare, hata, görüntüsüz giriş ve arkaya düşme yazılır', () => {
+  const tv = startTv();
+  const lines = [];
+  tv.window.COUCHSUBS_TVLOG = (text) => lines.push(text);
+  tv.advance(2100);
+  const system = lines.filter((l) => /^tv /.test(l));
+  assert.strictEqual(system.length, 1, JSON.stringify(lines));
+  assert.match(system[0], /^tv webOS 7\.4\.0 55NANO756PA cr79 · mode in-app · scr /);
+  assert.match(tv.platform.diagnostics(), / · webOS 7\.4\.0 55NANO756PA cr79 · scr .* · mode in-app$/);
+
+  // Görüntüsüz giriş: 8 sn'den sonra <video> başına bir kez.
+  tv.show(2);
+  tv.advance(14000);
+  const none = lines.filter((l) => /^hdmi no picture 2 rs0 /.test(l));
+  assert.strictEqual(none.length, 1, JSON.stringify(lines));
+
+  tv.show(3);
+  tv.advance(500);
+  tv.video.start();
+  assert.ok(lines.some((l) => /^hdmi picture 3 1920x1080 rs4 ready after \d+ms$/.test(l)), JSON.stringify(lines));
+  assert.strictEqual(lines.filter((l) => /^hdmi picture /.test(l)).length, 1, 'yalnız ilk kare');
+
+  tv.video.error = { code: 3 };
+  tv.video.fire('error');
+  assert.ok(lines.includes('hdmi error 3 code 3'), JSON.stringify(lines));
+
+  tv.hide();
+  tv.hide();
+  tv.unhide();
+  assert.deepStrictEqual(lines.filter((l) => /^page /.test(l)), ['page hidden (hdmi playing)', 'page visible']);
 });

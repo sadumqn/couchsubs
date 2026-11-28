@@ -16,8 +16,8 @@
                     <StackPanel>
                         <Border Style="{StaticResource SegmentGroup}">
                             <UniformGrid Rows="1">
-                                <RadioButton x:Name="NaturalEngine" Content="{t:T 'Natural'}" GroupName="engine" Style="{StaticResource SegmentButton}" Checked="OnEngine" Tag="Natural" />
-                                <RadioButton x:Name="FastEngine" Content="{t:T 'Fast'}" GroupName="engine" Style="{StaticResource SegmentButton}" Checked="OnEngine" Tag="Fast" />
+                                <RadioButton x:Name="NaturalEngine" Content="{t:T 'Natural'}" Style="{StaticResource SegmentButton}" Checked="OnEngine" Tag="Natural" />
+                                <RadioButton x:Name="FastEngine" Content="{t:T 'Fast'}" Style="{StaticResource SegmentButton}" Checked="OnEngine" Tag="Fast" />
                             </UniformGrid>
                         </Border>
                         <TextBlock x:Name="EngineHint" Style="{StaticResource HintText}" Margin="{t:Sp '0,unitHint,0,0'}" />
@@ -36,6 +36,15 @@
                             <UniformGrid Rows="1">
                                 <RadioButton x:Name="OnTv" Content="{t:T 'TV'}" GroupName="output" Style="{StaticResource SegmentButton}" Checked="OnOutput" Tag="Tv" />
                                 <RadioButton x:Name="OnComputer" Content="{t:T 'This computer'}" GroupName="output" Style="{StaticResource SegmentButton}" Checked="OnOutput" Tag="Computer" />
+                            </UniformGrid>
+                        </Border>
+                    </c:Unit>
+                    <!-- Adından kadın mı erkek mi olduğu anlaşılmayan karakterin sesi (Mac, iPhone, Android'de aynı seçim). -->
+                    <c:Unit Title="{t:T 'Voice for unknown characters'}" Hint="{t:T 'Used when the name doesn\'t show whether the character is a man or a woman. You can change each character\'s voice below.'}">
+                        <Border Style="{StaticResource SegmentGroup}">
+                            <UniformGrid Rows="1">
+                                <RadioButton x:Name="UnknownMale" Content="{t:T 'Man'}" GroupName="unknownGender" Style="{StaticResource SegmentButton}" Checked="OnUnknownGender" Tag="Male" />
+                                <RadioButton x:Name="UnknownFemale" Content="{t:T 'Woman'}" GroupName="unknownGender" Style="{StaticResource SegmentButton}" Checked="OnUnknownGender" Tag="Female" />
                             </UniformGrid>
                         </Border>
                     </c:Unit>

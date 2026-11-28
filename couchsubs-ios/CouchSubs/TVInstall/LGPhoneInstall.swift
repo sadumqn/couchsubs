@@ -25,6 +25,9 @@ enum LGInstallError: Equatable {
     /// TV'de com.couchsubs.tv kimliğiyle başka bir uygulama kurulu (appinfo.json'daki ad ya da yapımcı bizim değil);
     /// kullanıcı onaylamadan kaldırılmaz.
     case foreignApp
+    /// TV paketi "ipk verified failed" (errorCode -5) ile reddetti ve TV'nin saati çok geride (paketteki dosya tarihleri
+    /// ona göre gelecekte). Kullanıcı TV'nin saatini düzeltir (masaüstündeki DevModeError.tvClockWrong).
+    case tvClockWrong
 }
 
 struct LGInstallFailure: Error, CustomStringConvertible {
@@ -308,6 +311,11 @@ struct LGInstaller {
 
     static func launchCommand() -> String { "/usr/bin/luna-send-pub -n 1 'luna://com.webos.applicationManager/launch' '{\"id\":\"\(appId)\"}'" }
 
+    /// Açık uygulamayı kapatır (ares-launch --close gibi) ve webOS'un süreci bırakması için bekler. beta.89 (LG): kurulumdan
+    /// sonra açık uygulama kapatılmıyordu; açma komutu onu yalnız öne getiriyor, TV eski sürümü çalıştırmayı sürdürüyordu.
+    /// Masaüstündeki DevModeInstaller.closeCommand ile aynı.
+    static let closeCommand = "/usr/bin/luna-send-pub -n 1 'luna://com.webos.applicationManager/closeByAppId' '{\"id\":\"\(appId)\"}'; sleep 2"
+
     struct InstallOutcome: Equatable {
         var installed = false
         var failed = false
@@ -382,7 +390,10 @@ struct LGInstaller {
 
     /// TV'deki CouchSubs `version`'dan eskiyse ya da yoksa `ipk`'yı kurar, sonra uygulamayı açar.
     /// `replaceForeign`: TV'de bizim kimliğimizle başka bir uygulama varsa kullanıcı onayladı; o kaldırılıp CouchSubs kurulur.
-    func ensureInstalled(ipk: [UInt8], packageName: String, version: String, replaceForeign: Bool = false) throws -> Result {
+    /// `runningVersion`: TV'de açık uygulamanın bildirdiği sürüm (bağlı değilse nil). Paket güncel ama açık uygulama eskiyse
+    /// uygulama kapatılıp açılır (beta.89).
+    func ensureInstalled(ipk: [UInt8], packageName: String, version: String, replaceForeign: Bool = false,
+                         runningVersion: String? = nil) throws -> Result {
         log.write("--- LG kurulumu (iPhone) başlıyor: paket \(packageName)")
         do {
             progress(.connecting)
@@ -399,6 +410,10 @@ struct LGInstaller {
                 onTV = nil
             }
             if let onTV, !Versions.isNewer(version, than: onTV) {
+                if let runningVersion, TVAppRunningCheck.isStale(running: runningVersion, installed: onTV) {
+                    log.write("TV'deki paket \(onTV), çalışan CouchSubs \(runningVersion.isEmpty ? SubtitleServer.unreportedTVAppVersion : runningVersion); uygulama kapatılıp yeniden açılıyor.")
+                    close()
+                }
                 launch()
                 return Result(version: onTV, installed: false)
             }
@@ -417,7 +432,15 @@ struct LGInstaller {
     }
 
     /// Paketi TV'ye yükler ve ares-install gibi kurar; sürüm appinfo.json'dan doğrulanır.
-    func install(ipk: [UInt8], packageName: String, version: String) throws {
+    /// Full HD webOS 3.x TV'ye (#1098) paket 1280x720 çözünürlükle gider (`LgHdPackage`, core); diğer TV'lere olduğu gibi.
+    func install(ipk original: [UInt8], packageName: String, version: String) throws {
+        let screen = LgHdPackage.screen(reply: (try? shell.run(LgHdPackage.systemInfoCommand, input: nil).output) ?? "")
+        var ipk = original
+        var note = "LG paketi: \(screen.summary)"
+        if screen.hd {
+            if let adapted = LgHdPackage.adapt(original) { ipk = adapted } else { note += " (paket uyarlanamadı, 1920x1080 kuruluyor)" }
+        }
+        log.write(note)
         let remote = Self.remotePackage(packageName)
         // Önceki denemelerden kalan paketler TV'de yer kaplamasın.
         let upload = try shell.run("mkdir -p \(Self.tempDir) && rm -f \(Self.tempDir)/com.couchsubs.tv_*.ipk \(Self.tempDir)/couchsubs.ipk && cat > '\(remote)'", input: ipk)
@@ -431,14 +454,26 @@ struct LGInstaller {
         log.write("Kurulum yanıtı (\(response.status)):\n\(response.output.trimmingCharacters(in: .whitespacesAndNewlines))")
         let outcome = Self.parseInstallReplies(response.output)
         if outcome.failed {
+            let reason = outcome.reason.flatMap { $0.isEmpty ? nil : $0 } ?? "kurulum başarısız: \(Self.short(response.output))"
+            // "ipk verified failed" (-5): TV'nin saati okunur ve günlüğe yazılır; çok gerideyse kullanıcıya saati
+            // düzeltmesi söylenir (masaüstündeki DevModeInstaller ile aynı komut, eşik ve ayrıntı).
+            if DevModeInstaller.isPackageVerifyFailure(reason) {
+                let clock = try? shell.run(DevModeInstaller.clockCommand, input: nil).output
+                remove(remote)
+                let result = DevModeInstaller.verifyFailureDetail(reason: reason, tvClock: clock, now: Date())
+                log.write("LG paket doğrulaması reddedildi: \(result.detail)")
+                throw LGInstallFailure(error: result.clockWrong ? .tvClockWrong : .installFailed, detail: result.detail)
+            }
             remove(remote)
-            throw failure(outcome.reason.flatMap { $0.isEmpty ? nil : $0 } ?? "kurulum başarısız: \(Self.short(response.output))", evidence: response.output)
+            throw failure(reason, evidence: response.output)
         }
         let limit = verifyTimeout ?? (outcome.installed ? 30 : 60)
         let started = Date()
         while true {
             if try installedVersion() == version {
                 remove(remote)
+                // Açık (eski) uygulama kapatılır; sonra açılan uygulama yeni sürümü diskten yükler (bkz. closeCommand).
+                close()
                 return
             }
             if Date().timeIntervalSince(started) >= limit { break }
@@ -447,6 +482,21 @@ struct LGInstaller {
         // Sonuç gelmediyse paket silinmez: kurulum TV'de sürüyor olabilir; bir sonraki deneme onu temizler.
         if outcome.installed { remove(remote) }
         throw LGInstallFailure(error: .installFailed, detail: "TV'de \(version) sürümü görünmedi; kurulum yanıtı (\(response.status)): \(Self.short(response.output))")
+    }
+
+    /// Açık uygulamayı kapatır; açık değilse ya da TV reddederse kurulum yine başarılıdır.
+    func close() {
+        do {
+            log.write("TV'deki CouchSubs kapatıldı: \(try shell.run(Self.closeCommand, input: nil).output.trimmingCharacters(in: .whitespacesAndNewlines))")
+        } catch {
+            log.write("TV'deki CouchSubs kapatılamadı: \(error)")
+        }
+    }
+
+    /// Kapatır ve yeniden açar (çalışan sürüm kurulu sürümden eskiyse).
+    func restart() {
+        close()
+        launch()
     }
 
     /// Uygulamayı açar (ares-launch gibi); açılmasa da kurulum başarılıdır.
@@ -511,6 +561,14 @@ enum LGPhoneInstall {
         guard let version = try? installer.installedVersion() else { return nil }
         renewSessionIfDue(installer, host: host)
         return version
+    }
+
+    /// TV'deki CouchSubs'ı kapatıp yeniden açar (kayıtlı anahtar ve açık geliştirici modu gerekir). Bloklayan. Kapatılamadıysa
+    /// (anahtar yok, geliştirici modu kapalı) false.
+    static func restartApp(host: String) -> Bool {
+        guard let key = LGKeys.load(host), LGInstaller.isDevModeOn(host) else { return false }
+        LGInstaller(shell: SshShell(host: host, key: key), log: InstallLog.shared).restart()
+        return true
     }
 
     /// LG geliştirici modunun 1000 saatlik süresini günde en çok bir kez baştan başlatır (masaüstü ve Android gibi).
@@ -655,6 +713,8 @@ struct LGInstallSection: View {
         }
         addressError = false
         let typed = passphrase.trimmingCharacters(in: .whitespaces)
+        // TV'de açık uygulamanın bildirdiği sürüm: paket güncel ama bu eskiyse uygulama kapatılıp açılır (beta.89).
+        let running = model.runningTVAppVersion
         phase = .working(.connecting)
         working = true
         UIApplication.shared.isIdleTimerDisabled = true
@@ -688,7 +748,7 @@ struct LGInstallSection: View {
                     func attempt(_ key: [UInt8]) throws -> LGInstaller.Result {
                         let installer = LGInstaller(shell: SshShell(host: target, key: key), progress: progress, log: log)
                         let result = try installer.ensureInstalled(ipk: package.ipk, packageName: package.name, version: package.version,
-                                                                  replaceForeign: replaceForeign)
+                                                                  replaceForeign: replaceForeign, runningVersion: running)
                         // Masaüstündeki gibi: geliştirici modunun süresi günde bir uzatılır, kullanıcı TV'den uzatmaz.
                         LGPhoneInstall.renewSessionIfDue(installer, host: target)
                         return result
@@ -745,7 +805,10 @@ struct LGInstallSection: View {
         case .notEnoughSpace: TVText.errSpace
         case .connectionLost: TVText.errConnection
         case .packageMissing: TVText.errPackageMissing
+        // "ipk verified failed" (-5): saat yerindeyse de ne yapılacağı söylenir (Mac, Windows, Android aynı).
+        case .installFailed where failure.detail.map(DevModeInstaller.isPackageVerifyFailure) == true: TVText.lgErrVerify
         case .installFailed: TVText.errFailed
+        case .tvClockWrong: TVText.lgErrClock
         case .foreignApp: TVText.foreignMessage
         }
         guard failure.error != .wrongPassphrase, failure.error != .foreignApp, let detail = failure.detail, !detail.isEmpty else { return advice }

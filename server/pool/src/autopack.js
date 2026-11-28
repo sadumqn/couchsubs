@@ -16,6 +16,7 @@
 // (gecenin ilk tetiklemesi plan, sonrakiler oyun başına çeviri parçaları ve en son paket). Durum R2'de auto/state.json.
 
 import { accepts } from "./filter.js";
+import { EMPTY_EVIDENCE, cleanPool, decodeEvidence } from "./packclean.js";
 import { STATS_KEY, canon, key } from "./index.js";
 import { EXTRA_SUFFIX, gameKey, gameSlug } from "./games.js";
 
@@ -229,7 +230,8 @@ Swearing: never censor. Every swear word in the English appears in the Turkish, 
 - "fuck!" = "Siktir!"; "fuck you" = "Siktir git" / "Sikeyim seni"; "fuck off" = "Siktir git"; "what the fuck" = "Ne oluyor amına koyayım?"; "holy shit" = "Ha siktir!" / "Vay amına koyayım!"; "shit" as an outburst = "Siktir" / "Hay sikeyim", as a thing = "bok"; "motherfucker" = "orospu çocuğu" / "ananı sikeyim" (as an outburst); "son of a bitch" = "orospu çocuğu"; "asshole" = "göt herif" / "şerefsiz"; "bitch" at a person = "orospu" / "kaltak", about a man = "karı kılıklı" / "amcık", about a thing ("this bitch") = "bu orospu"; "cunt" = "amcık" / "orospu"; "dick" = "yarak", "dickhead" = "yarrak kafalı"; "pussy" (coward) = "amcık".
 - "fuck with someone" meaning mess with = "birinin anasını sikmek" / "bulaşmak" with a swear kept ("Don't fuck with me" = "Bana bulaşma amına koyayım", "people to fuck with" = "anasını sikecek adamlar"); sexual "fuck" = "sikmek" / "sikişmek".
 - "damn" = "Hay aksi" / "Lanet olsun", admiring "damn" = "Vay be"; "hell" = "Hay Allah" / "Ne cehennem".
-- The n-word ("nigga", "niggas") between friends is an address: "kanka", "lan", "kardeşim" or drop it; about other people it means "guys/dudes": "herifler", "bunlar", "adamlar". Never translate it as "zenci".
+- The n-word ("nigga", "niggas") is crude street address and keeps its weight: between friends "lan piç" / "piç", about other people "o piç" / "piçler". Never soften it to "kanka", "kardeşim", "herifler" or "adamlar", never drop it. Never translate it as "zenci".
+- "whore" = "orospu"; "slut" = "sürtük" / "kaltak"; "prick" = "yarak kafalı"; "ass" = "göt" / "kıç".
 - "bro", "homie", "dawg" = "kanka" / "kardeşim"; "man" / "dude" as address = "dostum" / "lan" / "ahbap" or drop.
 - Street slang gets its meaning, not its words: "stay low" = "göze batma", "you got it fucked up" = "Yanlış anlamışsın amına koyayım", "on the flip" = "sonra görüşürüz", "boosting a car" = "araba çalmak", "get smoked" = "vurulmak".
 
@@ -548,6 +550,27 @@ async function loadKnown(env) {
   return new BigUint64Array(buffer);
 }
 
+/** Aynı oyunun elle hazırlanmış paketinin kimliği (listede auto olmayan, adı ya da oyun kimliği aynı); yoksa null. */
+export function mainPackFor(job, packs) {
+  const id = jobPackId(job);
+  const k = gameKey(job.game || job.titleId);
+  const main = packs.find((p) => p && !p.auto && p.id !== id
+    && ((k && typeof p.title === "string" && gameKey(p.title) === k) || (job.titleId && p.titleId === job.titleId)));
+  return main?.id ?? null;
+}
+
+/** Elle hazırlanmış paketin temizlik kanıtı (scripts/build-evidence.mjs); yoksa ya da bozuksa boş kanıt. */
+async function loadEvidence(env, mainId) {
+  if (!mainId) return EMPTY_EVIDENCE;
+  try {
+    const object = await env.PACKS.get(`auto/evidence/${mainId}.bin`);
+    if (!object?.arrayBuffer) return EMPTY_EVIDENCE;
+    return decodeEvidence(new Uint8Array(await object.arrayBuffer()));
+  } catch {
+    return EMPTY_EVIDENCE;
+  }
+}
+
 async function sha256Hex(data) {
   const digest = await crypto.subtle.digest("SHA-256", data);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -560,8 +583,11 @@ async function gzip(text) {
 
 const sorted = (o) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
-/** Çeviri önbelleğinden paket gövdesi (elle hazırlanmış paketlerdeki anahtarlar hariç). */
-export function packBody(id, title, cache, known, titleId = null) {
+/** Çeviri önbelleğinden paket gövdesi (elle hazırlanmış paketlerdeki anahtarlar hariç). Yazı tanıma kaynaklı bozuk
+ *  satırlar (iki konuşmacının birleştiği, iki kez okunan, İngilizce büyük harf çöpü kalan) parçaları pakette ya da aynı
+ *  oyunun elle hazırlanmış paketinde (`evidence`, R2 auto/evidence/<paket>.bin) zaten varsa pakete girmez
+ *  (src/packclean.js; tools/packs/packclean.py ile aynı kurallar). */
+export function packBody(id, title, cache, known, titleId = null, evidence = EMPTY_EVIDENCE) {
   const entries = {};
   const segments = {};
   for (const [pool, line] of Object.entries(cache.lines)) {
@@ -572,6 +598,7 @@ export function packBody(id, title, cache, known, titleId = null) {
     if (pool !== line.k && !isKnown(known, pool)) segments[pool] = line.tr;
   }
   for (const k of Object.keys(segments)) if (k in entries) delete segments[k];
+  cleanPool({ entries, segments }, evidence ?? EMPTY_EVIDENCE, (k) => isKnown(known, k));
   const count = Object.keys(entries).length;
   // Oyun kimliği uygulamalara da gider: paketle tanınan oyun havuza kimliğiyle döner.
   const head = titleId ? { format: 2, id, title, titleId } : { format: 2, id, title };
@@ -616,7 +643,8 @@ async function buildPack(env, job, cache, known) {
   // Ad gövdede de durduğundan ad değişince (asıl paket eklendi ya da kalktı) içerik özeti de değişir ve paket aynı
   // gece yeniden yazılır; listedeki ad böylece kendiliğinden güncellenir.
   const title = packTitle(job, packs);
-  const { body, count } = packBody(id, title, cache, known, job.titleId === GENERAL ? null : job.titleId);
+  const evidence = job.titleId === GENERAL ? EMPTY_EVIDENCE : await loadEvidence(env, mainPackFor(job, packs));
+  const { body, count } = packBody(id, title, cache, known, job.titleId === GENERAL ? null : job.titleId, evidence);
   const previous = packs.find((p) => p.id === id);
   // A syntactically valid but empty translation cache (or lines filtered into
   // segments only) can produce a pack clients reject: GamePack requires entries.
@@ -786,7 +814,17 @@ export async function runAutopack(env, now = new Date()) {
   const known = await loadKnown(env);
   if (!known) return { phase: "waiting", reason: "auto/known-keys.bin yok" };
   const cache = await loadCache(env, job);
-  if (!cache) return { phase: "waiting", reason: "auto/translation cache invalid" };
+  if (!cache) {
+    // A published pack must never be rebuilt from a missing or broken cache.
+    // Move the blocked job to the end so healthy games can still progress.
+    // When only this job remains, preserve the existing waiting behavior.
+    if (state.queue.length > 1) {
+      state.queue.push(state.queue.shift());
+      await putJson(env, STATE, state);
+      return { phase: "defer", titleId: job.titleId, reason: "auto/translation cache invalid" };
+    }
+    return { phase: "waiting", reason: "auto/translation cache invalid" };
+  }
   cache.fail ??= {};
   cache.batches ??= [];
   // Claude: önce bekleyen batch'lerden bitenleri topla (çeviri Batches ile gider, sonuç sonraki tetiklemelerde gelir).

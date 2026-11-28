@@ -157,7 +157,7 @@ class LgTest {
 
     /** Sahte TV kabuğu: komutları ve gelen veriyi kaydeder, appinfo.json'u kurulumdan sonra yeni sürümle döner. */
     private class FakeTv(var installed: String?, private val installReply: String = """{"returnValue":true,"details":{"state":"installed"}}""",
-                         private val sizeOverride: Long? = null) : LgShell {
+                         private val sizeOverride: Long? = null, private val clock: String = "") : LgShell {
         val commands = mutableListOf<String>()
         var uploaded: ByteArray? = null
 
@@ -168,6 +168,7 @@ class LgTest {
                     CommandResult(if (installed == null) 1 else 0, installed?.let { """{"id":"com.couchsubs.tv","version":"$it"}""" } ?: "cat: no such file")
                 command.contains("cat > ") -> { uploaded = input; CommandResult(0, "") }
                 command.startsWith("wc -c") -> CommandResult(0, "${sizeOverride ?: uploaded?.size ?: 0}\n")
+                command == LgInstaller.CLOCK_COMMAND -> CommandResult(0, clock)
                 command.contains("appInstallService") -> {
                     if (installReply.contains("installed")) installed = "0.9.18"
                     CommandResult(0, installReply)
@@ -187,13 +188,51 @@ class LgTest {
         assertEquals(LgInstaller.Result("0.9.18", true), result)
         assertArrayEquals(ipk, tv.uploaded)
         assertEquals("mkdir -p /media/developer/temp && rm -f /media/developer/temp/com.couchsubs.tv_*.ipk /media/developer/temp/couchsubs.ipk && " +
-            "cat > '/media/developer/temp/com.couchsubs.tv_0.9.18_all.ipk'", tv.commands[1])
+            "cat > '/media/developer/temp/com.couchsubs.tv_0.9.18_all.ipk'", tv.commands[2])
         assertTrue(tv.commands.contains("rm -f '/media/developer/temp/com.couchsubs.tv_0.9.18_all.ipk'"))
         assertEquals(LgInstaller.launchCommand(), tv.commands.last())
         assertTrue(tv.commands.last().contains("luna://com.webos.applicationManager/launch"))
         assertEquals(listOf(InstallStep.CONNECTING, InstallStep.INSTALLING, InstallStep.LAUNCHING), steps)
         // Geliştirici modunun süresine dokunulmaz.
         assertFalse(tv.commands.any { it.contains("devmode_enabled") })
+    }
+
+    /** LG OLED CX (webOS 5): "ipk verified failed" (errorCode -5); Mac, iPhone ve Windows'taki testlerle aynı. */
+    private val verifyFailed = """{"details":{"state":"FAILED_IPKG_INSTALL","verified":false,"errorCode":-5,"reason":"ipk verified failed"},"returnValue":true}"""
+
+    @Test
+    fun recognisesPackageVerifyFailuresAndNamesBothClocks() {
+        assertTrue(LgInstaller.isPackageVerifyFailure("ipk verified failed (errorCode -5)"))
+        assertTrue(LgInstaller.isPackageVerifyFailure("FAILED_IPKG_INSTALL (errorCode -5)"))
+        assertFalse(LgInstaller.isPackageVerifyFailure("FAILED_IPKG_INSTALL (errorCode -50)"))
+        assertFalse(LgInstaller.isPackageVerifyFailure("Not enough space"))
+        assertEquals("date +%s", LgInstaller.CLOCK_COMMAND)
+        assertEquals(600L, LgInstaller.MAX_CLOCK_LAG)
+        val now = 1_795_660_080L // 2026-11-26 02:28:00 UTC
+        assertEquals(LgInstaller.VerifyFailure(true, "ipk verified failed (errorCode -5); TV saati 2020-01-01 00:23:49 UTC, bu cihaz 2026-11-26 02:28:00 UTC (TV 217821851 sn geride)"),
+            LgInstaller.verifyFailureDetail("ipk verified failed (errorCode -5)", "1577838229\n", now))
+        assertEquals(LgInstaller.VerifyFailure(false, "r; TV saati 2026-11-26 02:27:00 UTC, bu cihaz 2026-11-26 02:28:00 UTC (TV 60 sn geride)"),
+            LgInstaller.verifyFailureDetail("r", "1795660020", now))
+        assertTrue(LgInstaller.verifyFailureDetail("r", "1795660090", now).detail.endsWith("(TV 10 sn ileride)"))
+        assertEquals(LgInstaller.VerifyFailure(false, "r; TV saati okunamadı"), LgInstaller.verifyFailureDetail("r", "sh: date: not found", now))
+    }
+
+    @Test
+    fun verifyFailureWithTheTvClockBehindAsksToFixTheClock() {
+        val tv = FakeTv(installed = "0.9.10", installReply = verifyFailed, clock = "1577838229\n")
+        val error = expect<LgInstallException> { LgInstaller(tv, pollIntervalMs = 1).install(ipk, "com.couchsubs.tv_0.9.18_all.ipk", "0.9.18") }
+        assertEquals(LgInstallError.TV_CLOCK_WRONG, error.error)
+        assertTrue(error.detail!!.startsWith("ipk verified failed (errorCode -5); TV saati 2020-01-01 00:23:49 UTC"))
+        assertEquals("rm -f '/media/developer/temp/com.couchsubs.tv_0.9.18_all.ipk'", tv.commands.last())
+    }
+
+    @Test
+    fun verifyFailureWithTheRightClockStaysAnInstallFailure() {
+        val tv = FakeTv(installed = "0.9.10", installReply = verifyFailed, clock = "${System.currentTimeMillis() / 1000}")
+        val error = expect<LgInstallException> { LgInstaller(tv, pollIntervalMs = 1).install(ipk, "com.couchsubs.tv_0.9.18_all.ipk", "0.9.18") }
+        assertEquals(LgInstallError.INSTALL_FAILED, error.error)
+        assertTrue(LgInstaller.isPackageVerifyFailure(error.detail!!))
+        assertTrue(error.detail!!.contains("TV saati"))
     }
 
     @Test
@@ -236,6 +275,65 @@ class LgTest {
         val result = LgInstaller(tv, pollIntervalMs = 1).ensureInstalled(ipk, "com.couchsubs.tv_0.9.18_all.ipk", "0.9.18", replaceForeign = true)
         assertEquals(LgInstaller.Result("0.9.18", true), result)
         assertTrue(tv.commands.any { it.contains("dev/remove") })
+    }
+
+    /** beta.89: kurulum doğrulandıktan sonra açık (eski) uygulama kapatılır, sonra açılır; webOS eski süreci tutuyordu. */
+    @Test
+    fun installClosesTheRunningAppBeforeLaunching() {
+        val tv = FakeTv(installed = "0.9.10")
+        LgInstaller(tv, pollIntervalMs = 1).ensureInstalled(ipk, "com.couchsubs.tv_0.9.18_all.ipk", "0.9.18")
+        assertEquals(listOf(LgInstaller.CLOSE_COMMAND, LgInstaller.launchCommand()), tv.commands.takeLast(2))
+        // Mac, Windows ve iPhone'daki komutla aynı.
+        assertEquals("/usr/bin/luna-send-pub -n 1 'luna://com.webos.applicationManager/closeByAppId' '{\"id\":\"com.couchsubs.tv\"}'; sleep 2",
+            LgInstaller.CLOSE_COMMAND)
+    }
+
+    /** Paket güncel ama açık uygulama eski sürümü bildiriyor: yeniden kurulmaz, kapatılıp açılır. */
+    @Test
+    fun upToDatePackageWithAnOldRunningAppIsRestarted() {
+        val tv = FakeTv(installed = "0.9.18")
+        val result = LgInstaller(tv).ensureInstalled(ipk, "com.couchsubs.tv_0.9.18_all.ipk", "0.9.18", runningVersion = "0.9.10")
+        assertEquals(LgInstaller.Result("0.9.18", false), result)
+        assertNull(tv.uploaded)
+        assertEquals(listOf(LgInstaller.CLOSE_COMMAND, LgInstaller.launchCommand()), tv.commands.takeLast(2))
+        // Açık uygulama güncelse kapatılmaz.
+        val fine = FakeTv(installed = "0.9.18")
+        LgInstaller(fine).ensureInstalled(ipk, "com.couchsubs.tv_0.9.18_all.ipk", "0.9.18", runningVersion = "0.9.18")
+        assertFalse(fine.commands.contains(LgInstaller.CLOSE_COMMAND))
+    }
+
+    @Test
+    fun runningCheckRestartsOnceThenReportsAStaleApp() {
+        val check = TvAppRunningCheck("0.9.86")
+        assertEquals(TvAppRunningCheck.Verdict.RESTART_AGAIN, check.report("0.9.81"))
+        assertEquals(TvAppRunningCheck.Verdict.STALE, check.report("0.9.81"))
+        assertEquals(TvAppRunningCheck.Verdict.RUNNING, TvAppRunningCheck("0.9.86").report("0.9.86"))
+        assertEquals(TvAppRunningCheck.Verdict.RUNNING, TvAppRunningCheck("0.9.9").report("0.9.10"))
+        assertEquals(TvAppRunningCheck.Verdict.RESTART_AGAIN, TvAppRunningCheck("0.9.86").report(""))
+        assertTrue(TvAppRunningCheck.isStale("0.9.81", "0.9.84"))
+        assertFalse(TvAppRunningCheck.isStale("0.9.84", "0.9.84"))
+        assertFalse(TvAppRunningCheck.isStale("0.9.81", ""))
+    }
+
+    /** Kurulumdan sonra açılan uygulama eski: bir kez daha kapat-aç, yine eskiyse ana ekran "TV'de kapatıp açın" der. */
+    @Test
+    fun phoneRestartsAnOldRunningAppOnceThenTellsTheUser() {
+        val tv = com.couchsubs.mobile.tv.InstalledTv(com.couchsubs.mobile.tv.TvBrand.LG, "192.168.1.20", version = "0.9.86")
+        val update = com.couchsubs.mobile.tv.TvAppUpdate
+        val restarts = mutableListOf<String>()
+        val log = mutableListOf<String>()
+        update.expectRunning("0.9.86")
+        assertTrue(update.lgRunningReported(null, tv, "0.9.81", { host, done -> restarts += host; done(true) }, { log += it }))
+        assertEquals(listOf("192.168.1.20"), restarts)
+        assertTrue(update.lgRunningReported(null, tv, "0.9.81", { host, done -> restarts += host; done(true) }, { log += it }))
+        assertEquals(1, restarts.size)
+        assertEquals(com.couchsubs.mobile.tv.TvAppStatus.RunningStale(tv, "0.9.81", "0.9.86"), update.status.value)
+        // Denetim bitti: sonraki bildirim olağan yoldan geçer.
+        assertFalse(update.lgRunningReported(null, tv, "0.9.86", { _, _ -> }, { log += it }))
+        // Kurulumdan sonra yeni sürüm bağlanırsa kapat-aç yok.
+        update.expectRunning("0.9.86")
+        assertFalse(update.lgRunningReported(null, tv, "0.9.86", { host, done -> restarts += host; done(true) }, { log += it }))
+        assertEquals(1, restarts.size)
     }
 
     @Test

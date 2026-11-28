@@ -135,6 +135,27 @@ final class PhoneModelTests: XCTestCase {
         XCTAssertEqual(model.settings.output, .tv)
     }
 
+    /// İki TV'li ev (X, beta.105): LG eşli ama CouchSubs onda yok, altyazı Android TV'deki (TCL) uygulamaya gidiyor. Ana
+    /// ekrandaki "TV uygulamasını bu telefondan kur" hiç kalkmıyordu; öbür TV'nin bildirdiği sürüm de LG'ninki sayılıyordu.
+    /// Öbür TV'nin uygulaması bağlanınca öneri kalkar, kayıtlı TV ve sürümü değişmez; kayıtlı TV'nin bağlanması da kaldırır.
+    func testOtherTVsAppDoesNotKeepTheInstallPromptOrTouchTheSavedTV() async throws {
+        services.launched = false
+        let model = makeModel()
+        try await model.pair(LGTV(name: "LG", host: "192.168.1.30", brand: .lg))
+        XCTAssertTrue(model.tvAppMissing)
+        model.tvAppReported("0.9.50", from: "192.168.1.41")
+        XCTAssertFalse(model.tvAppMissing)
+        XCTAssertNil(model.tvAppUpdate)
+        XCTAssertEqual(model.tv?.host, "192.168.1.30")
+        XCTAssertNil(model.installedTVApp)
+
+        try await model.pair(LGTV(name: "LG", host: "192.168.1.30", brand: .lg))
+        XCTAssertTrue(model.tvAppMissing)
+        model.tvAppReported("0.9.120", from: "192.168.1.30")
+        XCTAssertFalse(model.tvAppMissing)
+        model.stop()
+    }
+
     /// #985: Android TV DHCP'den yeni adres aldı. Kurulum TV'yi yeni adreste bulup kaydı güncelliyordu ama çeviri sürerken
     /// çalışan bekçi eski adresi tutuyor, TV uygulaması hep eski adreste açılmaya çalışılıyordu. Bekçi yeni adresle yeniden
     /// kurulur; eski bekçinin geç gelen açma sonucu yok sayılır.
@@ -159,6 +180,24 @@ final class PhoneModelTests: XCTestCase {
         // Aynı adreste yeniden kurulum bekçiyi yenilemez.
         await model.tvAppInstalled(brand: .androidTV, host: "192.168.1.41", port: nil, version: "0.9.76")
         XCTAssertEqual(services.keepers.count, 2)
+        model.stop()
+    }
+
+    /// #1158: uygulama TV'den silinince telefon onu "kurulu" gösteriyor, kurulum önerilmiyordu. TV "CouchSubs yok" deyince
+    /// kayıt silinir, ana ekran kurulumu önerir; başka TV'nin bildirimi kayda dokunmaz.
+    func testSamsungAppMissingForgetsTheInstalledRecord() async throws {
+        let model = makeModel()
+        await model.tvAppInstalled(brand: .samsung, host: "192.168.1.50", port: nil, version: "0.9.80")
+        XCTAssertEqual(model.installedTVApp?.version, "0.9.80")
+        XCTAssertTrue(SamsungAppKnowledge.shared.isKnown(host: "192.168.1.50"))
+        XCTAssertFalse(model.tvAppMissing)
+        model.samsungAppMissing(host: "192.168.1.99")
+        XCTAssertNotNil(model.installedTVApp)
+        model.samsungAppMissing(host: " 192.168.1.50 ")
+        XCTAssertNil(model.installedTVApp)
+        XCTAssertNil(defaults.data(forKey: StoreKey.tvAppInstalled))
+        XCTAssertFalse(SamsungAppKnowledge.shared.isKnown(host: "192.168.1.50"))
+        XCTAssertTrue(model.tvAppMissing)
         model.stop()
     }
 
@@ -425,9 +464,9 @@ final class PhoneModelTests: XCTestCase {
         XCTAssertEqual(model.settings.translationEngine, .free)
     }
 
-    /// "GTA 6'daki telefonu otomatik çevir": kapalı gelir; yalnız çeviri sürerken, ayar açıkken ve oyun GTA 6 iken izlenir.
+    /// "GTA 6'daki telefonu otomatik çevir": açık gelir (#1202); yalnız çeviri sürerken, ayar açıkken ve oyun GTA 6 iken izlenir.
     func testGamePhoneIsTrackedOnlyInGTA6WhenTurnedOn() {
-        XCTAssertFalse(UserSettings().autoReadGamePhone)
+        XCTAssertTrue(UserSettings().autoReadGamePhone)
         XCTAssertTrue(PhoneModel.tracksGamePhone(running: true, enabled: true, game: "Grand Theft Auto VI"))
         XCTAssertTrue(PhoneModel.tracksGamePhone(running: true, enabled: true, game: "GTA 6"))
         XCTAssertFalse(PhoneModel.tracksGamePhone(running: true, enabled: false, game: "GTA 6"))
@@ -568,5 +607,17 @@ final class TVRelocationTests: XCTestCase {
         let moved = await model.relocateForInstall(host: old, brand: .lg)
         XCTAssertEqual(moved, new)
         XCTAssertEqual(model.tv?.host, new)
+    }
+
+    /// Ayarlar'da "IP Adresi Gir": PS5'in yeni adresi elle yazılır; kayıt korunur, geçersiz adres reddedilir.
+    func testEnteredConsoleAddressMovesTheRegisteredPS5() async throws {
+        let model = makeModel()
+        XCTAssertFalse(model.enterConsoleAddress("192.168.1.44"), "kayıtlı PS5 yokken adres yazılmaz")
+        try await model.register(host: "192.168.1.20", pin: "12345678")
+        XCTAssertFalse(model.enterConsoleAddress("192.168.1.300"))
+        XCTAssertEqual(model.console?.host, "192.168.1.20")
+        XCTAssertTrue(model.enterConsoleAddress(" 192.168.1.44 "))
+        XCTAssertEqual(model.console?.host, "192.168.1.44")
+        XCTAssertEqual(model.console?.name, "PS5")
     }
 }

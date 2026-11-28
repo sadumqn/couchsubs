@@ -143,13 +143,48 @@ final class DevModeInstallerTests: XCTestCase {
         try await installer(runner).install(package: package, version: "0.6.1")
 
         let remote = "/media/developer/temp/com.couchsubs.tv_0.6.1_all.ipk"
-        XCTAssertEqual(runner.calls[0].input, package)
+        // Önce TV'nin modeli ve UHD olup olmadığı sorulur (#1098; yanıt yoksa paket olduğu gibi gider).
+        XCTAssertEqual(runner.calls[0].arguments.last, LgHdPackage.systemInfoCommand)
+        XCTAssertEqual(runner.calls[1].input, package)
         // ares-install gibi: paket kendi adıyla yüklenir, eski CouchSubs paketleri önce silinir.
-        XCTAssertTrue(runner.calls[0].arguments.last!.contains("cat > '\(remote)'"))
-        XCTAssertTrue(runner.calls[0].arguments.last!.contains("rm -f /media/developer/temp/com.couchsubs.tv_*.ipk"))
-        XCTAssertTrue(runner.calls[1].arguments.last!.contains("luna://com.webos.appInstallService/dev/install"))
-        XCTAssertTrue(runner.calls[1].arguments.last!.contains("\"ipkUrl\":\"\(remote)\""))
-        XCTAssertTrue(runner.calls.last!.arguments.last!.contains("rm -f '\(remote)'"))
+        XCTAssertTrue(runner.calls[1].arguments.last!.contains("cat > '\(remote)'"))
+        XCTAssertTrue(runner.calls[1].arguments.last!.contains("rm -f /media/developer/temp/com.couchsubs.tv_*.ipk"))
+        XCTAssertTrue(runner.calls[2].arguments.last!.contains("luna://com.webos.appInstallService/dev/install"))
+        XCTAssertTrue(runner.calls[2].arguments.last!.contains("\"ipkUrl\":\"\(remote)\""))
+        XCTAssertTrue(runner.calls.dropLast().last!.arguments.last!.contains("rm -f '\(remote)'"))
+        // Kurulum doğrulandıktan sonra açık (eski) uygulama kapatılır (beta.89: webOS eski süreci tutuyordu).
+        XCTAssertEqual(runner.calls.last!.arguments.last!, DevModeInstaller.closeCommand)
+    }
+
+    /// beta.89: kurulumdan sonra çalışan uygulama kapatılır; komut iPhone, Android ve Windows'takiyle aynı.
+    func testCloseCommandIsTheSameOnEveryPlatform() throws {
+        XCTAssertEqual(DevModeInstaller.closeCommand,
+                       #"/usr/bin/luna-send-pub -n 1 'luna://com.webos.applicationManager/closeByAppId' '{"id":"com.couchsubs.tv"}'; sleep 2"#)
+        let repo = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let escaped = #"luna-send-pub -n 1 'luna://com.webos.applicationManager/closeByAppId' '{\"id\":\""#
+        for file in ["windows/src/CouchSubs.Core/LgTv/DevModeInstaller.cs",
+                     "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/lg/LgInstaller.kt",
+                     "couchsubs-ios/CouchSubs/TVInstall/LGPhoneInstall.swift"] {
+            let source = try String(contentsOf: repo.appendingPathComponent(file), encoding: .utf8)
+            XCTAssertTrue(source.contains(escaped), file)
+            XCTAssertTrue(source.contains("closeByAppId"), file)
+        }
+    }
+
+    func testRunningCheckRestartsOnceThenReportsAStaleApp() {
+        var check = TVAppRunningCheck(expected: "0.9.86")
+        XCTAssertEqual(check.report("0.9.81"), .restartAgain)
+        XCTAssertEqual(check.report("0.9.81"), .stale)
+        var fine = TVAppRunningCheck(expected: "0.9.86")
+        XCTAssertEqual(fine.report("0.9.86"), .running)
+        var newer = TVAppRunningCheck(expected: "0.9.9")
+        XCTAssertEqual(newer.report("0.9.10"), .running)
+        var unreported = TVAppRunningCheck(expected: "0.9.86")
+        XCTAssertEqual(unreported.report(""), .restartAgain)
+        XCTAssertTrue(TVAppRunningCheck.isStale(running: "0.9.81", installed: "0.9.84"))
+        XCTAssertFalse(TVAppRunningCheck.isStale(running: "0.9.84", installed: "0.9.84"))
+        XCTAssertFalse(TVAppRunningCheck.isStale(running: "0.9.81", installed: ""))
     }
 
     func testInstallCommandKeepsTheSubscriptionOpenUntilTheTVAnswers() {
@@ -202,6 +237,81 @@ final class DevModeInstallerTests: XCTestCase {
         XCTAssertFalse(runner.calls.contains { $0.arguments.last!.contains("appinfo.json") })
     }
 
+    /// LG OLED CX (webOS 5): "ipk verified failed" (errorCode -5). TV'nin saati okunur; çok gerideyse sebep saattir.
+    private static let verifyFailedReply =
+        #"{"details":{"state":"FAILED_IPKG_INSTALL","verified":false,"errorCode":-5,"reason":"ipk verified failed"},"returnValue":true}"#
+
+    func testPackageVerifyFailureIsRecognised() {
+        XCTAssertTrue(DevModeInstaller.isPackageVerifyFailure("ipk verified failed (errorCode -5)"))
+        XCTAssertTrue(DevModeInstaller.isPackageVerifyFailure("FAILED_IPKG_INSTALL (errorCode -5)"))
+        XCTAssertFalse(DevModeInstaller.isPackageVerifyFailure("FAILED_IPKG_INSTALL (errorCode -50)"))
+        XCTAssertFalse(DevModeInstaller.isPackageVerifyFailure("Not enough space"))
+        XCTAssertEqual(DevModeInstaller.clockCommand, "date +%s")
+        XCTAssertEqual(DevModeInstaller.maxClockLag, 600)
+    }
+
+    func testVerifyFailureDetailNamesBothClocks() {
+        let now = Date(timeIntervalSince1970: 1_795_660_080) // 2026-11-26 02:28:00 UTC
+        let behind = DevModeInstaller.verifyFailureDetail(reason: "ipk verified failed (errorCode -5)", tvClock: "1577838229\n", now: now)
+        XCTAssertTrue(behind.clockWrong)
+        XCTAssertEqual(behind.detail, "ipk verified failed (errorCode -5); TV saati 2020-01-01 00:23:49 UTC, bu cihaz 2026-11-26 02:28:00 UTC (TV 217821851 sn geride)")
+        let fine = DevModeInstaller.verifyFailureDetail(reason: "r", tvClock: "1795660020", now: now)
+        XCTAssertFalse(fine.clockWrong)
+        XCTAssertEqual(fine.detail, "r; TV saati 2026-11-26 02:27:00 UTC, bu cihaz 2026-11-26 02:28:00 UTC (TV 60 sn geride)")
+        XCTAssertEqual(DevModeInstaller.verifyFailureDetail(reason: "r", tvClock: "1795660090", now: now).detail.hasSuffix("(TV 10 sn ileride)"), true)
+        XCTAssertEqual(DevModeInstaller.verifyFailureDetail(reason: "r", tvClock: "sh: date: not found", now: now).detail, "r; TV saati okunamadı")
+        XCTAssertFalse(DevModeInstaller.verifyFailureDetail(reason: "r", tvClock: nil, now: now).clockWrong)
+    }
+
+    func testVerifyFailureWithTheTVClockBehindAsksToFixTheClock() async {
+        let runner = FakeRunner()
+        runner.answers = [{ [self] line in
+            if isInstall(line) { return CommandResult(status: 0, output: Self.verifyFailedReply) }
+            return line.hasSuffix(DevModeInstaller.clockCommand) ? CommandResult(status: 0, output: "1577838229\n") : nil
+        }]
+        do {
+            try await installer(runner).install(package: URL(fileURLWithPath: "/tmp/a.ipk"), version: "0.6.1")
+            XCTFail("Hata bekleniyordu")
+        } catch {
+            let failure = error as? DevModeFailure
+            XCTAssertEqual(failure?.error, .tvClockWrong)
+            XCTAssertTrue(failure?.detail.hasPrefix("ipk verified failed (errorCode -5); TV saati 2020-01-01 00:23:49 UTC") == true)
+        }
+        XCTAssertTrue(runner.calls.last!.arguments.last!.contains("rm -f '/media/developer/temp/a.ipk'"))
+    }
+
+    func testVerifyFailureWithTheRightClockStaysAnInstallFailure() async {
+        let runner = FakeRunner()
+        runner.answers = [{ [self] line in
+            if isInstall(line) { return CommandResult(status: 0, output: Self.verifyFailedReply) }
+            return line.hasSuffix(DevModeInstaller.clockCommand) ? CommandResult(status: 0, output: "\(Int(Date().timeIntervalSince1970))\n") : nil
+        }]
+        do {
+            try await installer(runner).install(package: URL(fileURLWithPath: "/tmp/a.ipk"), version: "0.6.1")
+            XCTFail("Hata bekleniyordu")
+        } catch {
+            let failure = error as? DevModeFailure
+            XCTAssertEqual(failure?.error, .installFailed)
+            XCTAssertTrue(failure.map { DevModeInstaller.isPackageVerifyFailure($0.detail) } == true)
+            XCTAssertTrue(failure?.detail.contains("TV saati") == true)
+        }
+    }
+
+    func testTruncatedUploadStopsBeforeInstalling() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("couchsubs-test-\(UUID().uuidString).ipk")
+        try Data(count: 10).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let runner = FakeRunner()
+        runner.answers = [{ line in line.contains("wc -c") ? CommandResult(status: 0, output: "7\n") : nil }]
+        do {
+            try await installer(runner).install(package: file, version: "0.6.1")
+            XCTFail("Hata bekleniyordu")
+        } catch {
+            XCTAssertEqual(error as? DevModeFailure, DevModeFailure(.installFailed, detail: "paket TV'ye eksik ya da bozuk ulaştı: 7/10 bayt"))
+        }
+        XCTAssertFalse(runner.calls.contains { $0.arguments.last!.contains("appInstallService") })
+    }
+
     func testStorageErrorsAreReportedAsMissingSpace() async {
         let runner = FakeRunner()
         runner.answers = [{ [self] line in
@@ -222,7 +332,8 @@ final class DevModeInstallerTests: XCTestCase {
             return line.contains("appinfo.json") ? CommandResult(status: 0, output: "\"version\": \"0.6.1\"") : nil
         }]
         try await installer(runner).install(package: URL(fileURLWithPath: "/tmp/a.ipk"), version: "0.6.1")
-        XCTAssertTrue(runner.calls.last!.arguments.last!.contains("rm -f '/media/developer/temp/a.ipk'"))
+        XCTAssertTrue(runner.calls.dropLast().last!.arguments.last!.contains("rm -f '/media/developer/temp/a.ipk'"))
+        XCTAssertEqual(runner.calls.last!.arguments.last!, DevModeInstaller.closeCommand)
     }
 
     func testInstallTimesOutWhenTheVersionNeverChanges() async {

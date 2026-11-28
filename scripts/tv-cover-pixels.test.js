@@ -3,8 +3,8 @@
 // kısa çeviride kutu İngilizce altyazıdan dar kalıyor, kenarlarda "You s" ve "s car?" görünüyordu. TV sayfası
 // (tv-webos/index.html; Samsung ve Android TV de aynı sayfayı kullanır) ve OBS katmanı (core/.../obs-overlay.html) gerçek
 // Chromium'da açılır; oyun görüntüsü yerine beyaz zemin, İngilizce altyazının yerinde (iki satırlık kutu) kırmızı bir dikdörtgen
-// durur. Ekran görüntüsünde tek bir kırmızı piksel kalmamalı. Yazı boyu seçilen boyda kalmalı, sığmayan satırda en çok bir
-// kademe (%80) küçülmeli, sonraki satırlarda geri zıplamamalı.
+// durur. Ekran görüntüsünde tek bir kırmızı piksel kalmamalı. Yazı boyu hep seçilen boyda kalmalı: sığmayan satır küçülmez, daha çok
+// satıra bölünür (X, beta.89: "Örtsün" + "Yazı kadar"da boy satırdan satıra değişiyordu).
 // node --test scripts/tv-cover-pixels.test.js — tarayıcı yolu: COUCHSUBS_TEST_BROWSER; ağ ve uygulama bağlantısı yok.
 'use strict';
 const test = require('node:test');
@@ -137,8 +137,9 @@ window.__send = function (name, data) {
 };
 `;
 
-function tvStyle(placement, fontSize) {
-  return { fontSize: fontSize || 46, placement, background: 100, backgroundShape: 'box', stackPrevious: false };
+function tvStyle(placement, fontSize, background) {
+  return { fontSize: fontSize || 46, placement, background: background === undefined ? 100 : background, backgroundShape: 'box',
+    stackPrevious: false };
 }
 
 // Olaylar bilgi paneli ve ipuçları kapandıktan sonra (30. sn) gelir; ekran görüntüsü 31. sn'de alınır.
@@ -240,7 +241,8 @@ function obsRun(events, mode) {
   }
 }
 
-const obsStyle = (placement, fontSize) => ({ fontSize: fontSize || 48, placement, background: 100, backgroundShape: 'box' });
+const obsStyle = (placement, fontSize, background) => ({ fontSize: fontSize || 48, placement,
+  background: background === undefined ? 100 : background, backgroundShape: 'box' });
 const obsSend = (text, box) => `fire('subtitle', ${JSON.stringify({ text, duration: 60000, box })}); fonts.push(font());`;
 
 if (process.env.CI) assert.ok(browser, 'CI: gerçek yerleşim testi için Chrome/Edge gerekli');
@@ -266,10 +268,115 @@ test('TV: kısa çeviri iki satırlık İngilizce altyazıyı tamamen örter (ek
   assert.equal(red.noBox, 0, JSON.stringify(red));
 });
 
-test('TV: örtüde yazı boyu sabit, en çok bir kademe küçülür ve geri zıplamaz', { skip }, () => {
+// X'te bildirildi (MertTurna19, TV): "Altyazının üstünü örtsün"de Türkçe zeminsiz/ince çiziliyor, İngilizce satır altından
+// görünüyordu. Örtü "Zemin koyuluğu"nu izliyordu (#225); varsayılan %72'de ve kaydırıcı düşükken yarı saydamdı. Örtü her
+// koyulukta (ve lacivert gibi renkli zeminde) tam opak olmalı; "Altında" (denetim) koyuluğu aynen kullanır.
+test('TV: örtü her zemin koyuluğunda tam opak, İngilizce altyazı hiç görünmez (MertTurna19)', { skip }, (t) => {
+  const subtitle = (text, box) => `__send('subtitle', ${JSON.stringify({ text, duration: 8000, box })});`;
+  const red = {};
+  for (const background of [1, 30, 72]) {
+    const style = Object.assign(tvStyle('cover', 46, background), { backgroundColor: '#0E1A30' });
+    red['cover' + background] = tvShot(`__send('style', ${JSON.stringify(style)});` + subtitle(SHORT, ENGLISH));
+    red['medium' + background] = tvShot(`__send('style', ${JSON.stringify(style)});` + subtitle(MEDIUM, ENGLISH));
+  }
+  red.below = tvShot(`__send('style', ${JSON.stringify(tvStyle('below', 46, 30))});` + subtitle(SHORT, ENGLISH));
+  t.diagnostic(JSON.stringify(red));
+  assert.ok(red.below > 10000, 'denetim sahnesinde İngilizce altyazı görünmeli: ' + JSON.stringify(red));
+  for (const [name, count] of Object.entries(red)) if (name !== 'below') assert.equal(count, 0, name + ': ' + JSON.stringify(red));
+});
+
+// Yeri hiç gelmeyen satır (telefondaki "Test" yazısı, PS5 ana ekranı): "Örtsün"de yazının kendi zemini de tam opak;
+// başka yerleşimde koyuluk aynen geçerli.
+test('TV: "Örtsün"de yeri bilinmeyen test yazısının zemini tam opak, başka yerleşimde koyuluk geçerli', { skip }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'couchsubs-cover-test-text-'));
+  try {
+    const events = `var out = {};
+      function bg() { return getComputedStyle(document.getElementById('subtitle-text')).backgroundColor; }
+      __send('style', ${JSON.stringify(tvStyle('cover', 46, 30))});
+      __send('subtitle', ${JSON.stringify({ text: SHORT, duration: 8000 })}); out.cover = bg();
+      out.thin = document.body.className.indexOf('thin-bg') >= 0;
+      __send('style', ${JSON.stringify(tvStyle('fixed', 46, 30))});
+      __send('subtitle', ${JSON.stringify({ text: MEDIUM, duration: 8000 })}); out.fixed = bg();
+      var pre = document.createElement('pre'); pre.id = 'result';
+      pre.textContent = btoa(JSON.stringify(out)); document.body.appendChild(pre);`;
+    const m = result(run(['--virtual-time-budget=31000', '--dump-dom', tvPage(temp, events)], temp));
+    assert.equal(m.cover, 'rgb(0, 0, 0)', JSON.stringify(m));
+    assert.equal(m.thin, false, JSON.stringify(m));
+    assert.equal(m.fixed, 'rgba(0, 0, 0, 0.3)', JSON.stringify(m));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+// X (beta.105): "Zeminsiz" seçen kullanıcı "Örtsün"de (varsayılan yerleşim) gri/siyah kutu görüyordu; #1378 örtüyü koyuluk
+// 0'da da tam opak yapmıştı. "Zeminsiz" her yerleşimde zeminsiz: örtü çizilmez, yazının kendi zemini saydam, kontur eklenir.
+test('TV: "Zeminsiz"de "Örtsün" kutu çizmez, yazı konturlu', { skip }, (t) => {
+  const subtitle = (text, box) => `__send('subtitle', ${JSON.stringify({ text, duration: 8000, box })});`;
+  const style = Object.assign(tvStyle('cover', 46, 0), { backgroundColor: '#2B2D33' });
+  const red = tvShot(`__send('style', ${JSON.stringify(style)});` + subtitle(SHORT, ENGLISH));
+  const below = tvShot(`__send('style', ${JSON.stringify(tvStyle('below', 46, 0))});` + subtitle(SHORT, ENGLISH));
+  t.diagnostic(JSON.stringify({ red, below }));
+  // Örtü yokken İngilizce (kırmızı) görünür; yalnız Türkçe yazının harfleri bir kısmını kapatır.
+  assert.ok(red > below * 0.5, 'zeminsizde örtü çizilmemeli: ' + JSON.stringify({ red, below }));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'couchsubs-cover-clear-'));
+  try {
+    const events = `var out = {};
+      function bg(id) { return getComputedStyle(document.getElementById(id)).backgroundColor; }
+      __send('style', ${JSON.stringify(style)});
+      __send('subtitle', ${JSON.stringify({ text: SHORT, duration: 8000, box: ENGLISH })});
+      out.cover = bg('subtitle-cover'); out.text = bg('subtitle-text');
+      __send('subtitle', ${JSON.stringify({ text: MEDIUM, duration: 8000 })}); out.noBox = bg('subtitle-text');
+      out.thin = document.body.className.indexOf('thin-bg') >= 0;
+      var pre = document.createElement('pre'); pre.id = 'result';
+      pre.textContent = btoa(JSON.stringify(out)); document.body.appendChild(pre);`;
+    const m = result(run(['--virtual-time-budget=31000', '--dump-dom', tvPage(temp, events)], temp));
+    assert.equal(m.cover, 'rgba(0, 0, 0, 0)', JSON.stringify(m));
+    assert.equal(m.text, 'rgba(0, 0, 0, 0)', JSON.stringify(m));
+    assert.equal(m.noBox, 'rgba(0, 0, 0, 0)', JSON.stringify(m));
+    assert.equal(m.thin, true, JSON.stringify(m));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+// X (beta.105, @2zzvlrr): "Örtsün" kullanmayan, zemini "Zeminsiz" olan kullanıcı TV'de altyazının arkasında koyu zemin görüyordu.
+// "Altında", "Üstünde", "Sabit" ve bantta koyuluk 0 ile hiçbir altyazı kutusu (güncel ve önceki satırlar) zemin çizmez.
+test('TV: "Zeminsiz"de her yerleşimde altyazı kutuları saydam', { skip }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'couchsubs-clear-all-'));
+  try {
+    const ids = ['subtitle', 'subtitle-text', 'subtitle-prev', 'subtitle-prev-text', 'subtitle-prev2', 'subtitle-prev2-text'];
+    const scenes = [];
+    for (const placement of ['below', 'above', 'fixed', 'cover']) {
+      for (const shape of ['box', 'band']) {
+        scenes.push({ name: placement + '-' + shape, style: Object.assign(tvStyle(placement, 46, 0),
+          { backgroundShape: shape, backgroundColor: '#2B2D33', stackPrevious: true }) });
+      }
+    }
+    const events = `var out = {};
+      function bgs() { var r = {}; ${JSON.stringify(ids)}.forEach(function (id) {
+        var el = document.getElementById(id); if (el) r[id] = getComputedStyle(el).backgroundColor; }); return r; }
+      ${scenes.map((scene) => `__send('style', ${JSON.stringify(scene.style)});
+      __send('subtitle', ${JSON.stringify({ text: 'Lucia: ' + SHORT, duration: 8000, box: ENGLISH })});
+      __send('subtitle', ${JSON.stringify({ text: 'Jason: ' + MEDIUM, duration: 8000, box: ENGLISH })});
+      __send('subtitle', ${JSON.stringify({ text: SHORT, duration: 8000 })});
+      out[${JSON.stringify(scene.name)}] = bgs();`).join('\n')}
+      var pre = document.createElement('pre'); pre.id = 'result';
+      pre.textContent = btoa(JSON.stringify(out)); document.body.appendChild(pre);`;
+    const m = result(run(['--virtual-time-budget=31000', '--dump-dom', tvPage(temp, events)], temp));
+    for (const [name, colors] of Object.entries(m)) {
+      for (const [id, color] of Object.entries(colors)) {
+        assert.ok(/rgba\(\d+, \d+, \d+, 0\)|transparent/.test(color), name + ' ' + id + ': ' + color + ' ' + JSON.stringify(m));
+      }
+    }
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test('TV: örtüde yazı boyu sabit, uzun satırda da küçülmez', { skip }, () => {
   const fonts = tvFonts();
-  // Seçilen boy 46: kısa ve orta satır 46; 3 satıra sığmayan satır bir kademe (37); sonra kısa satırlar da 37 kalır.
-  assert.deepEqual(fonts, [46, 46, 37, 37, 37, 52], JSON.stringify(fonts));
+  // Seçilen boy 46: 3 satıra sığmayan satır da 46 (daha çok satıra bölünür); boy ayarı değişince yeni boy.
+  assert.deepEqual(fonts, [46, 46, 46, 46, 46, 52], JSON.stringify(fonts));
 });
 
 test('OBS: kısa çeviri iki satırlık İngilizce altyazıyı tamamen örter (ekran görüntüsünde kırmızı yok)', { skip }, (t) => {
@@ -287,10 +394,79 @@ test('OBS: kısa çeviri iki satırlık İngilizce altyazıyı tamamen örter (e
   assert.equal(red.noBox, 0, JSON.stringify(red));
 });
 
-test('OBS: örtüde yazı boyu sabit, en çok bir kademe küçülür ve geri zıplamaz', { skip }, () => {
+test('OBS: örtü her zemin koyuluğunda tam opak, İngilizce altyazı hiç görünmez (MertTurna19)', { skip }, (t) => {
+  const red = {};
+  for (const background of [1, 30, 72]) {
+    const style = `fire('style', ${JSON.stringify(Object.assign(obsStyle('cover', 48, background), { backgroundColor: '#0E1A30' }))});`;
+    red['cover' + background] = obsRun(style + obsSend(SHORT, ENGLISH), 'shot');
+  }
+  red.below = obsRun(`fire('style', ${JSON.stringify(obsStyle('below', 48, 30))});` + obsSend(SHORT, ENGLISH), 'shot');
+  t.diagnostic(JSON.stringify(red));
+  assert.ok(red.below > 10000, 'denetim sahnesinde İngilizce altyazı görünmeli: ' + JSON.stringify(red));
+  for (const [name, count] of Object.entries(red)) if (name !== 'below') assert.equal(count, 0, name + ': ' + JSON.stringify(red));
+});
+
+test('OBS: "Zeminsiz"de "Örtsün" kutu çizmez (X, beta.105)', { skip }, (t) => {
+  const style = `fire('style', ${JSON.stringify(Object.assign(obsStyle('cover', 48, 0), { backgroundColor: '#2B2D33' }))});`;
+  const red = obsRun(style + obsSend(SHORT, ENGLISH), 'shot');
+  const noBox = obsRun(style + obsSend(SHORT, ENGLISH) + obsSend(MEDIUM), 'shot');
+  const below = obsRun(`fire('style', ${JSON.stringify(obsStyle('below', 48, 0))});` + obsSend(SHORT, ENGLISH), 'shot');
+  t.diagnostic(JSON.stringify({ red, noBox, below }));
+  assert.ok(red > below * 0.5, 'zeminsizde örtü çizilmemeli: ' + JSON.stringify({ red, noBox, below }));
+  assert.ok(noBox > below * 0.5, 'zeminsizde örtü çizilmemeli: ' + JSON.stringify({ red, noBox, below }));
+});
+
+test('OBS: örtüde yazı boyu sabit, uzun satırda da küçülmez', { skip }, () => {
   const style = (size) => `fire('style', ${JSON.stringify(obsStyle('cover', size))});`;
   const fonts = obsRun(style() + obsSend(SHORT, ENGLISH) + obsSend(MEDIUM, ENGLISH) + obsSend(LONG, ENGLISH) +
     obsSend(SHORT, ENGLISH) + obsSend(MEDIUM) + style(54) + obsSend(SHORT, ENGLISH));
-  // Seçilen boy 48 (1080p'de piksel): bir kademe %80 (38); boy ayarı değişince kademe sıfırlanır.
-  assert.deepEqual(fonts, [48, 48, 38, 38, 38, 54], JSON.stringify(fonts));
+  // Seçilen boy 48 (1080p'de piksel): 3 satıra sığmayan satır da 48; boy ayarı değişince yeni boy.
+  assert.deepEqual(fonts, [48, 48, 48, 48, 48, 54], JSON.stringify(fonts));
+});
+
+// X'te bildirildi (beta.89, TCL Android TV): "Üstünde" seçiliyken Türkçe satır İngilizce satırın üstüne biniyordu. Yeri
+// gelmeyen satır sabit yüksekliğe (alttan %7) iniyor, alttaki İngilizce altyazıyı örtüyordu; katmanda (Android TV) büyütülmüş
+// kutu TV resmi büyütmeyince İngilizce satırın içine düşüyordu. "Üstünde"de İngilizce altyazı (kırmızı) hiç örtülmemeli.
+test('TV: "Üstünde" çeviri İngilizce altyazının üstünde ayrı durur (çakışma yok)', { skip }, (t) => {
+  const style = (placement) => `__send('style', ${JSON.stringify(tvStyle(placement))});`;
+  const subtitle = (text, box) => `__send('subtitle', ${JSON.stringify({ text, duration: 8000, box })});`;
+  const overlay = 'document.body.className += " overlay";';
+  const red = {
+    below: tvShot(style('below') + subtitle(SHORT, ENGLISH)),
+    above: tvShot(style('above') + subtitle(MEDIUM, ENGLISH)),
+    // Yeri gelmeyen satır son bilinen yerin üstünde kalır.
+    noBox: tvShot(style('above') + subtitle(SHORT, ENGLISH) + subtitle(MEDIUM)),
+    overlay: tvShot(overlay + style('above') + subtitle(MEDIUM, ENGLISH)),
+    long: tvShot(style('above') + subtitle(LONG, ENGLISH)),
+  };
+  t.diagnostic(JSON.stringify(red));
+  assert.ok(red.below > 10000, 'denetim sahnesinde İngilizce altyazı görünmeli: ' + JSON.stringify(red));
+  for (const name of ['above', 'noBox', 'overlay', 'long']) assert.equal(red[name], red.below, name + ': ' + JSON.stringify(red));
+});
+
+// "Üstünde": çevirinin kutusu (zemini) ile İngilizce satırın üst kenarı arasında boşluk kalır. beta.88'de 1080'de ~12 piksel
+// (ekranın %1,2'si) idi; zemin İngilizce yazıya değiyormuş gibi görünüyordu (X, beta.90). Şimdi en az iki katı, çakışma yok.
+test('TV: "Üstünde" çevirinin zemini ile İngilizce satır arasında boşluk var (beta.88 boşluğunun en az iki katı)', { skip }, () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'couchsubs-above-gap-'));
+  try {
+    const events = `__send('style', ${JSON.stringify(tvStyle('above'))});
+      __send('subtitle', ${JSON.stringify({ text: MEDIUM, duration: 8000, box: ENGLISH })});
+      var r = document.getElementById('subtitle-text').getBoundingClientRect();
+      var pre = document.createElement('pre'); pre.id = 'result';
+      pre.textContent = btoa(JSON.stringify({ bottom: r.bottom, height: innerHeight }));
+      document.body.appendChild(pre);`;
+    const m = result(run(['--virtual-time-budget=31000', '--dump-dom', tvPage(temp, events)], temp));
+    const gap = ENGLISH.top * m.height - m.bottom;
+    const beta88 = m.height * 0.012;
+    assert.ok(gap >= 2 * beta88 - 1, 'boşluk ' + gap + ' px, beta.88: ' + beta88 + ' px');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+// "Örtsün" + "Yazı kadar": 3 satıra sığmayan uzun çeviri de seçilen boyda, daha çok satıra bölünür ve İngilizceyi örter.
+test('TV: örtüde uzun çeviri küçülmeden bölünür, İngilizce altyazı yine görünmez', { skip }, () => {
+  const red = tvShot(`__send('style', ${JSON.stringify(tvStyle('cover'))});` +
+    `__send('subtitle', ${JSON.stringify({ text: LONG, duration: 8000, box: ENGLISH })});`);
+  assert.equal(red, 0);
 });

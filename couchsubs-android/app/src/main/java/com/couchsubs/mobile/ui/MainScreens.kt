@@ -389,10 +389,23 @@ private fun RunningScreen(status: LiveStatus, topBar: @Composable () -> Unit, on
         AnimatedNote(status.error)
         // TV'ye çevirirken telefon kilitlenebilir: pil kısıtlaması açıksa çeviri ekran kapanınca durabilir.
         if (!status.demo && Services.settings.target.showsOnTv) BackgroundLimitNote()
+        // TV uygulaması sürümünü çeviri başında, altyazı akışına bağlanınca bildirir: eskiyse güncelleme önerisi çeviri
+        // ekranında da görünür. Önceden yalnız ana ekrandaydı, çeviri sürerken hiç görülmüyordu; TV'de 0.9.71 kalmıştı
+        // (GitHub #1199). Windows, Mac ve iPhone ile aynı.
+        if (!status.demo && Services.settings.target.showsOnTv) TvAppUpdateCard(onTvInstall)
         // TV uygulaması bağlı değil: CouchSubs TV'de nerede bulunur (markaya göre), otomatik açma neden olmadı ve
         // "Otomatik açmayı dene" (Windows, Mac ve iPhone ile aynı).
         if (!status.demo && Services.settings.target.showsOnTv && status.connectedTvs == 0)
             Services.settings.installedTv?.let { tv -> TvOpenCard(tv.brand, status.tvOpenProblem, status.tvReconnecting) { onTvInstall(tv) } }
+        // #1303: arka plandayken TV bağlantısı koptu; altyazı yalnız telefonda kalıyordu (iPhone ile aynı not).
+        if (!status.demo && Services.settings.target.showsOnTv && status.tvLostWhileAway) {
+            Tile(Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.tv_lost_away_note), style = Tokens.Type.body, color = Tokens.Color.text)
+                SecondaryButton(stringResource(R.string.ok)) {
+                    com.couchsubs.mobile.service.LiveState.update { it.copy(tvLostWhileAway = false) }
+                }
+            }
+        }
         val current = status.recent.firstOrNull()
         // İlk altyazı gelene kadar ve bağlantı koptuğunda: kolu açınca PS5'te ana hesap seçilmeli (GitHub #231, MainAccountTip).
         if (com.couchsubs.mobile.remoteplay.MainAccountTip.visible(ps5 = !Services.settings.xbox, demo = status.demo,
@@ -401,9 +414,28 @@ private fun RunningScreen(status: LiveStatus, topBar: @Composable () -> Unit, on
         // Otomatik ekran yazısı beta.63'te açık geliyordu; bir kez kapatıldı, kullanıcıya söylenir.
         if (com.couchsubs.mobile.settings.AppSettings.autoScreenTextNotice)
             NoteTile(stringResource(R.string.auto_screen_text_notice), Tokens.Color.secondary)
+        // Çevrimiçi motor çeviremiyor: gerçek nedeni (anahtar, kota, ağ) söylenir (GitHub #1322; Mac, iPhone, Windows ile aynı).
+        if (status.running) status.onlineIssue?.let { issue ->
+            NoteTile(onlineIssueText(issue, status.engineLabel))
+        }
         // Görüntü bir dakikadır geliyor ama hiç altyazı satırı okunmadı (GitHub #503, #566, #572; SubtitleOffTip).
         if (status.subtitleOffTip) {
             NoteTile(stringResource(R.string.subtitle_off_tip), Tokens.Color.secondary)
+        }
+        // Telefon çevirisi kapalıyken GTA 6 telefonunun listesi altyazı sayılmadı (#1202): oturumda bir kez sorulur.
+        if (status.gamePhoneHint && !status.demo) {
+            Tile(Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.game_phone_hint), style = Tokens.Type.body, color = Tokens.Color.text)
+                Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.inline)) {
+                    SecondaryButton(stringResource(R.string.game_phone_hint_turn_on)) {
+                        Services.settings.setGamePhone(true)
+                        com.couchsubs.mobile.service.LiveState.update { it.copy(gamePhoneHint = false) }
+                    }
+                    GhostButton(stringResource(R.string.area_profile_no), color = Tokens.Color.secondary) {
+                        com.couchsubs.mobile.service.LiveState.update { it.copy(gamePhoneHint = false) }
+                    }
+                }
+            }
         }
         if (!status.demo) GameSection(status)
         // Yeni satır gelince kartın amber halkası kısa sürede söner (hareket azaltılmışken yok).
@@ -725,4 +757,20 @@ fun ScreenTranslateButton(status: LiveStatus, modifier: Modifier = Modifier) {
         LiveStatus.ScreenState.SHOWN -> R.string.screen_remove
     }
     SecondaryButton(stringResource(label), modifier) { com.couchsubs.mobile.service.TranslationService.translateScreen() }
+}
+
+/** Çevrimiçi motor hatasının ana ekran metni: "DeepL şu an çevirmiyor. <neden> Bu arada ücretsiz çeviri kullanılıyor." */
+@Composable
+internal fun onlineIssueText(issue: com.couchsubs.mobile.translation.OnlineKeyState, engine: String): String =
+    stringResource(R.string.online_issue_title, engine) + ". " +
+        (onlineIssueReason(issue)?.let { stringResource(it, engine) + " " } ?: "") + stringResource(R.string.online_issue_meanwhile)
+
+/** Hatanın nedeni (Mac/iPhone OnlineIssueText.describe, Windows Contracts.Describe ile aynı metinler); yoksa null. */
+internal fun onlineIssueReason(issue: com.couchsubs.mobile.translation.OnlineKeyState): Int? = when (issue) {
+    com.couchsubs.mobile.translation.OnlineKeyState.INVALID -> R.string.online_issue_invalid
+    com.couchsubs.mobile.translation.OnlineKeyState.QUOTA_EXCEEDED -> R.string.online_issue_quota
+    com.couchsubs.mobile.translation.OnlineKeyState.MODEL_REJECTED -> R.string.online_issue_model
+    com.couchsubs.mobile.translation.OnlineKeyState.UNREACHABLE -> R.string.online_issue_unreachable
+    com.couchsubs.mobile.translation.OnlineKeyState.BUSY -> R.string.online_issue_busy
+    else -> null
 }

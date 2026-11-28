@@ -34,6 +34,7 @@ import androidx.navigation.compose.rememberNavController
 import com.couchsubs.mobile.Services
 import com.couchsubs.mobile.account.Telemetry
 import com.couchsubs.mobile.promo.PromoController
+import com.couchsubs.mobile.promo.PromoPolicy
 import com.couchsubs.mobile.service.LiveState
 import com.couchsubs.mobile.service.TranslationService
 import com.couchsubs.mobile.settings.SubtitleTarget
@@ -120,7 +121,7 @@ class MainActivity : ComponentActivity() {
                 fun AppPage(active: PhoneTab?, content: @Composable () -> Unit) {
                     CompositionLocalProvider(
                         LocalTabBar provides TabBarState(active ?: tab, ::select),
-                        LocalAdBand provides (!status.running && !status.demo),
+                        LocalAdBand provides PromoPolicy.adBandVisible(appPage = true, translating = status.running, demo = status.demo),
                         content = content,
                     )
                 }
@@ -274,12 +275,16 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         Tokens.foreground = true
+        // #1303: arka plandayken TV bağlantısı koptuysa ana ekranda "CouchSubs'ı açık tutun" (iPhone ile aynı).
+        com.couchsubs.mobile.service.TvAwayAlert.returned(this)
     }
 
     override fun onStop() {
         super.onStop()
         // Uygulama arka plandayken sürekli animasyonlar durur (hareket kapısı).
         Tokens.foreground = false
+        // Yapılandırma değişikliğinde (döndürme) ekran yeniden kurulur: bu arka plana geçiş değildir.
+        if (!isChangingConfigurations) com.couchsubs.mobile.service.TvAwayAlert.left()
     }
 
     /** Durum ve gezinme çubuğu: koyu görünümde açık simgeler, açık görünümde koyu simgeler. */

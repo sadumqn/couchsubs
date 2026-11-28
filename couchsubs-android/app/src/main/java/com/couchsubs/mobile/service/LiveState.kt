@@ -27,6 +27,11 @@ data class LiveStatus(
      * bağlanana, çeviri durana ya da TranslationService.TV_RECONNECT_MS dolana kadar "yeniden bağlanılıyor" gösterilir.
      */
     val tvReconnecting: Boolean = false,
+    /**
+     * #1303: uygulama arka plandayken TV bağlantısı koptu (TvAwayAlert): ana ekranda "CouchSubs'ı açık tutun" notu,
+     * kullanıcı kapatana ya da çeviri durana kadar (iPhone ile aynı).
+     */
+    val tvLostWhileAway: Boolean = false,
     /** TV uygulamasını kendiliğinden açmanın son denemesi neden olmadı (ana ekranda tek satır); açıldıysa null. */
     val tvOpenProblem: com.couchsubs.mobile.tv.TvOpenProblem? = null,
     /** Son gösterilen çeviriler, yeniden eskiye. */
@@ -49,10 +54,17 @@ data class LiveStatus(
     val framesSince: Long? = null,
     /** Görüntü bir dakikadır geliyor ama tek satır gösterilmedi: "oyunun kendi altyazısını açın" (bkz. SubtitleOffTip). */
     val subtitleOffTip: Boolean = false,
+    /** GTA 6 telefonu ayarı kapalıyken telefon listesi altyazı yolunda atıldı: "Telefon çevirisi kapalı, açmak ister misiniz?". */
+    val gamePhoneHint: Boolean = false,
     /** Okumanın başladığı an (duvar saati, ms); süre göstergesi için. */
     val startedAt: Long = 0,
     /** Seçili çeviri motorunun görünen adı ("DeepL", "Ücretsiz"). */
     val engineLabel: String = "",
+    /**
+     * Çevrimiçi motor (DeepL, yapay zekâ, yerel model) şu an çeviremiyor: nedeni (anahtar, kota, ağ) ana ekranda söylenir;
+     * düzelince null (GitHub #1322; Mac, iPhone ve Windows'taki "… şu an çevirmiyor" uyarısıyla aynı).
+     */
+    val onlineIssue: com.couchsubs.mobile.translation.OnlineKeyState? = null,
     /** Bu oturumda gösterilen satır ve paketten gelenler. */
     val shownLines: Int = 0,
     val packLines: Int = 0,
@@ -104,7 +116,10 @@ data class LiveStatus(
         is com.couchsubs.mobile.core.SubtitleEvent.Region ->
             copy(regions = regions.filter { it.id != event.id } + listOfNotNull(event.takeIf { it.text.isNotEmpty() }))
         com.couchsubs.mobile.core.SubtitleEvent.RegionsCleared -> copy(regions = emptyList())
-        is com.couchsubs.mobile.core.SubtitleEvent.Screen -> copy(screen = event.items, screenState = ScreenState.SHOWN)
+        // Sunucu ekran çevirisini kendisi de yeniden gönderir (ScreenPresence: özgün yazı geri gelince). Kaldırılmış (IDLE)
+        // çeviri bu olayla geri gelmez; yoksa düğme yeniden "Çevirileri kaldır" olup basınca ekranı baştan çeviriyordu (#1182).
+        is com.couchsubs.mobile.core.SubtitleEvent.Screen ->
+            if (screenState == ScreenState.IDLE) this else copy(screen = event.items, screenState = ScreenState.SHOWN)
         com.couchsubs.mobile.core.SubtitleEvent.ScreenCleared -> copy(screen = emptyList(), screenState = ScreenState.IDLE)
     }
 }

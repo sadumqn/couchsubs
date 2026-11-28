@@ -49,6 +49,109 @@ _DROID_TESTS = "couchsubs-android/app/src/test/java/com/couchsubs/mobile/core/"
 # ve ortak deneme dosyasını okuyan testi olmalı. (platform, dosya, düzenli ifade) üçlüleri; biri eksikse denetim kırmızı.
 # Android'de "RECENTER 13" gibi yanlış okunmuş tuş simgesi kutuda kalıyordu: markFree yalnız Mac ve Windows'taydı (#860).
 CAPABILITIES = {
+    "GTA 6 sağ alt bildirim kartı: altyazı alanından bağımsız, koyu yazı kuralından önce ayrılır, kartın tamamı kendi yerinde (NoticeCard, #1443)": [
+        ("mac", _CORE + "NoticeCard.swift", r"public static func split\("),
+        ("windows", _WIN + "NoticeCard.cs", r"public static \(Reading Kept, List<\(Reading Block, TextBox Card\)> Cards\) Split\("),
+        ("android", _DROID + "NoticeCard.kt", r"fun split\("),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"NoticeCard\.split\("),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"NoticeCard\.Split\("),
+        ("android", _DROID + "SubtitlePipeline.kt", r"NoticeCard\.split\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"NoticeCard\.enabled\("),
+        ("iphone", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"NoticeCard\.enabled\("),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"NoticeCard\.Enabled\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"NoticeCard\.enabled\("),
+        ("mac", _CORE_TESTS + "NoticeCardTests.swift", r"func testRealNotificationCardIsFoundWhole"),
+        ("windows", _WIN_TESTS + "NoticeCardTests.cs", r"void RealNotificationCardIsFoundWhole"),
+        ("android", _DROID_TESTS + "NoticeCardTest.kt", r"fun realNotificationCardIsFoundWhole"),
+    ],
+    "GTA 6 telefonu karanlıkta ekran ışığıyla tutulur, telefon açıkken başka yolların telefonun alanındaki satırları bastırılır (PhoneGlow, PhoneShield, #1443; phone-glow.json)": [
+        ("mac", _CORE + "PhoneGlow.swift", r"static func holds\(_ recorded: Glow, _ current: Glow\)"),
+        ("windows", _WIN + "PhoneGlow.cs", r"internal static bool Holds\(Glow recorded, Glow current\)"),
+        ("android", _DROID + "PhoneGlow.kt", r"fun holds\(recorded: Glow, current: Glow\)"),
+        ("mac", _CORE + "GamePhoneTracker.swift", r"PhoneGlow\.holds\("),
+        ("windows", _WIN + "GamePhoneTracker.cs", r"PhoneGlow\.Holds\("),
+        ("android", _DROID + "GamePhoneTracker.kt", r"PhoneGlow\.holds\("),
+        ("mac", _CORE + "PhoneRegionSession.swift", r"PhoneGlow\.holds\("),
+        ("windows", _WIN + "RegionWatcher.Phone.cs", r"PhoneGlow\.Holds\("),
+        ("mac", _CORE + "PhoneShield.swift", r"public static func filter\("),
+        ("windows", _WIN + "PhoneShield.cs", r"public static \(Reading Kept, int Dropped\) Filter\("),
+        ("android", _DROID + "PhoneShield.kt", r"fun filter\("),
+        ("mac", _CORE + "RegionWatcher.swift", r"PhoneShield\.filter\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"PhoneShield\.Filter\("),
+        ("android", _DROID + "Areas.kt", r"PhoneShield\.filter\("),
+        ("mac", _CORE_TESTS + "PhoneGlowTests.swift", r"func testDarkPhoneIsHeldByItsScreenAndClosesWhenLowered"),
+        ("windows", _WIN_TESTS + "PhoneGlowTests.cs", r"void DarkPhoneIsHeldByItsScreenAndClosesWhenLowered"),
+        ("android", _DROID_TESTS + "PhoneGlowTest.kt", r"fun darkPhoneIsHeldByItsScreenAndClosesWhenLowered"),
+    ],
+    "Altyazı kutusunun opaklığı ve ayarlardaki Koyuluk notu: Örtsün'de en yeni satır tam opak, önizleme TV gibi (box-opacity.json)": [
+        ("mac", _CORE + "OverlayCover.swift", r"func darknessFixedByCover\(placement: SubtitlePlacement, background: Int\)"),
+        ("windows", "windows/src/CouchSubs.Shell/OverlayPlacement.cs", r"bool DarknessFixedByCover\("),
+        ("android", _DROID + "OverlayCover.kt", r"fun darknessFixedByCover\(placement: SubtitlePlacement, background: Int\)"),
+        ("mac", "mac/CouchSubs/UI/Yeni/SettingsPage.swift", r"OverlayCover\.darknessFixedByCover\("),
+        ("iphone", "couchsubs-ios/CouchSubs/UI/SettingsPages.swift", r"OverlayCover\.darknessFixedByCover\("),
+        ("windows", "windows/src/CouchSubs.App/Views/AppearanceEditor.cs", r"OverlayPlacement\.DarknessFixedByCover\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/SettingsPages.kt", r"OverlayCover\.darknessFixedByCover\("),
+        ("mac", _CORE_TESTS + "OverlayCoverTests.swift", r"func testSharedBoxOpacityCases"),
+        ("windows", "windows/tests/CouchSubs.Shell.Tests/OverlayPlacementTests.cs", r"void SharedBoxOpacityCases"),
+        ("android", _DROID_TESTS + "OverlayCoverTest.kt", r"fun sharedBoxOpacityCases"),
+    ],
+    "Ekran kilidi: kararlı ekran yazısı kilitlenir, küçük değişiklikte kutu taşınmaz/eklenmez/kalkmaz, ekran önbelleği (ScreenLock)": [
+        ("mac", _CORE + "ScreenLock.swift", r"func observe\(_ blocks: \[Block\], at now: Int"),
+        ("windows", _WIN + "ScreenLock.cs", r"internal List<Send> Observe\(IReadOnlyList<Block> blocks, long now"),
+        ("android", _DROID + "ScreenLock.kt", r"fun observe\(blocks: List<Block>, now: Long"),
+        ("mac", _CORE + "RegionWatcher.swift", r"screenLock\.observe\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"screenLock\.Observe\("),
+        ("android", _DROID + "Areas.kt", r"screenLock\.observe\("),
+        ("mac", _CORE_TESTS + "ScreenLockTests.swift", r"func testReplayOfMenusAndCardsKeepsLockedBoxesStill"),
+        ("windows", _WIN_TESTS + "ScreenLockTests.cs", r"Task ReplayOfMenusAndCardsKeepsLockedBoxesStill"),
+        ("android", _DROID_TESTS + "ScreenLockTest.kt", r"fun replayOfMenusAndCardsKeepsLockedBoxesStill"),
+    ],
+    "Ekran kilidi hazır alanları da kapsar, yollar (görev kutusu > otomatik ekran yazısı > hazır alan) üst üste binmez (#1391)": [
+        ("mac", _CORE + "ScreenLock.swift", r"func merge\("),
+        ("windows", _WIN + "ScreenLock.cs", r"internal List<Block> Merge\("),
+        ("android", _DROID + "ScreenLock.kt", r"fun merge\("),
+        ("mac", _CORE + "ScreenLock.swift", r"static let unreadMs = 1500"),
+        ("windows", _WIN + "ScreenLock.cs", r"internal const long UnreadMs = 1500"),
+        ("android", _DROID + "ScreenLock.kt", r"const val UNREAD_MS = 1500L"),
+        ("mac", _CORE + "RegionWatcher.swift", r"screenLock\.block\(id:"),
+        ("windows", _WIN + "RegionWatcher.cs", r"screenLock\.Blocker\("),
+        ("android", _DROID + "Areas.kt", r"screenLock\.block\("),
+        ("mac", _CORE_TESTS + "ScreenLockTests.swift", r"func testMapAndQuestListKeepBoxesStillAcrossPresetAndAutoRoutes"),
+        ("windows", _WIN_TESTS + "ScreenLockTests.cs", r"Task MapAndQuestListKeepBoxesStillAcrossPresetAndAutoRoutes"),
+        ("android", _DROID_TESTS + "ScreenLockTest.kt", r"fun mapAndQuestListKeepBoxesStillAcrossPresetAndAutoRoutes"),
+    ],
+    "GTA 6 telefon paneli saydam altyazı penceresinde kartsız balonlar (stacked)": [
+        ("mac", _CORE + "ScreenPhoneCard.swift", r"public static func stacked\("),
+        ("mac", "mac/CouchSubs/UI/StreamWindow.swift", r"ScreenPhoneCard\.stacked\("),
+        ("windows", _WIN + "ScreenPhoneCard.cs", r"public static ChatPanel Stacked\("),
+        ("windows", "windows/src/CouchSubs.App/Views/PhoneBlocksCanvas.cs", r"ScreenPhoneCard\.Stacked\("),
+        ("android", _DROID + "ScreenPhoneCard.kt", r"fun stacked\("),
+        ("mac", _CORE_TESTS + "ScreenPhoneCardTests.swift", r"func testStackedPanelInTheOverlayWindowKeepsTheAlignedLook"),
+        ("windows", _WIN_TESTS + "ScreenPhoneCardTests.cs", r"void StackedPanelInTheOverlayWindowKeepsTheAlignedLook"),
+        ("android", _DROID_TESTS + "ScreenPhoneCardTest.kt", r"fun stackedPanelInTheOverlayWindowKeepsTheAlignedLook"),
+    ],
+    "Menüde seçim/liste kaydında satır farkı, değişmeyen satır kalkmaz (carriedRows, #1359, #1362)": [
+        ("mac", _CORE + "RegionWatcher.swift", r"static func carriedRows\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"CarriedRows\("),
+        ("android", _DROID + "Areas.kt", r"fun carriedRows\("),
+        ("mac", _CORE_TESTS + "MenuRowsTests.swift", r"func testSharedCarriedRows"),
+        ("windows", _WIN_TESTS + "MenuRowsTests.cs", r"void SharedCarriedRows"),
+        ("android", _DROID_TESTS + "MenuRowsTest.kt", r"fun sharedCarriedRows"),
+    ],
+    "Menü sekme şeridi: uçta simge olsa da sekmelere bölünür, gruplar satır satır soldan sağa dizilir (#1372)": [
+        ("mac", _CORE + "ScreenTranslation.swift", r"static func textHeight\("),
+        ("windows", _WIN + "ScreenTranslation.cs", r"static double TextHeight\("),
+        ("android", _DROID + "ScreenTranslation.kt", r"fun textHeight\("),
+        ("mac", _CORE + "RegionWatcher.swift", r"static func readingOrder\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"ReadingOrder\("),
+        ("android", _DROID + "Areas.kt", r"fun readingOrder\("),
+        ("mac", _CORE + "ScreenTranslation.swift", r"static func isNamePair\("),
+        ("windows", _WIN + "ScreenTranslation.cs", r"static bool IsNamePair\("),
+        ("android", _DROID + "ScreenTranslation.kt", r"fun isNamePair\("),
+        ("mac", _CORE_TESTS + "TabStripTests.swift", r"func testTabsKeepTheirOrderEveryFrame"),
+        ("windows", _WIN_TESTS + "TabStripTests.cs", r"void TabsKeepTheirOrderEveryFrame"),
+        ("android", _DROID_TESTS + "TabStripTest.kt", r"fun tabsKeepTheirOrderEveryFrame"),
+    ],
     "Görüntüden tuş simgesi bulma (markFree)": [
         ("mac", _CORE + "ButtonIcons.swift", r"static func markFree\("),
         ("windows", _WIN + "ButtonIcons.cs", r"public static TextLine MarkFree\("),
@@ -89,6 +192,26 @@ CAPABILITIES = {
         ("windows", _WIN_TESTS + "UiCommandsTests.cs", r"ui-commands\.json"),
         ("android", _DROID_TESTS + "UiCommandsTest.kt", r"ui-commands\.json"),
     ],
+    # Sinan Bey beta.100 (3380-3383): menünün geçmiş listesi altyazı sanılmaz, satır parçaları birleşir, kesik satır
+    # çevrilmez, liste kayınca eski kutular kalkar; her platformun altyazı hattında ve ekran yazısında olmalı.
+    "Menü geçmiş listesi (IsHistoryList, JoinedPieces, CutAtAreaEdge, ListMoved, NoteList)": [
+        ("mac", _CORE + "Reading.swift", r"public var isHistoryList"),
+        ("mac", _CORE + "RegionWatcher.swift", r"static func listMoved\("),
+        ("mac", _CORE + "ScreenTextDetector.swift", r"public func noteList\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"pipeline\.onList"),
+        ("mac", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"pipeline\.onList"),
+        ("windows", _WIN + "Reading.cs", r"public bool IsHistoryList"),
+        ("windows", _WIN + "RegionWatcher.cs", r"static bool ListMoved\("),
+        ("windows", _WIN + "ScreenTextDetector.cs", r"public void NoteList\("),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"ListRead ="),
+        ("android", _DROID + "Reading.kt", r"val isHistoryList"),
+        ("android", _DROID + "Areas.kt", r"fun listMoved\("),
+        ("android", _DROID + "ScreenTextDetector.kt", r"fun noteList\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"onList ="),
+        ("mac", _CORE_TESTS + "MenuListTests.swift", r"menu-list\.json"),
+        ("windows", _WIN_TESTS + "MenuListTests.cs", r"menu-list\.json"),
+        ("android", _DROID_TESTS + "MenuListTest.kt", r"menu-list\.json"),
+    ],
     "Ortak deneme dosyası screen-menu.json": [
         ("mac", _CORE_TESTS + "ScreenMenuBarTests.swift", r"screen-menu\.json"),
         ("windows", _WIN_TESTS + "ScreenMenuBarTests.cs", r"screen-menu\.json"),
@@ -113,6 +236,25 @@ CAPABILITIES = {
         ("mac", _CORE_TESTS + "InkToneTests.swift", r"dark-ink\.json"),
         ("windows", _WIN_TESTS + "InkToneTests.cs", r"dark-ink\.json"),
         ("android", _DROID_TESTS + "InkToneTest.kt", r"dark-ink\.json"),
+    ],
+    # Dublajda adından cinsiyeti anlaşılmayan karakter kadın sesine düşüyordu (GTA 6 Jason): "Tanınmayan karakterlerin
+    # sesi" dört platformda aynı seçim, eski kayıt bir kez düzeltilir.
+    "Dublajda tanınmayan karakterin sesi (setUnknownGender) ve eski kaydın düzeltilmesi": [
+        ("mac", _CORE + "Dubbing/VoiceCast.swift", r"func setUnknownGender\("),
+        ("mac", _CORE + "Dubbing/VoiceCast.swift", r"func upgradingRules\("),
+        ("mac", "mac/CouchSubs/UI/DubbingCard.swift", r"setUnknownGender\("),
+        ("mac", "couchsubs-ios/CouchSubs/UI/DubbingTile.swift", r"setUnknownGender\("),
+        ("windows", _WIN + "Dubbing/VoiceCast.cs", r"public void SetUnknownGender\("),
+        ("windows", _WIN + "Dubbing/VoiceCast.cs", r"private void UpgradeRules\("),
+        ("windows", "windows/src/CouchSubs.App/Views/DubbingCard.xaml.cs", r"SetUnknownGender\("),
+        ("android", _DROID + "Dubbing.kt", r"fun setUnknownGender\("),
+        ("android", _DROID + "Dubbing.kt", r"fun upgradeRules\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/DubbingTile.kt", r"setUnknownGender\("),
+    ],
+    "Ortak deneme dosyası voice-cast.json": [
+        ("mac", _CORE_TESTS + "DubbingTests.swift", r"voice-cast\.json"),
+        ("windows", _WIN_TESTS + "DubbingTests.cs", r"voice-cast\.json"),
+        ("android", _DROID_TESTS + "DubbingTest.kt", r"voice-cast\.json"),
     ],
     # Yalnız masaüstü (#853): Xbox seçiliyken görüntü Xbox uygulaması / play.xbox.com / capture card ile OBS penceresinden
     # okunur, CouchSubs Xbox'a bağlanmaz. iPhone ve Android'de okunacak bilgisayar penceresi yoktur; telefonlarda bu seçim
@@ -159,10 +301,75 @@ CAPABILITIES = {
         ("windows", "windows/src/CouchSubs.Translation/PackLookup.cs", r"if \(TurkishText\.LooksTurkish\(text\)\) return null;"),
         ("android", _DROID + "SubtitleSegmenter.kt", r"if \(TurkishText\.looksTurkish\(text\)\) return null"),
     ],
+    # GTA 6 çeviri kalitesi (28 Kas): yarım okumaya uzun satırın tam çevirisi gelmez (kapsama en az üçte iki), büyük harfli
+    # tabelanın bulunmayan satırları köşe yazısı sayılıp atlanmaz; Windows'a özel kısa satır bulanık araması ve kısmi
+    # eşleşme kaldırıldı. Ortak deneme dosyası pack-quality-cases.json.
+    "Paket eşleşme kalitesi (pack-quality-cases.json)": [
+        ("mac", _CORE + "PackFuzzy.swift", r"containment = \(minLength: 22, inner: 90\.0, partial: 65\.0, extra: 55\.0, penalty: 10\.0\)"),
+        ("windows", _WIN + "PackFuzzy.cs", r"Containment = \(22, 90, 65, 55, 10\);"),
+        ("android", _DROID + "PackFuzzy.kt", r"const val partial = 65\.0"),
+        ("mac", _CORE + "GamePacks.swift", r"if all, !pieces\.isEmpty, !skipped \|\| subtitle \{"),
+        ("windows", "windows/src/CouchSubs.Translation/PackLookup.cs", r"if \(all && pieces\.Count > 0 && \(!skipped \|\| subtitle\)\)"),
+        ("android", _DROID + "SubtitleSegmenter.kt", r"if \(all && pieces\.isNotEmpty\(\) && \(!skipped \|\| subtitle\)\)"),
+        ("mac", _CORE_TESTS + "GamePacksTests.swift", r"pack-quality-cases\.json"),
+        ("windows", "windows/tests/CouchSubs.Translation.Tests/PackLookupTests.cs", r"pack-quality-cases\.json"),
+        ("android", _DROID_TESTS + "PackFuzzyTest.kt", r"pack-quality-cases\.json"),
+    ],
+    # GitHub #1259: kamerayla kayan plaka/tabela altyazı alanına girse de altyazı sayılmaz; dört platformun hattında da.
+    "Kamerayla kayan yazıyı altyazıdan çıkarma (SceneMotion)": [
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"sceneMotion\.filter\("),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"sceneMotion\.Filter\("),
+        ("android", _DROID + "SubtitlePipeline.kt", r"sceneMotion\.filter\("),
+    ],
+    # Sinan Bey beta.101: hareketsiz ürün/ambalaj yazısı (bira kutusu, süt kartonu) altyazı ve ekran yazısı sayılmaz.
+    "Ürün/ambalaj yazısını altyazıdan çıkarma (PackageText)": [
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"PackageText\.filter\("),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"PackageText\.Filter\("),
+        ("android", _DROID + "SubtitlePipeline.kt", r"PackageText\.filter\("),
+    ],
+    "Ürün/ambalaj yazısını otomatik ekran yazısından çıkarma (PackageText)": [
+        ("mac", _CORE + "RegionWatcher.swift", r"PackageText\.filter\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"PackageText\.Filter\("),
+        ("android", _DROID + "Areas.kt", r"PackageText\.filter\("),
+    ],
+    "Ürün/marka adı çevrilmez (isProductName)": [
+        ("mac", _CORE + "ScreenTranslation.swift", r"isProductName\(plain\)"),
+        ("windows", _WIN + "ScreenTranslation.cs", r"IsProductName\(plain\)"),
+        ("android", _DROID + "ScreenTranslation.kt", r"isProductName\(plain\)"),
+    ],
+    "Ortak deneme dosyası package-text.json": [
+        ("mac", _CORE_TESTS + "PackageTextTests.swift", r"package-text\.json"),
+        ("windows", _WIN_TESTS + "PackageTextTests.cs", r"package-text\.json"),
+        ("android", _DROID_TESTS + "PackageTextTest.kt", r"package-text\.json"),
+    ],
+    "Ortak deneme dosyası scene-motion.json": [
+        ("mac", _CORE_TESTS + "SceneMotionTests.swift", r"scene-motion\.json"),
+        ("windows", _WIN_TESTS + "SceneMotionTests.cs", r"scene-motion\.json"),
+        ("android", _DROID_TESTS + "SceneMotionTest.kt", r"scene-motion\.json"),
+    ],
     "Ortak deneme dosyası settled-text.json": [
         ("mac", _CORE_TESTS + "SettledTextTests.swift", r"settled-text\.json"),
         ("windows", _WIN_TESTS + "SettledTextTests.cs", r"settled-text\.json"),
         ("android", _DROID_TESTS + "SettledTextTest.kt", r"settled-text\.json"),
+    ],
+    # beta-104 (Mafia: The Old Country): aşama aşama beliren uzun satır tek altyazı (gevşek uzama), yazı tanıma farkıyla
+    # okunan uzun satır motora bir kez gider, altyazının gecikme dökümü 30 sn'de bir günlükte.
+    "Ortak deneme dosyası growing-lines.json": [
+        ("mac", _CORE_TESTS + "GrowingLinesTests.swift", r"growing-lines\.json"),
+        ("windows", _WIN_TESTS + "GrowingLinesTests.cs", r"growing-lines\.json"),
+        ("android", _DROID_TESTS + "GrowingLinesTest.kt", r"growing-lines\.json"),
+    ],
+    "Uzun satırda gevşek uzama, yazı tanıma farkı ve altyazı gecikme dökümü": [
+        ("mac", _CORE + "TextMatch.swift", r"static func isLooseGrowth\("),
+        ("windows", _WIN + "TextMatch.cs", r"public static bool IsLooseGrowth\("),
+        ("android", _DROID + "TextMatch.kt", r"fun isLooseGrowth\("),
+        ("mac", _CORE + "TextMatch.swift", r"static func isJitter\("),
+        ("windows", _WIN + "TextMatch.cs", r"public static bool IsJitterOf\("),
+        ("android", _DROID + "TextMatch.kt", r"fun isJitterOf\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"pipeline\.onTiming = "),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"pipeline\.onTiming = "),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"built\.TimingLog = "),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"onTiming = \{ Log\.i\(TAG, it\) \}"),
     ],
     # GitHub #884/#891: TV uygulaması sürümünü altyazı akışıyla bildirir (/events?v=); eskiyse dört platformda da ana
     # ekranda "TV uygulamasını güncelle" çıkar (LG geliştirici modu kapalı / anahtar başka cihazdayken de).
@@ -177,6 +384,26 @@ CAPABILITIES = {
         ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"func tvAppReported\("),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvAppUpdate.kt", r"fun reported\("),
     ],
+    # beta.89 (LG): kurulumdan sonra webOS eski süreci tutuyordu (paket 0.9.84, açık uygulama 0.9.81). Dört platform da kurulumdan
+    # sonra açık uygulamayı kapatır (closeByAppId), çalışan sürümü denetler, eskiyse bir kez daha kapatıp açar, yine eskiyse
+    # "TV'de CouchSubs'ı kapatıp yeniden açın" der. TV sayfası (tv-webos/platform.js) da diskteki sürüm yeniyse yeniden yüklenir.
+    "LG kurulumdan sonra açık uygulamayı kapatıp açma ve çalışan sürüm denetimi": [
+        ("mac", _CORE + "LGTV/DevModeInstaller.swift", r"public func closeApp\("),
+        ("mac", _CORE + "LGTV/TVAppRunningCheck.swift", r"public mutating func report\("),
+        ("mac", _CORE + "LGTV/SSAPClient.swift", r"public func reopenApp\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"private func lgRunningReported\("),
+        ("windows", _WIN + "LgTv/DevModeInstaller.cs", r"public async Task<string> CloseAppAsync\("),
+        ("windows", _WIN + "LgTv/TvAppRunningCheck.cs", r"public TvAppRunningVerdict Report\("),
+        ("windows", _WIN + "LgTv/TvKeeper.cs", r"public void ReopenApp\("),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"private bool LgRunningReported\("),
+        ("ios", "couchsubs-ios/CouchSubs/TVInstall/LGPhoneInstall.swift", r"static let closeCommand"),
+        ("ios", "couchsubs-ios/CouchSubs/TVInstall/LGPhoneInstall.swift", r"runningVersion: String\? = nil"),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"private func lgRunningReported\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/lg/LgInstaller.kt", r"const val CLOSE_COMMAND"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/lg/LgInstaller.kt", r"runningVersion: String\? = null"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/lg/TvAppRunningCheck.kt", r"fun report\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvAppUpdate.kt", r"internal fun lgRunningReported\("),
+    ],
     # "Ekranı çevir" özgün yazının birebir yerinde ve boyunda: kutunun genişleyebileceği alan simgelere kadar (room), kutu
     # yalnız yazıyı kapsar, sütun/şerit hizası, eş öğeler aynı boyda. TV (tv-webos fitStyled) bu alanlarla çizer.
     "Ekran yazısı yerleşimi (ScreenFit: room, rows, hiza, eş boy)": [
@@ -187,6 +414,52 @@ CAPABILITIES = {
         ("windows", _WIN_TESTS + "ScreenFitTests.cs", r"screen-fit\.json"),
         ("android", _DROID_TESTS + "ScreenFitTest.kt", r"screen-fit\.json"),
     ],
+    # Ekran yazısı takibi: özgün yazı kalkınca çevirisi aynı karede kalkar (kutunun gri izinin ilintisi), her uygulama her
+    # karede sunucuya verir.
+    "Ekran yazısı takibi (ScreenPresence)": [
+        ("mac", _CORE + "ScreenPresence.swift", r"mutating func visible\("),
+        ("windows", _WIN + "ScreenPresence.cs", r"public IReadOnlyList<bool> Visible\("),
+        ("android", _DROID + "ScreenPresence.kt", r"fun visible\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"server\.observe\(frame\)"),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"server\.observe\(frame\)"),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"server\.Observe\(frame\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"live\.observe"),
+        ("mac", _CORE_TESTS + "ScreenPresenceTests.swift", r"screen-presence\.json"),
+        ("windows", _WIN_TESTS + "ScreenPresenceTests.cs", r"screen-presence\.json"),
+        ("android", _DROID_TESTS + "ScreenPresenceTest.kt", r"screen-presence\.json"),
+    ],
+    # Ekran yazısının görünüşü oturum boyunca kilitli: öğe türü başına boy, kalınlık, renk ilk ölçümde; yalnız belirgin
+    # (%25+) ve kalıcı (1 sn+) değişimde yenilenir. "Ekranı çevir" ve otomatik ekran yazısı sunucuda aynı kilitten geçer.
+    "Ekran yazısı kararlı stil kilidi (ScreenStyleLock)": [
+        ("mac", _CORE + "ScreenStyleLock.swift", r"mutating func steady\("),
+        ("windows", _WIN + "ScreenStyleLock.cs", r"public IReadOnlyList<ScreenTranslation.Item> Steady\("),
+        ("android", _DROID + "ScreenStyleLock.kt", r"fun steady\("),
+        ("mac", _CORE + "SubtitleServer.swift", r"steadied\(items"),
+        ("windows", _WIN + "SubtitleServer.cs", r"Steadied\(\["),
+        ("android", _DROID + "SubtitleServer.kt", r"steadied\(items"),
+        ("mac", _CORE_TESTS + "ScreenStyleLockTests.swift", r"screen-style-lock\.json"),
+        ("windows", _WIN_TESTS + "ScreenStyleLockTests.cs", r"screen-style-lock\.json"),
+        ("android", _DROID_TESTS + "ScreenStyleLockTest.kt", r"screen-style-lock\.json"),
+    ],
+    # Çapa takibi: telefonun/kartın dörtgeni her karede OCR'sız, alt piksel izlenir (izdüşümsel Lucas-Kanade); çeviri
+    # katmanı bu dönüşümle taşınır (docs/ekran-capasi.md).
+    "Ekran çapası takibi (ScreenAnchor)": [
+        ("mac", _CORE + "ScreenAnchor.swift", r"public func track\("),
+        ("windows", _WIN + "ScreenAnchor.cs", r"public Fix\? Track\("),
+        ("android", _DROID + "ScreenAnchor.kt", r"fun track\("),
+        ("mac", _CORE_TESTS + "ScreenAnchorTests.swift", r"screen-anchor\.json"),
+        ("windows", _WIN_TESTS + "ScreenAnchorTests.cs", r"screen-anchor\.json"),
+        ("android", _DROID_TESTS + "ScreenAnchorTest.kt", r"screen-anchor\.json"),
+    ],
+    # Bilgisayar/telefon ekranında özgün stilli ekran yazısı oyun karesindeki kendi yerinde (hizalı liste değil), ortak
+    # satır yerleşimiyle.
+    "Ekran yazısı masaüstünde/telefonda yerinde çizim": [
+        ("mac", "mac/CouchSubs/UI/StreamWindow.swift", r"struct ScreenTextBlocks"),
+        ("windows", "windows/src/CouchSubs.App/Views/ScreenTextCanvas.cs", r"ScreenFit\.Layout\("),
+        ("windows", "windows/src/CouchSubs.App/Views/StreamWindow.cs", r"screenTextLayer\.Show\("),
+        ("ios", "couchsubs-ios/CouchSubs/UI/Home.swift", r"ScreenFit\.lines\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/PhoneSubtitleActivity.kt", r"ScreenFit\.lines\("),
+    ],
     # Çizicilerin ortak satır yerleşimi: yazı boyu sabit, önce yatay sıkıştırma, sonra room içinde genişleme (TV fitStyled).
     "Ekran yazısı çizici yerleşimi (ScreenFit.lines)": [
         ("mac", _CORE + "ScreenFit.swift", r"public static func lines\("),
@@ -195,6 +468,23 @@ CAPABILITIES = {
         ("mac", _CORE_TESTS + "ScreenFitTests.swift", r"func testSharedLineVectors\("),
         ("windows", _WIN_TESTS + "ScreenFitTests.cs", r"public void SharedLineVectors\("),
         ("android", _DROID_TESTS + "ScreenFitTest.kt", r"fun sharedLineVectors\("),
+    ],
+    # Yerinde birebir çizim: gönderici kareden örtü kutusu, zemin/degrade, satır aralığı, boş alan ve grubu ölçer
+    # (TextPainter); çiziciler ortak yerleşimle çizer (ScreenFit.exact; TV placeExact). Ortak vakalar text-paint.json.
+    "Ekran yazısı yerinde birebir çizim (TextPainter, ScreenFit.exact)": [
+        ("mac", _CORE + "TextPaint.swift", r"public static func paints\("),
+        ("windows", _WIN + "TextPaint.cs", r"public static IReadOnlyList<TextPaint> Paints\("),
+        ("android", _DROID + "TextPaint.kt", r"fun paints\("),
+        ("mac", _CORE + "ScreenFit.swift", r"public static func exact\("),
+        ("windows", _WIN + "ScreenFit.cs", r"public static IReadOnlyList<ExactPlacement> Exact\("),
+        ("android", _DROID + "ScreenFit.kt", r"fun exact\("),
+        ("mac", _CORE_TESTS + "TextPaintTests.swift", r"text-paint\.json"),
+        ("windows", _WIN_TESTS + "TextPaintTests.cs", r"text-paint\.json"),
+        ("android", _DROID_TESTS + "TextPaintTest.kt", r"text-paint\.json"),
+        ("mac", "mac/CouchSubs/UI/StreamWindow.swift", r"ExactScreenText\("),
+        ("ios", "couchsubs-ios/CouchSubs/UI/Home.swift", r"ExactScreenText\("),
+        ("windows", "windows/src/CouchSubs.App/Views/ScreenTextCanvas.cs", r"ScreenFit\.Exact\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/PhoneSubtitleActivity.kt", r"ScreenFit\.exact\("),
     ],
     "Gerçek kare ekran yazısı ölçütü (menü, görev listesi)": [
         ("mac", "tools/frame-regression/Sources/frame-regression/ScreenCheck.swift", r"func checkScreen\("),
@@ -244,10 +534,10 @@ CAPABILITIES = {
     "Xbox'ta son seçilen oyun ve oyun bilinmiyorsa Oyun karosu notu (xboxNeedsGame)": [
         ("mac", _CORE + "GameSense.swift", r"public func startXbox\(lastChosen:"),
         ("mac", _CORE + "GameChoice.swift", r"sense\.startXbox\(lastChosen: lastPlayed\)"),
-        ("mac", "mac/CouchSubs/AppModel.swift", r"gameChoice\.start\(console: consoleName, xbox: isXbox\)"),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"gameChoice\.start\(console: consoleName, xbox: isXbox[,)]"),
         ("mac", "mac/CouchSubs/UI/Yeni/HomeStatus.swift", r"choice\.xboxNeedsGame"),
         ("mac", _CORE_TESTS + "GameSenseTests.swift", r"func testXboxStartUsesTheLastChosenGameOrLogsThatTheGameIsUnknown\("),
-        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"gameChoice\.start\(console: consoleName, xbox: xbox != nil\)"),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"gameChoice\.start\(console: consoleName, xbox: xbox != nil[,)]"),
         ("ios", "couchsubs-ios/CouchSubs/UI/GameAsk.swift", r"choice\.xboxNeedsGame"),
         ("windows", _WIN + "GameSense.cs", r"public string StartXbox\("),
         ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"gameSense\.StartXbox\(LastPlayedGame\)"),
@@ -257,6 +547,22 @@ CAPABILITIES = {
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/PlayedGame.kt", r"sense\.startXbox\("),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/GameAskCard.kt", r"status\.xboxNeedsGame"),
         ("android", _DROID_TESTS + "GameSenseTest.kt", r"fun xboxStartUsesTheLastChosenGameOrLogsThatTheGameIsUnknown\("),
+    ],
+    # #1443: PS5 oyunu bildirmeyince ve paketler kapalıyken oyun hiç tanınmıyor, GTA 6 telefonu hiç aranmıyordu. Motorla
+    # çevrilen satır pakette yalnız oyunu tanımak için aranır; oyun tanınmazsa günlüğe bir kez "telefon aranmıyor".
+    "Paketler kapalıyken oyunu okunan satırlardan tanıma ve telefon aranmıyor günlüğü (#1443)": [
+        ("mac", _CORE + "GameChoice.swift", r"public func noteLine\(fromPack: Bool, packs: GamePackLibrary, identify:"),
+        ("mac", _CORE + "GameSense.swift", r"public func shouldLogPhoneIdle\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"identify: packsOff \? source : nil"),
+        ("mac", _CORE_TESTS + "GamePacksTests.swift", r"func testEngineLinesStillRecognizeTheGameWhenPacksAreOff\("),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"identify: !self\.demoMode && !self\.packsActive \? source : nil"),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"hit = IdentifyFromPacks\(source\)"),
+        ("windows", _WIN + "GameSense.cs", r"public bool ShouldLogPhoneIdle\("),
+        ("windows", _WIN_TESTS + "GameSenseTests.cs", r"void PhoneIdleIsLoggedOncePerSessionWhileTheGameIsUnknown\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/PlayedGame.kt", r"fun noteLine\(fromPack: Boolean, library: GamePackLibrary, identify:"),
+        ("android", _DROID + "GameSense.kt", r"fun shouldLogPhoneIdle\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"PlayedGame\.noteLine\(pair\.origin == \"paket\", library, identify\)"),
+        ("android", _DROID_TESTS + "GameSenseTest.kt", r"fun phoneIdleIsLoggedOncePerSessionWhileTheGameIsUnknown\("),
     ],
     # beta.89: TV'nin adresi değişince kayıtlı adres sessiz kalıyor, kurulum "Key Server kapalı" diyordu; eşli TV kaldırılamıyordu.
     "Kayıtlı TV adresi sessizse TV'yi ağda yeniden bulma (TVReach; reddedilen bağlantı yanıt sayılır)": [
@@ -291,6 +597,25 @@ CAPABILITIES = {
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvRelocation.kt", r"fun searchTvAgain\("),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvRelocation.kt", r"fun useTvAddress\("),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvRelocation.kt", r"fun removeTvPairing\("),
+    ],
+    # #1158: Samsung'da TV'den silinen uygulama "kurulu" görünüyordu; liste/vd_applist "yok" deyince kayıt silinir ve
+    # kurulum bağlantısı reddedilince metin menüyü, iki ayarı ve bu cihazın adresini söyler.
+    "Samsung: TV'den silinen uygulamanın \"kurulu\" kaydı silinir, Host PC IP adımı adresle yazılır": [
+        ("mac", _CORE + "LGTV/SamsungTV.swift", r"public func appMissing\(host: String\?\) -> Bool"),
+        ("mac", _CORE + "LGTV/SamsungTV.swift", r"SamsungAppKnowledge\.forgetsOnList\(presence\)"),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"func samsungAppMissing\(host: String\)"),
+        ("mac", "mac/CouchSubs/UI/Onboarding/TVAppCard.swift", r"static func hostPcSteps\("),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"func samsungAppMissing\(host: String\)"),
+        ("ios", "couchsubs-ios/CouchSubs/TVInstall/SamsungInstall.swift", r"func installedPresence\(\)"),
+        ("ios", "couchsubs-ios/CouchSubs/UI/TVInstallScreen.swift", r"TVText\.hostPcSteps\("),
+        ("windows", _WIN + "LgTv/SamsungTv.cs", r"public static bool AppMissing\(string\? host\)"),
+        ("windows", _WIN + "LgTv/SamsungTv.cs", r"SamsungAppKnowledge\.ForgetsOnList\(presence\)"),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"public void SamsungAppMissing\(string host\)"),
+        ("windows", "windows/src/CouchSubs.Shell/TvAppMessages.cs", r"HostPcStepsLine"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvAppUpdate.kt", r"fun samsungAppMissing\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvSessionLauncher.kt", r"samsungForgetsOnList\(knownStale, presence\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/samsung/SamsungInstaller.kt", r"fun installedPresence\(\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/TvInstallScreen.kt", r"R\.string\.tvinstall_host_pc_steps"),
     ],
 }
 

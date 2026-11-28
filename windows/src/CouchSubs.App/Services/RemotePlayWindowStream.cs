@@ -24,8 +24,8 @@ namespace CouchSubs.App.Services;
 /// </summary>
 public sealed class RemotePlayWindowStream : IStreamSession
 {
-    /// <summary>Saniyedeki kare. Okuma bir önceki kare bitmeden yenisini zaten almaz; fazlası yalnız işlemciyi yorar.</summary>
-    private const int FramesPerSecond = 10;
+    /// <summary>En çok saniyedeki kare (<see cref="FrameCadence"/>; işlemci doluysa ve okuma yavaşsa daha az).</summary>
+    private const int FramesPerSecond = FrameCadence.MaxFramesPerSecond;
     /// <summary>Remote Play'in küçük pencereleri (giriş, denetim) oyun penceresi sanılmasın.</summary>
     private const int MinimumWidth = 400, MinimumHeight = 250;
     private static readonly TimeSpan SearchInterval = TimeSpan.FromSeconds(2);
@@ -49,6 +49,11 @@ public sealed class RemotePlayWindowStream : IStreamSession
     private CancellationTokenSource? search;
     private Capture? capture;
     private SessionState? reported;
+    /// <summary>Karelerin kopyalanma sıklığı; okuma hattı kendi örneğini verir (<see cref="UseCadence"/>).</summary>
+    private FrameCadence cadence = new();
+    private readonly SystemCpuLoad cpu = new();
+
+    public void UseCadence(FrameCadence value) => cadence = value;
 
     public RemotePlayWindowStream(RemotePlayApp app)
     {
@@ -92,7 +97,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
             running = false;
             generation++;
         }
-        TearDown();
+        TearDown("çeviri durdu");
         Report(SessionState.Disconnected(DisconnectKind.Stopped));
     }
 
@@ -105,7 +110,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
             if (!running) return;
             current = ++generation;
         }
-        TearDown();
+        TearDown("uyku ya da ağ değişti; yakalama yeniden kuruluyor");
         Report(SessionState.Connecting);
         StartSearch(current);
     }
@@ -128,7 +133,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
         StateChanged?.Invoke(state);
     }
 
-    private void TearDown()
+    private void TearDown(string why)
     {
         CancellationTokenSource? oldSearch;
         Capture? oldCapture;
@@ -140,6 +145,8 @@ public sealed class RemotePlayWindowStream : IStreamSession
             capture = null;
         }
         oldSearch?.Cancel();
+        if (oldCapture is not null)
+            RemotePlayLog.Note($"{oldCapture.Name} penceresinin okunması bırakılıyor ({why}); uygulama açık bırakılıyor, ona dokunulmuyor");
         oldCapture?.Dispose();
     }
 
@@ -213,8 +220,15 @@ public sealed class RemotePlayWindowStream : IStreamSession
             capture = null;
             current = ++generation;
         }
+        var probe = ended.TakeProbe();
         ended.Dispose();
         RemotePlayLog.Note($"Remote Play penceresi kapandı: {why}");
+        // Uygulama kapandı mı, çıkış kodu ne: "PS Remote Play kendiliğinden kapanıyor" bildirimlerinde günlükte görünsün.
+        if (probe is not null)
+            _ = Task.Run(() =>
+            {
+                using (probe) RemotePlayLog.Note(probe.GoneLine(why));
+            });
         Report(SessionState.Connecting);
         StartSearch(current);
     }
@@ -317,6 +331,21 @@ public sealed class RemotePlayWindowStream : IStreamSession
         }
     }
 
+    /// <summary>Bu bilgisayarda açık Remote Play uygulamasının adı (önce Sony'ninki); yoksa null. Yalnız süreç listesine
+    /// bakılır, uygulamaya dokunulmaz (PS5 modunda iki bağlantının çakıştığı günlükte görünsün).</summary>
+    public static string? RunningApp()
+    {
+        static bool Running(string[] names) => names.Any(name =>
+        {
+            var found = Process.GetProcessesByName(name);
+            foreach (var process in found) process.Dispose();
+            return found.Length > 0;
+        });
+        if (Running(SonyProcesses)) return "PS Remote Play";
+        if (Running(ChiakiProcesses)) return "chiaki-ng";
+        return null;
+    }
+
     /// <summary>Seçilen Remote Play uygulaması bu bilgisayarda kurulu mu ("hangisi açıksa"da ikisinden biri yeter).</summary>
     public static bool IsInstalled(RemotePlayApp app) => InstalledPath(app) is not null;
 
@@ -344,7 +373,8 @@ public sealed class RemotePlayWindowStream : IStreamSession
     }
 
     /// <summary>Bir pencerenin yakalanması: Direct3D aygıtı, kare havuzu ve oturum. Kareler saniyede en çok
-    /// <see cref="FramesPerSecond"/> kez işlemciye kopyalanıp BGRA <see cref="Frame"/> olarak verilir.</summary>
+    /// <see cref="FramesPerSecond"/> kez (işlemci doluysa ve okuma yavaşsa daha seyrek, bkz. <see cref="FrameCadence"/>)
+    /// işlemciye kopyalanıp BGRA <see cref="Frame"/> olarak verilir.</summary>
     private sealed class Capture : IDisposable
     {
         private readonly RemotePlayWindowStream owner;
@@ -354,8 +384,14 @@ public sealed class RemotePlayWindowStream : IStreamSession
         private readonly Direct3D11CaptureFramePool pool;
         private readonly GraphicsCaptureSession session;
         private readonly Stopwatch clock = Stopwatch.StartNew();
-        private long lastFrameMs = -1000;
         private int busy;
+        /// <summary>
+        /// Sıklık sınırına takılan son kare (havuzdan bir tampon). Görüntü durunca Windows yeni kare göndermez: altyazı
+        /// belirirken gelen son kare atılsaydı yeni satır kamera oynayana dek okunmazdı (#1019). Sınır dolunca o okunur.
+        /// </summary>
+        private Direct3D11CaptureFrame? held;
+        private readonly object heldGate = new();
+        private readonly System.Threading.Timer trailingTimer;
         private int blackFrames;
         private bool warnedBlack;
         private Windows.Graphics.SizeInt32 size;
@@ -380,6 +416,12 @@ public sealed class RemotePlayWindowStream : IStreamSession
         private bool fallbackFailureNoted;
 
         public string Name { get; }
+        /// <summary>Pencerenin sürecine salt sorgu tutamacı (pencere kaybolunca durumu günlüğe yazılır).</summary>
+        private ProcessProbe? probe;
+
+        /// <summary>Süreç yoklayıcısını alır (kaybolma satırını yazan sahiplenir ve kapatır).</summary>
+        public ProcessProbe? TakeProbe() => Interlocked.Exchange(ref probe, null);
+
         public int Width => size.Width;
         public int Height => size.Height;
 
@@ -395,13 +437,16 @@ public sealed class RemotePlayWindowStream : IStreamSession
                 Name = process.ProcessName;
             }
             catch (Exception) { Name = "Remote Play"; }
+            trailingTimer = new System.Threading.Timer(_ => DeliverHeld(), null, Timeout.Infinite, Timeout.Infinite);
             device = Direct3D.CreateDevice();
             item = CaptureInterop.CreateItemForWindow(window);
             size = item.Size;
-            pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
+            pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, PoolFrames, size);
             session = pool.CreateCaptureSession(item);
             session.IsCursorCaptureEnabled = false;
             HideCaptureBorder(session);
+            // Yakalama kurulduktan sonra açılır: kurulum hata verirse tutamaç açık kalmaz.
+            probe = new ProcessProbe(Name, pid);
             item.Closed += (_, _) => owner.CaptureEnded(this, number, "pencere kapandı");
             pool.FrameArrived += OnFrameArrived;
             session.StartCapture();
@@ -531,36 +576,116 @@ public sealed class RemotePlayWindowStream : IStreamSession
             if (Interlocked.Exchange(ref borderNoted, 1) == 0) RemotePlayLog.Note(text);
         }
 
+        /// <summary>Havuzdaki kare tamponu: biri sıklık sınırında tutulurken Windows öbürlerine çizer.</summary>
+        private const int PoolFrames = 3;
+
         private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
         {
             if (disposed) return;
-            using var frame = sender.TryGetNextFrame();
+            var frame = sender.TryGetNextFrame();
+            if (frame is null) return;
             // Yedek yakalamaya geçildiyse aynı kare iki yoldan verilmez.
-            if (frame is null || disposed || fallback) return;
+            if (disposed || fallback)
+            {
+                frame.Dispose();
+                return;
+            }
             watch.Arrived();
             if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height)
             {
                 // Pencere büyütüldü ya da tam ekrana geçti: havuz yeni boya kurulur, bu kare atlanır.
                 size = frame.ContentSize;
-                if (size.Width > 0 && size.Height > 0) pool.Recreate(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size);
+                frame.Dispose();
+                Release(TakeHeld());
+                if (size.Width > 0 && size.Height > 0) pool.Recreate(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, PoolFrames, size);
                 return;
             }
-            var now = clock.ElapsedMilliseconds;
-            if (now - lastFrameMs < 1000 / FramesPerSecond) { counts.Idle(); return; }
+            owner.cpu.Report(owner.cadence);
+            // Önceki kare hâlâ kopyalanıyorsa ya da sıklık sınırı dolmadıysa kare kopyalanmaz; son kare tutulur, sınır
+            // dolunca okunur (görüntü durduysa yeni kare gelmez).
+            if (Volatile.Read(ref busy) == 1 || !owner.cadence.Admit(Environment.TickCount64))
+            {
+                counts.Idle();
+                Hold(frame);
+                return;
+            }
+            Release(TakeHeld());
+            Copy(frame);
+        }
+
+        /// <summary>Kareyi tutar (öncekini havuza bırakır) ve sıklık sınırı dolunca okunmasını zamanlar.</summary>
+        private void Hold(Direct3D11CaptureFrame frame)
+        {
+            Direct3D11CaptureFrame? previous;
+            lock (heldGate)
+            {
+                if (disposed)
+                {
+                    frame.Dispose();
+                    return;
+                }
+                previous = held;
+                held = frame;
+            }
+            Release(previous);
+            try { trailingTimer.Change(owner.cadence.IntervalMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+        }
+
+        private Direct3D11CaptureFrame? TakeHeld()
+        {
+            lock (heldGate)
+            {
+                var frame = held;
+                held = null;
+                return frame;
+            }
+        }
+
+        private static void Release(Direct3D11CaptureFrame? frame)
+        {
+            try { frame?.Dispose(); } catch (Exception) { }
+        }
+
+        /// <summary>Sıklık sınırı doldu ve bu arada yeni kare kopyalanmadı: tutulan son kare okunur.</summary>
+        private void DeliverHeld()
+        {
+            if (disposed || fallback) return;
+            if (Volatile.Read(ref busy) == 1 || !owner.cadence.Admit(Environment.TickCount64))
+            {
+                // Kopya sürüyor ya da sınır henüz dolmadı: biraz sonra yeniden denenir.
+                lock (heldGate) if (held is null) return;
+                try { trailingTimer.Change(owner.cadence.IntervalMs, Timeout.Infinite); } catch (ObjectDisposedException) { }
+                return;
+            }
+            if (TakeHeld() is { } frame) Copy(frame);
+        }
+
+        /// <summary>Kareyi işlemciye kopyalayıp okumaya verir; kare havuza bırakılır.</summary>
+        private void Copy(Direct3D11CaptureFrame frame)
+        {
             // Önceki kare hâlâ kopyalanıyorsa bu kare atlanır.
-            if (Interlocked.Exchange(ref busy, 1) == 1) { counts.Idle(); return; }
-            lastFrameMs = now;
+            if (Interlocked.Exchange(ref busy, 1) == 1)
+            {
+                Release(frame);
+                counts.Idle();
+                return;
+            }
             watch.CopyStarted(clock.Elapsed);
             deliveringFrame = true;
             try
             {
-                using var bitmap = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Premultiplied).AsTask().GetAwaiter().GetResult();
-                var (width, height) = (bitmap.PixelWidth, bitmap.PixelHeight);
-                if (width < 2 || height < 2) return;
-                var captured = BitmapPixels.Read(bitmap);
+                Frame captured;
+                using (frame)
+                {
+                    if (disposed) return;
+                    using var bitmap = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Premultiplied).AsTask().GetAwaiter().GetResult();
+                    var (width, height) = (bitmap.PixelWidth, bitmap.PixelHeight);
+                    if (width < 2 || height < 2) return;
+                    captured = BitmapPixels.Read(bitmap);
+                }
                 watch.CopyEnded();
                 CheckBlack(captured.Pixels);
-                if (watch.FrameDelivered()) SubtitleLog.Write($"pencereden ilk kare: {width}x{height}");
+                if (watch.FrameDelivered()) SubtitleLog.Write($"pencereden ilk kare: {captured.Width}x{captured.Height}");
                 counts.Delivered();
                 owner.Deliver(captured);
             }
@@ -608,8 +733,10 @@ public sealed class RemotePlayWindowStream : IStreamSession
         {
             if (disposed) return;
             disposed = true;
+            TakeProbe()?.Dispose();
             try { watchTimer.Dispose(); } catch (Exception) { }
             try { minuteTimer.Dispose(); } catch (Exception) { }
+            try { trailingTimer.Dispose(); } catch (Exception) { }
             lock (this)
             {
                 try { fallbackTimer?.Dispose(); } catch (Exception) { }
@@ -631,6 +758,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
             // Süren kare kopyası Direct3D aygıtını ve kare havuzunu kullanır; onlar kopya bitmeden kapatılmaz.
             try { pool.FrameArrived -= OnFrameArrived; } catch (Exception) { }
             WaitWhile(ref busy);
+            Release(TakeHeld());
             try { session.Dispose(); } catch (Exception) { }
             try { pool.Dispose(); } catch (Exception) { }
             try { device.Dispose(); } catch (Exception) { }
@@ -846,5 +974,61 @@ public sealed class RemotePlayWindowStream : IStreamSession
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr window);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, StringBuilder text, int maxCount);
+
+        /// <summary>Yalnız sorgu ve bekleme hakkı: sürece dokunulamaz (kapatma, yazma yok).</summary>
+        public const uint ProcessQueryLimitedInformation = 0x1000, Synchronize = 0x00100000;
+        public const uint StillActive = 259;
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
+        [DllImport("kernel32.dll")] public static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+        [DllImport("kernel32.dll")] public static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+        [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
+    }
+
+    /// <summary>
+    /// Okunan pencerenin sürecine salt sorgu tutamacı: pencere kaybolunca uygulama kapandı mı, çıkış kodu ne (0: kendisi
+    /// kapandı, 0xC…: çöktü) günlüğe yazılır. Tutamaç yalnız sorgu ve bekleme hakkıyla açılır; sürece hiçbir şey yapılmaz.
+    /// </summary>
+    private sealed class ProcessProbe : IDisposable
+    {
+        private IntPtr handle;
+        public string App { get; }
+        public int Pid { get; }
+
+        public ProcessProbe(string app, uint pid)
+        {
+            App = app;
+            Pid = (int)pid;
+            handle = pid == 0 ? IntPtr.Zero : Native.OpenProcess(Native.ProcessQueryLimitedInformation | Native.Synchronize, false, pid);
+        }
+
+        /// <summary>Pencere kayboldu: süreç kapanıyorsa en çok iki saniye beklenir, sonra durum yazılır.</summary>
+        public string GoneLine(string why)
+        {
+            bool? exited = null;
+            long? code = null;
+            if (handle != IntPtr.Zero)
+            {
+                exited = Native.WaitForSingleObject(handle, 2000) == 0;
+                if (exited == true && Native.GetExitCodeProcess(handle, out var value) && value != Native.StillActive) code = value;
+            }
+            else if (Pid != 0)
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(Pid);
+                    exited = process.HasExited;
+                }
+                catch (ArgumentException) { exited = true; }
+                catch (Exception) { exited = null; }
+            }
+            return RemotePlayCoexistence.WindowGoneLine(App, Pid, why, exited, code);
+        }
+
+        public void Dispose()
+        {
+            var old = handle;
+            handle = IntPtr.Zero;
+            if (old != IntPtr.Zero) Native.CloseHandle(old);
+        }
     }
 }
