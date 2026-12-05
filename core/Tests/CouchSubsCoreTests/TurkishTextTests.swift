@@ -75,5 +75,36 @@ final class TurkishTextTests: XCTestCase {
         let (translator, _) = await run("Daha Sonra Güncelle", skipsTurkish: false)
         XCTAssertEqual(translator.requested, ["Daha Sonra Güncelle"])
     }
+
+    /// PS5'in Türkçe menüsü (#1443): ortak deneme dosyası turkish-menu.json (Windows TurkishTextTests.cs, Android
+    /// TurkishTextTest.kt). Harfleri düzleşmiş Türkçe satır Türkçe sayılır, İngilizce satır sayılmaz; çeviri Türkçe harfler
+    /// düzleştirilerek aslıyla karşılaştırılır; tek başına okunmuş kısa kırıntı çizilmez.
+    func testSharedTurkishMenuCases() throws {
+        let url = Bundle.module.url(forResource: "Fixtures", withExtension: nil)!.appendingPathComponent("turkish-menu.json")
+        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        for text in root["turkish"] as! [String] { XCTAssertTrue(TurkishText.looksTurkish(text), text) }
+        for text in root["english"] as! [String] { XCTAssertFalse(TurkishText.looksTurkish(text), text) }
+        for pair in root["unchanged"] as! [[String]] { XCTAssertTrue(TurkishText.isUnchanged(pair[0], pair[1]), pair[0]) }
+        for pair in root["changed"] as! [[String]] { XCTAssertFalse(TurkishText.isUnchanged(pair[0], pair[1]), pair[0]) }
+        for text in root["stray"] as! [String] { XCTAssertTrue(StrayWord.isStray(text), text) }
+        for text in root["notStray"] as! [String] { XCTAssertFalse(StrayWord.isStray(text), text) }
+    }
+
+    /// Konsolun Türkçe arayüzü (#1576): ortak deneme dosyası console-screen.json (Windows TurkishTextTests.cs, Android
+    /// TurkishTextTest.kt). PS5'in Türkçe ana ekranı, oyun kartı ve ayarlarında Türkçe arayüz satırı en az iki; oyunun
+    /// ekranında (PS5'in oyun sırasındaki Türkçe bildirimleriyle de) ve İngilizce ana ekranda ikiden az.
+    func testSharedConsoleScreenCases() throws {
+        let url = Bundle.module.url(forResource: "Fixtures", withExtension: nil)!.appendingPathComponent("console-screen.json")
+        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        func lines(_ screen: [String: Any]) -> Int {
+            (screen["areas"] as! [[String]]).map(TurkishText.consoleLines).reduce(0, +)
+        }
+        for screen in root["console"] as! [[String: Any]] {
+            XCTAssertGreaterThanOrEqual(lines(screen), TurkishText.consoleScreenLines, screen["name"] as! String)
+        }
+        for screen in root["game"] as! [[String: Any]] {
+            XCTAssertLessThan(lines(screen), TurkishText.consoleScreenLines, screen["name"] as! String)
+        }
+    }
 }
 #endif

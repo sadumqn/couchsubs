@@ -9,6 +9,39 @@ final class GameSenseTests: XCTestCase {
     private let gta = (id: "gta-v", title: "Grand Theft Auto V")
     private let rdr = (id: "rdr-2", title: "Red Dead Redemption 2")
 
+    /// #1576 (Windows beta.116 günlüğü): GTA 6'dan PS5 ana ekranına dönüp Lies of P'ye geçilince paketten tanınan GTA 6
+    /// kalıyor, GTA 6'nın alanları ve telefon araması Lies of P'de de çalışıyordu. Ortak deneme dosyası game-change.json
+    /// (Windows GameSenseTests.cs ve Android GameSenseTest.kt aynı dosyayı okur).
+    func testGameChangesFollowTheConsoleHomeAndOtherGamesLines() throws {
+        let url = Bundle.module.url(forResource: "Fixtures", withExtension: nil)!.appendingPathComponent("game-change.json")
+        let vectors = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        for home in vectors["homes"] as! [String] { XCTAssertTrue(GameSense.isConsoleHome(home), home) }
+        for other in vectors["notHomes"] as! [String] { XCTAssertFalse(GameSense.isConsoleHome(other), other) }
+        for scenario in vectors["scenarios"] as! [[String: Any]] {
+            let name = scenario["name"] as! String
+            let sense = GameSense()
+            sense.startSession()
+            for (index, item) in (scenario["steps"] as! [[String: Any]]).enumerated() {
+                let at = (item["at"] as? NSNumber)?.int64Value ?? 0
+                let changed: Bool
+                if let choose = item["choose"] as? String {
+                    sense.choose(choose)
+                    changed = false
+                } else if let screen = item["screen"] as? String {
+                    changed = sense.noteScreenText(screen)
+                } else if let line = item["line"] as? [String] {
+                    changed = sense.noteLine(packId: line[0], title: line[1], at: at)
+                } else {
+                    changed = sense.noteLine(packId: nil, title: nil, at: at)
+                }
+                let step = "\(name) / adım \(index + 1)"
+                XCTAssertEqual(changed, item["changed"] as? Bool, step)
+                XCTAssertEqual(sense.current?.name, item["game"] as? String, step)
+                if let log = item["log"] as? String { XCTAssertEqual(sense.changeLine, log, step) }
+            }
+        }
+    }
+
     /// Tek bir yabancı satır oyunu değiştirmez; son 20 satırın 5'i başka paketten gelince oyun o olur.
     func testOneStrayLineDoesNotChangeTheGame() {
         let sense = GameSense()
@@ -74,7 +107,30 @@ final class GameSenseTests: XCTestCase {
         sense.startSession()
         sense.choose("GTA 6")
         XCTAssertFalse(sense.shouldLogPhoneIdle(runningFor: 130, readsPhone: true))
-        XCTAssertTrue(GameSense.phoneIdleLog.hasPrefix("telefon aranmıyor: oynanan oyun bilinmiyor"))
+        XCTAssertTrue(sense.phoneIdleLine.hasPrefix(GameSense.phoneIdlePrefix))
+    }
+
+    /// #1443 beta-109 günlüğü (paketler kapalı, PS5 oyunu bildirmedi): dört dakikada altyazı hattından 11 satır geçti, yalnız
+    /// üçü ("Locals: Why you trippin'?…", iki kez "That's so sweet. / Thank you!") yalnız GTA 6 paketindeydi; tanımaya beş
+    /// gerekir. Tanı satırı bunu yazar; tanıma vazgeçmez, sonra gelen satırlarla oyun tanınır (Windows, Android ile aynı).
+    func testPhoneIdleLineCountsVotesAndRecognitionKeepsTryingAfterwards() {
+        let sense = GameSense()
+        sense.startSession()
+        XCTAssertEqual(sense.phoneIdleLine, "telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi; okunan satır: 0, hiçbiri tek bir oyun paketinde değil; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin")
+        // Extra, menü satırları, Update, Active (birkaç pakette ortak), bozuk okuma: oy yok.
+        for _ in 0..<7 { XCTAssertFalse(sense.noteLine(packId: nil, title: nil)) }
+        XCTAssertFalse(sense.noteLine(packId: "gta-6", title: "Grand Theft Auto VI")) // Locals: Why you trippin'?
+        XCTAssertFalse(sense.noteLine(packId: nil, title: nil)) // Yo Dimez performing at
+        XCTAssertFalse(sense.noteLine(packId: "gta-6", title: "Grand Theft Auto VI")) // That's so sweet. / Thank you!
+        XCTAssertFalse(sense.noteLine(packId: "gta-6", title: "Grand Theft Auto VI"))
+        XCTAssertTrue(sense.shouldLogPhoneIdle(runningFor: 130, readsPhone: true))
+        XCTAssertEqual(sense.phoneIdleLine, "telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi; okunan satır: 11, yalnız Grand Theft Auto VI paketinde olan: 3, tanımak için son 20 satırda 5 gerekir; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin")
+        XCTAssertNil(sense.current)
+        // Tanı satırından sonra gelen satırlar da sayılır: iki GTA 6 satırı daha gelince oyun tanınır.
+        XCTAssertFalse(sense.noteLine(packId: "gta-6", title: "Grand Theft Auto VI"))
+        XCTAssertTrue(sense.noteLine(packId: "gta-6", title: "Grand Theft Auto VI"))
+        XCTAssertEqual(sense.source, .pack)
+        XCTAssertEqual(GameName.key(sense.current?.name ?? ""), "gta 6")
     }
 
     /// Xbox çalışan oyunu bildirmez: Xbox için son seçilen oyun kendiliğinden kullanılır (hatırlanan; değiştirilebilir),

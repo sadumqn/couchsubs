@@ -12,7 +12,9 @@ package com.couchsubs.mobile.core
  * Güvenilir nedenle ([remembers]) atılan satırlar [HOLD_MS] boyunca hatırlanır; okumadaki satır onlardan birine
  * [SIMILARITY] oranında benziyorsa altyazı bloğu seçilmeden çıkarılır. Kamerayla kayan yazı, düşük güven, ortadaki kısa
  * satır, ürün yazısı ve menü listesi hatırlanmaz; [MIN_LETTERS] harften kısa satır ne hatırlanır ne çıkarılır,
- * [EXACT_LETTERS] harften kısa satır yalnız harfleri birebir aynıysa çıkarılır; konuşan adlı satır hiç çıkarılmaz; süre
+ * [EXACT_LETTERS] harften kısa satır yalnız harfleri birebir aynıysa çıkarılır; konuşan adlı satır hiç çıkarılmaz; eğik
+ * satır (tabela) diye hatırlanan satırın sözcük yerleriyle yatay ölçülen okunuşu çıkarılmaz (beta.112, Mafia: "me in San
+ * Celeste" zincirleme atılıyordu); süre
  * her atılışta tazelenir. Mac/iPhone (SceneTextMemory.swift) ve Windows (SceneTextMemory.cs) aynı kuralları ve eşikleri
  * uygular; ortak deneme dosyası fixtures/scene-text-memory.json.
  */
@@ -30,6 +32,15 @@ class SceneTextMemory {
         const val CAPACITY = 40
         /** Telefonun ekranında okunup atılan satırın nedeni. */
         const val PHONE_REASON = "telefon yazısı"
+
+        /**
+         * Telefonun ekranında atılan kısa düğme/etiket satırı ("Call", "Open"; [MIN_LETTERS] harften kısa) en az bu kadar
+         * harfliyse hatırlanır ve yalnız harfleri birebir aynı, konuşma izi ([SceneText.looksSpoken]) taşımayan okunuşu
+         * çıkarılır. Kullanıcı bildirimi (#1411, Mac beta.122, GTA 6): telefon kapanırken ekranındaki "Call" düğmesi bir
+         * sonraki karede tek başına okunup paketten "Ara." diye altyazıya veriliyordu. "Yeah." gibi noktalamalı kısa konuşma
+         * dokunulmaz. Mac/iPhone (phoneLetters) ve Windows (PhoneLetters) aynı.
+         */
+        const val PHONE_LETTERS = 3
         /** Günlükte atılma nedeni (ardından ilk atılışın nedeni yazılır). */
         const val REASON = "az önce sahne yazısı sayılan satırın yeniden okunuşu"
         /** Bloğun kalan satırının günlükteki atılma nedeni (ardından bloğun ilk atılış nedeni yazılır, bkz. [leftovers]). */
@@ -72,7 +83,7 @@ class SceneTextMemory {
         if (!remembers(reason)) return
         for (line in lines) {
             val key = TextMatch.normalize(line)
-            if (!isLongEnough(key)) continue
+            if (!isLongEnough(key) && !(reason == PHONE_REASON && letters(key).length >= PHONE_LETTERS)) continue
             entries.removeAll { it.text == key }
             entries.add(Entry(key, reason, time))
         }
@@ -95,6 +106,8 @@ class SceneTextMemory {
         val reasons = HashMap<Int, String>()
         for ((index, line) in lines.withIndex()) {
             val entry = match(line.text) ?: continue
+            // Eğik sayılan satırın yatay ölçülen yeniden okunuşu tabela değildir: eğiklik her karede ölçülür (zincir kırılır).
+            if (entry.reason == SceneText.TILTED_REASON && SceneText.isLevel(line)) continue
             out.add(line to entry.reason)
             reasons[index] = entry.reason
         }
@@ -139,8 +152,12 @@ class SceneTextMemory {
     private fun match(text: String): Entry? {
         if (SpeakerPrefix.split(text) != null) return null
         val key = TextMatch.normalize(text)
-        if (!isLongEnough(key)) return null
         val own = letters(key)
+        if (!isLongEnough(key)) {
+            // Telefonun kısa düğme/etiket satırı ([PHONE_LETTERS]).
+            if (own.length < PHONE_LETTERS || SceneText.looksSpoken(text)) return null
+            return entries.lastOrNull { it.reason == PHONE_REASON && letters(it.text) == own }
+        }
         return entries.lastOrNull { entry ->
             val other = letters(entry.text)
             if (own.length < EXACT_LETTERS || other.length < EXACT_LETTERS) own == other

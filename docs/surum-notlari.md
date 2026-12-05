@@ -6,15 +6,46 @@ CouchSubs'ın yeni deneme sürümü. Türkçe dil desteği olmayan PS5 oyunları
 
 **Bu sürümde yeni**
 
-- **Ekran yazısı kilidi** (#1423): Menü, harita kartı, görev kutusu ve ekran yazısı çevirisi ekran değişmedikçe sabit kalıyor; kutular titremiyor, yer değiştirmiyor, kaybolup gelmiyor. Aynı menüye dönünce çeviri bekletmeden geliyor. 
-- **GTA 6 telefonu karanlıkta** (#1439): Gece ve iç mekânda telefon artık çok daha sık tanınıyor; bir kez bulunan telefon karanlıkta kaybolmuyor, mesajlar okunmaya devam ediyor.
-- **Xbox'ta görüntü gelmemesi** (#1435): Xbox ses gönderip görüntü göndermediğinde uygulama boşuna yeniden bağlanmıyor, ekranda Xbox'u tamamen kapatıp açmanızı söylüyor; Windows'ta boş karenin "bağlandı" sayılması düzeltildi.
-- **Bağlantı kopması günlüğü** (#1436): TV ya da PS5 bağlantısı koptuğunda günlükte nedeni yazıyor. TV uygulaması 0.9.127.
-- **Tabela ve kitap kapağı** (#1428): Tabela, kitap kapağı ya da telefon sohbetinden arta kalan tek satır ayrıca çevrilmiyor.
-- **TV kurulumunda klavye** (#1422): iPhone ve Mac'te IP ve port kutusunun her yerine dokununca klavye açılıyor.
-- **Mac'te tekrarlayan güncelleme** (#1424): Güncelleme penceresi yeniden çıkıyorsa ana ekranda nedeni (başka kopya, disk görüntüsünden çalışma) ve çözümü gösteriliyor.
-- **LG** (#1427): Ekranını 1920 ya da daha geniş bildiren LG'lerde sayfa gereksiz yere yeniden ölçeklenmiyor; TV günlüğüne webOS sürümü, model ve HDMI görüntü durumu yazılıyor.
-- **PS Remote Play** (#1426): Remote Play penceresi kapanınca günlükte nedeni (uygulama kendisi mi kapandı, çöktü mü) görünüyor.
+- **"It" geçen cümleler yeniden çevriliyor** (#1694): beta.122'de yanlış okunan renkli bir ad yüzünden "It" geçen cümleler DeepL'de çevrilmeden kalabiliyordu; düzeltildi, önbellekte kalan bu satırlar yeniden çevriliyor.
+- **Android'de yavaş telefonda gecikme** (#1692): GTA 6 telefonu iki kez aranmıyor; yavaş telefonlarda altyazı okuması seyrekleşmiyor, çeviri geç gelmiyor.
+- **Gemini kotası** (#1691): Günlük kota dolunca Gemini her dakika yeniden denenmiyor, kota yenilenene kadar yedek motor kullanılıyor.
+- **Xbox ve karanlık sahneler** (#1690, #1684): Soluk Xbox görüntüsünde karanlık sahnede ekran yazısı alanları kaybolmuyor; Xbox'tan görüntü gelmezse ne yapılacağı adım adım söyleniyor.
+- **Kayan altyazı ve görev başlığı** (#1687): Kayan altyazıya sonradan eklenen satır da çevriliyor; GTA 6'nın büyük harfli görev başlığı altyazının başına yapışmıyor.
+- **Tabela ve kesik yazılar** (#1681): Üstteki tabela altyazının önüne eklenmiyor; telefonun kısa düğmesi ve kenardan kesik açıklamalar altyazı sayılmıyor.
+- **Elden Ring tuş ipuçları** (#1678): Tuş ipuçları ve tuş çubuğu altyazı gibi çevrilmiyor.
+- **Elle adres yazılan PS4** (#1682): Elle eklemede konsol türü (Otomatik/PS5/PS4) seçilebiliyor; yanıt vermeyen konsol PS5 sayılmıyor, PS4 yolları da deneniyor.
+- **Samsung TV adres değişince** (#1686): TV uygulaması açılmazsa eski ve yeni adres gösteriliyor, modemde sabit IP önerisi veriliyor.
+- **Kendi ek alanlarında yanına yazma** (#1676): "Yanına yaz" kapalıyken satırlar yana çizilmiyor; TV'de uzun yazı kutuya sığacak kadar küçülüyor (TV uygulaması 0.9.134).
+
+**beta.122'de gelenler:** PS5'in Türkçe ekranları, tuş ipuçları seçeneği, görüntü kaynağı kartları, iki konuşan, harf hataları, karakter adları, GTA 6 haritası, telefon mesajları, Xbox soluk görüntü, iPhone okuma takılması.
+
+**beta.121'de gelenler:** tek sütun ayarlar, Ekranı Karart, köşeli altyazı kutusu, pencere üstünde yerinde çeviri, karanlıkta GTA 6 telefonu, LG HDMI girişi, satır başı karakterleri.
+
+**beta.120'de gelenler:** kendi ek alanda harita ve tuş çevirisi, harita açılırken dev kutular, dar alanda telefon mesajları, Kiril harf ve çift ad, Windows ayar kurtarma.
+
+**beta.119'da gelenler:** yeni ayarlar, DeepSeek, PS5 kendiliğinden yeniden bağlanma, Xbox boşta kopması, tuş çubukları, bozuk okunan satırlar, GTA 6 harita kartı, TV açılışta bağlanma.
+
+**beta.118'de gelenler:** PS4 eşleştirme düzeltmesi, ünlem satırlarının çevrilmemesi.
+
+**beta.117'de gelenler:** PS4 desteği, GTA 6 mesaj kartı, oyun değişince tanıma, gereksiz karakter ve tuş simgeleri, Türkçe menüler.
+
+**beta.116'da gelenler:** aynı konuşmanın tekrar çevrilmemesi, GTA 6 harita kartı, Android 11+ TV eşleştirme.
+
+**beta.115'te gelenler:** GTA 6 telefonu karanlıkta ve uygulama değiştirince, "I'll" okuması, bozuk Türkçe karakter onarımı.
+
+**beta.114'te gelenler:** Android 11+ TV'lere eşleştirme koduyla kurulum, Samsung TV yeni adres, Günlüğü gönder'de çökme özetleri, Windows'ta tek kopya.
+
+**beta.113'te gelenler:** Araçta ve at üstünde altyazı, GTA 6 konuşma işareti ve tekrar, GTA 6 harita kartı.
+
+**beta.112'de gelenler:** Günlüğü gönder, karanlık sahnede telefon balonları, Mac'te altyazı kesilmesi, Windows'ta beyaz kenar.
+
+**beta.111'de gelenler:** iPhone'da kapanma (bellek), GTA 6 telefon balonları, Yalnızca Oyun Paketi.
+
+**beta.110'da gelenler:** Telefon ısınması, Android'de kapatma, GTA 6 harita kartı, Xbox metinleri, PSN hesap kimliği, Windows tam ekran, günlük.
+
+**beta.109'da gelenler:** GTA 6 telefonu karanlıkta, bildirim kartı, harita ve görev kutuları, aynı anda konuşanlar, paket çevirisi, Gemini anahtarı, Android paket ekranı.
+
+**beta.108'de gelenler:** Ekran yazısı kilidi, karanlıkta telefon, Xbox görüntü uyarısı, bağlantı kopması günlüğü, tabela/kitap kapağı, TV kurulumunda klavye, Mac'te tekrarlayan güncelleme, LG ölçekleme.
 
 **beta.107'de gelenler:** GTA 6 menü ve görev kutularında Türkçe yazının üstünde, telefon/görev/ekran yazılarının birbirinin yerine geçmemesi, tabela/plaka sızması, bilgisayarda PSN çıkışı, büyük telefon paneli.
 

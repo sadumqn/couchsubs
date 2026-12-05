@@ -281,6 +281,14 @@ public sealed class RemotePlayWindowStream : IStreamSession
         return best;
     }
 
+    /// <summary>Bilgisayar altyazısını yakalanan Remote Play penceresine hizalamak için görünen oyun penceresi.</summary>
+    internal static IntPtr OverlayTarget(RemotePlayApp app) => FindGameWindow(app switch
+    {
+        RemotePlayApp.Sony => SonyProcesses,
+        RemotePlayApp.Chiaki => ChiakiProcesses,
+        _ => [.. SonyProcesses, .. ChiakiProcesses],
+    });
+
     /// <summary>Yalnız kullanıcıya görünür ve uygulamanın kendisine ait olmayan pencereler seçilebilir.</summary>
     public static IReadOnlyList<WindowCaptureTarget> ListCaptureWindows()
     {
@@ -519,6 +527,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
                 CheckBlack(frame.Pixels);
                 if (watch.FrameDelivered()) SubtitleLog.Write($"pencereden ilk kare (PrintWindow): {frame.Width}x{frame.Height}");
                 counts.Fallback();
+                CapturedWindow.Delivered(window, frame.Width, frame.Height);
                 owner.Deliver(frame);
             }
             catch (Exception error)
@@ -593,7 +602,9 @@ public sealed class RemotePlayWindowStream : IStreamSession
             watch.Arrived();
             if (frame.ContentSize.Width != size.Width || frame.ContentSize.Height != size.Height)
             {
-                // Pencere büyütüldü ya da tam ekrana geçti: havuz yeni boya kurulur, bu kare atlanır.
+                // Pencere büyütüldü ya da tam ekrana geçti: havuz yeni boya kurulur, bu kare atlanır. Günlüğe yazılır (#1479:
+                // Chiaki-ng penceresinde kare 1900x1023 ile 1920x1080 arasında gidip geliyordu, nedeni günlükte yoktu).
+                SubtitleLog.Write($"pencere boyu değişti: {size.Width}x{size.Height} → {frame.ContentSize.Width}x{frame.ContentSize.Height}");
                 size = frame.ContentSize;
                 frame.Dispose();
                 Release(TakeHeld());
@@ -687,6 +698,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
                 CheckBlack(captured.Pixels);
                 if (watch.FrameDelivered()) SubtitleLog.Write($"pencereden ilk kare: {captured.Width}x{captured.Height}");
                 counts.Delivered();
+                CapturedWindow.Delivered(window, captured.Width, captured.Height);
                 owner.Deliver(captured);
             }
             catch (Exception error)
@@ -733,6 +745,7 @@ public sealed class RemotePlayWindowStream : IStreamSession
         {
             if (disposed) return;
             disposed = true;
+            CapturedWindow.Ended(window);
             TakeProbe()?.Dispose();
             try { watchTimer.Dispose(); } catch (Exception) { }
             try { minuteTimer.Dispose(); } catch (Exception) { }

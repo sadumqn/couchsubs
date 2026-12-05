@@ -10,7 +10,9 @@ namespace CouchSubs.TvInstall.Android;
 
 /// <summary>
 /// CouchSubs'ın Android TV uygulamasını ağ üzerinden kurar. TV'de geliştirici seçenekleri ve USB hata ayıklama
-/// açık olmalıdır; Android TV'lerin çoğu bu ayarla 5555 portunda ADB bekler.
+/// açık olmalıdır; Android TV'lerin çoğu bu ayarla 5555 portunda ADB bekler. Android 11 ve sonrasında "Kablosuz hata
+/// ayıklama" da olur: <paramref name="port"/> TV'nin ekranda gösterdiği bağlantı portudur, ilk kurulumda
+/// <see cref="Pairing"/> ile önce eşleme kodu ile eşlenir (AdbPairing.cs), bağlantı TLS'lidir (AdbConnection STLS).
 /// </summary>
 public sealed partial class AndroidTvInstaller(string host, string keyDirectory, int port = AndroidTvInstaller.DefaultPort)
 {
@@ -19,6 +21,15 @@ public sealed partial class AndroidTvInstaller(string host, string keyDirectory,
 
     /// <summary>Kurulum sırasında TV'nin onay sorusunu göstermesi.</summary>
     public Action? OnApprovalNeeded { get; init; }
+
+    /// <summary>Bağlanılan ADB portu: 5555 ya da kablosuz hata ayıklamanın TV'de yazan portu.</summary>
+    public int Port => port;
+
+    /// <summary>
+    /// Kablosuz hata ayıklama: eşleme penceresinin portu ve 6 haneli kod; verilirse kurulumdan önce bir kez eşlenir (kod tek
+    /// kullanımlık, ikinci denemede yeniden eşlenmez). Daha önce eşlenmiş TV'de verilmez.
+    /// </summary>
+    public AdbPairingCode? Pairing { get; init; }
 
     /// <summary>
     /// Uygulama açılırken verilen başlatma parametreleri (webOS ve Samsung'daki gibi JSON, ör. <c>{"server":"http://…:8787"}</c>).
@@ -299,11 +310,33 @@ public sealed partial class AndroidTvInstaller(string host, string keyDirectory,
             throw new AndroidInstallException(AndroidInstallError.InstallFailed, result.Trim());
     }
 
+    /// <summary>Android 7 öncesinde APK'nın gönderildiği geçici yol (telefonlardaki TEMP_APK ile aynı).</summary>
+    internal const string TempApk = "/data/local/tmp/couchsubs-tv.apk";
+
+    /// <summary>
+    /// <c>cmd package</c> yok (Android 7 öncesi: "/system/bin/sh: cmd: not found") ya da <c>exec:</c> hizmeti yok: çıktıda
+    /// paket yöneticisinin Success/Failure yanıtı yok. iPhone/Android telefondaki <c>streamInstallUnsupported</c> ile aynı.
+    /// </summary>
+    internal static bool StreamInstallUnsupported(string output) =>
+        !output.Contains("Success", StringComparison.Ordinal) && !output.Contains("Failure", StringComparison.Ordinal);
+
     private static async Task<string> StreamInstallAsync(AdbConnection adb, string apkPath, CancellationToken cancellationToken)
     {
-        await using var apk = File.OpenRead(apkPath);
-        // Android 7 ve sonrası: dosyayı TV'ye ayrıca kopyalamadan doğrudan paket yöneticisine akıtır.
-        return await adb.RunAsync($"exec:cmd package install -r -S {apk.Length}", apk, cancellationToken);
+        string streamed;
+        await using (var apk = File.OpenRead(apkPath))
+        {
+            // Android 7 ve sonrası: dosyayı TV'ye ayrıca kopyalamadan doğrudan paket yöneticisine akıtır.
+            try { streamed = await adb.RunAsync($"exec:cmd package install -r -S {apk.Length}", apk, cancellationToken); }
+            catch (AndroidInstallException error) when (error.Error == AndroidInstallError.InstallFailed) { streamed = $"exec: {error.Message}"; }
+        }
+        if (!StreamInstallUnsupported(streamed)) return streamed;
+        // Android 5.1-6 (#1697: "/system/bin/sh: cmd: not found"; masaüstü bu hatayla duruyordu, telefonlar zaten böyle
+        // kuruyordu): APK gönderilip pm install ile kurulur.
+        await using (var apk = File.OpenRead(apkPath)) await adb.PushAsync(apk, TempApk, cancellationToken: cancellationToken);
+        var output = await adb.RunAsync($"shell:pm install -r {TempApk}", cancellationToken: cancellationToken);
+        try { await adb.RunAsync($"shell:rm -f {TempApk}", cancellationToken: cancellationToken); }
+        catch (Exception error) when (error is not OperationCanceledException) { /* geçici dosya kalsa da kurulum tamam */ }
+        return output;
     }
 
     /// <summary>
@@ -364,6 +397,8 @@ public sealed partial class AndroidTvInstaller(string host, string keyDirectory,
     public static async Task<string> OpenAsync(string host, string keyDirectory, string? launchParams, bool restart,
         int port = DefaultPort, TvLane? lane = null, Action<string>? log = null, CancellationToken cancellationToken = default)
     {
+        // 5555 kapalıysa bu TV'nin kablosuz hata ayıklama portu (bir kez eşlendiyse hatırlanır; AdbWireless) denenir.
+        if (port == DefaultPort) port = await AdbWireless.PortForAsync(host, keyDirectory, TimeSpan.FromSeconds(2));
         if (!await IsReachableAsync(host, port, TimeSpan.FromSeconds(2)))
             throw new AndroidInstallException(AndroidInstallError.Unreachable, "ADB kapalı");
         return await (lane ?? TvLane.Shared).RunAsync(host, restart ? "kapatıp açma" : "açma", async () =>

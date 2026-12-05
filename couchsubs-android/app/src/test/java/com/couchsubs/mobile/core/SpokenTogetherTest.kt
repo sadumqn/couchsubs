@@ -83,6 +83,38 @@ class SpokenTogetherTest {
      * Altyazı seçicinin konuşan adı saydığı her satır ("JASON : …", "Lucia：…") kendi satırında kalır; iki konuşanın sözü
      * tek satıra birleşmez (beta.103 bildirimi; Mac ve Windows aynı).
      */
+    /**
+     * Cümle sonundan sonra büyük harfle başlayan satır başka konuşanın cevabıdır, kendi satırında kalır (GitHub #1443, GTA 6).
+     * Üstteki adın ilk karede okunmadığı adsız blokta da (#1576 beta.121: "Oh, hell naw. I'm finna call Jordan's cousin." /
+     * "Who's that?"); küçük harfle süren sarma ve kısaltma birleşir. Mac ve Windows aynı.
+     */
+    @Test fun replyUnderNamedLineKeepsItsOwnRow() {
+        fun render(text: String) = SubtitleSegmenter.split(text).joinToString("") { if (it.translate) "[${it.text}]" else it.text }
+        assertEquals("Raul: [Keep that in, okay?]\n[Okay.]", render("Raul: Keep that in, okay?\nOkay."))
+        assertEquals("Karim: [Yeah, he just got there.]\n[\"Okay.\"]", render("Karim: Yeah, he just got there.\n\"Okay.\""))
+        assertEquals("Jason: [Get us to the freeway, we gotta go!]", render("Jason: Get us to the freeway,\nwe gotta go!"))
+        assertEquals("Jason: [Ask Mr. Smith.]", render("Jason: Ask Mr.\nSmith."))
+        assertEquals("[It's getting crowded here.]\n[I'm gonna punch through.]",
+            render("It's getting crowded here.\nI'm gonna punch through."))
+        assertEquals("[Oh, hell naw.] [I'm finna call Jordan's cousin.]\n[Who's that?]",
+            render("Oh, hell naw. I'm finna call Jordan's cousin.\nWho's that?"))
+        assertEquals("[Man, y'all hoes trippin, bruh.] [Like, what the fuck y'all doin?]",
+            render("Man, y'all hoes trippin, bruh. Like,\nwhat the fuck y'all doin?"))
+        assertEquals("[Ask Mr. Smith.]", render("Ask Mr.\nSmith."))
+        // Sözü kesilen konuşmanın altındaki cevap kendi satırında; tireyle bölünmüş sözcük birleşir (#1576 beta.121).
+        assertEquals("Mia: [Yeah, maybe we can-]\n[Don't fucking move!]", render("Mia: Yeah, maybe we can-\nDon't fucking move!"))
+        assertEquals("Lucia: [Why'd you go back to the fuckin' house?-]\n[Because,]",
+            render("Lucia: Why'd you go back to the fuckin' house?-\nBecause,"))
+        assertEquals("Shayna: [Ugh, let's talk in the car before I get rein-fucking- carcerated.]",
+            render("Shayna: Ugh, let's talk in the car before I get rein-fucking-\ncarcerated."))
+        // Tam cümlenin altında küçük harfle süren satır aynı anda konuşan öteki kişinindir (#1576 beta.121); üç nokta ve
+        // noktalı kısaltmadan sonra sarma birleşir.
+        assertEquals("Andy: [Please tell me you have a Manifestick.]\n[power, to live their best lives.]",
+            render("Andy: Please tell me you have a Manifestick.\npower, to live their best lives."))
+        assertEquals("Lucia: [Wait... what?]", render("Lucia: Wait...\nwhat?"))
+        assertEquals("[Meet me at 5 p.m. tonight.]", render("Meet me at 5 p.m.\ntonight."))
+    }
+
     @Test fun everySpeakerLineStartsItsOwnRow() {
         for (second in listOf("JASON : I'm coming.", "Jason：I'm coming.", "DJ Pooh: I'm coming.")) {
             val pieces = SubtitleSegmenter.split("Lucia: Get in the car.\n$second")

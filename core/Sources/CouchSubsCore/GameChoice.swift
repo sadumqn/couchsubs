@@ -50,7 +50,7 @@ public final class GameChoice: ObservableObject {
     /// Çeviri başladı. `console`: PS5'in adı (son oyun bununla hatırlanır); `xbox`: Xbox oturumu (son oyun
     /// `GameSense.xboxConsole` adıyla hatırlanır ve oyun bilinmiyorsa kendiliğinden kullanılır); `enabled`: soru ayarı ve
     /// ortak havuz açık mı.
-    /// `readsPhone`: GTA 6 telefon çevirisi açık mı (oyun iki dakikada tanınmazsa günlüğe `GameSense.phoneIdleLog`, #1443).
+    /// `readsPhone`: GTA 6 telefon çevirisi açık mı (oyun iki dakikada tanınmazsa günlüğe `GameSense.phoneIdleLine`, #1443).
     public func start(console: String?, xbox: Bool = false, readsPhone: @escaping @MainActor () -> Bool = { false },
                       enabled: @escaping @MainActor () -> Bool) {
         sense.startSession()
@@ -65,7 +65,7 @@ public final class GameChoice: ObservableObject {
                 try? await Task.sleep(for: Self.checkInterval)
                 guard let self, !Task.isCancelled else { return }
                 if self.sense.shouldLogPhoneIdle(runningFor: Date().timeIntervalSince(started), readsPhone: readsPhone()) {
-                    self.onLog(GameSense.phoneIdleLog)
+                    self.onLog(self.sense.phoneIdleLine)
                 }
                 if self.sense.shouldAsk(runningFor: Date().timeIntervalSince(started), enabled: enabled()) {
                     self.sense.markAsked()
@@ -97,8 +97,17 @@ public final class GameChoice: ObservableObject {
             if let identify, packs.match(identify) != nil { hit = packs.takeDistinctiveHit() }
         }
         guard sense.noteLine(pack: hit) else { return }
-        if let name = sense.current?.name { onLog(GameSense.recognizedLog(name)) }
+        // Oyun tanındı, başka oyuna geçildi ya da bırakıldı (#1576): günlükte "oyun değişti: X → Y (neden)".
+        if let line = sense.changeLine { onLog(line) }
         asking = false
+        publish()
+    }
+
+    /// Ek alanlarda okunan ekran yazısı: konsolun ana ekranı görülünce paketten tanınan oyun bırakılır (#1576: GTA 6'dan
+    /// Lies of P'ye geçilince GTA 6'nın alanları ve telefon araması sürüyordu). Windows ve Android ile aynı.
+    public func noteScreenText(_ text: String) {
+        guard sense.noteScreenText(text) else { return }
+        if let line = sense.changeLine { onLog(line) }
         publish()
     }
 

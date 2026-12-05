@@ -212,6 +212,35 @@ class ScreenPhoneCardTest {
     }
 
     /**
+     * #1479 (Windows, beta.109, Chiaki-ng penceresi): saydam pencerede telefon çevirileri telefonun yanında küçücük
+     * çıkıyordu; günlükte panelin hangi alana, hangi yazı boyuyla dizildiği yoktu (Windows StackedLogTellsTheAreaAndTheFont,
+     * Mac testStackedLogTellsTheAreaAndTheFont aynı metin).
+     */
+    @Test
+    fun stackedLogTellsTheAreaAndTheFont() {
+        fun part(text: String, panel: ScreenPhoneCard.PanelPart, top: Double, bottom: Double) =
+            ScreenTranslation.Item(text, text, TextBox(0.1, top, 0.3, bottom), 0.03, panel = panel)
+        val items = listOf(
+            part(ScreenPhoneCard.BACKDROP_TEXT, ScreenPhoneCard.PanelPart.CARD, 0.2, 0.8).copy(aligned = true),
+            part("Lucia", ScreenPhoneCard.PanelPart.TITLE, 0.2, 0.24),
+            part("Hey, başka meditasyon yeri buldun mu? Burası güzelmiş.", ScreenPhoneCard.PanelPart.THEIRS, 0.30, 0.40),
+            part("Şelale Meditasyon Noktası", ScreenPhoneCard.PanelPart.THEIRS, 0.42, 0.46),
+            part("Aa güzel, bir bakarım. Ne zaman iyi bir yer bulsam biri silah patlatıyor.", ScreenPhoneCard.PanelPart.MINE, 0.50, 0.70),
+            part("Göt heriflerin arasında olmayı severim. İnsanı tetikte tutar.", ScreenPhoneCard.PanelPart.MINE, 0.72, 0.80),
+        )
+        val panel = ScreenPhoneCard.panel(items)!!
+        // Geniş alan: yazı istenen boyda, dar sütun.
+        val roomy = ScreenPhoneCard.stacked(panel, 1600.0, 1000.0, 20.0)
+        assertEquals("telefon saydam pencerede: alan 1600x1000, yazı 20 (istenen 20), sütun %25, 4/4 mesaj",
+            ScreenPhoneCard.stackedLog(panel, roomy, 1600.0, 1000.0, 20.0))
+        // Alçak alan (kullanıcının altyazı penceresi): yazı küçülür, sütun genişler; satır bunu söyler.
+        val low = ScreenPhoneCard.stacked(panel, 840.0, 190.0, 25.3)
+        assertEquals("telefon saydam pencerede: alan 840x190, yazı 13 (istenen 25), sütun %90, 4/4 mesaj",
+            ScreenPhoneCard.stackedLog(panel, low, 840.0, 190.0, 25.3))
+        assertNull(ScreenPhoneCard.stackedLog(panel, panel, 0.0, 190.0, 25.0))
+    }
+
+    /**
      * Saydam altyazı penceresi (Mac testStackedPanelInTheOverlayWindowKeepsTheAlignedLook, Windows
      * StackedPanelInTheOverlayWindowKeepsTheAlignedLook ile aynı): hizalı panelin görünümü aynen (kartsız balonlar,
      * telefonun balon rengi), balonlar alanın telefon tarafındaki kenarında alt alta, sırası ve aralıklarıyla; yazı alt
@@ -261,12 +290,47 @@ class ScreenPhoneCardTest {
         // Punto alt sınırı.
         val tiny = ScreenPhoneCard.stacked(panel, 1600.0, 400.0, 6.0)
         assertEquals(ScreenPhoneCard.STACKED_MIN_FONT, tiny.card.lineHeight * 400 * 0.85, 1e-9)
-        // Alan dolarsa yazı küçülmez, en eski mesajlar düşer; son mesaj görünür.
+        // Alan dolarsa en eski mesajlar düşer; son mesaj görünür.
         val short = ScreenPhoneCard.stacked(panel, 1600.0, 90.0, 20.0)
-        assertEquals(20.0, short.card.lineHeight * 90 * 0.85, 1e-9)
         assertEquals("Tamam", short.messages.last().translation)
         assertTrue(short.messages.size < 3)
         assertTrue(short.messages.last().box.bottom <= 1 + 1e-9)
+    }
+
+    /**
+     * #1616 (Windows, beta.119, GTA 6, saydam pencere 1200x242): Lucia sohbeti (başlık, 5 balon, 2 seçenek) hiçbir düzene
+     * tam sığmayınca dar sütunda 20 piksel yazıyla yalnız 3/7 mesaj çiziliyordu; aynı sohbetin başlıksız okunuşu ise geniş
+     * sütunda 6/6 sığıyordu, panel her okumada dar ve geniş sütun arasında gidip geliyordu. Artık sığmayan sohbette en çok
+     * mesajı gösteren düzen seçilir (Windows StackedPanelThatDoesNotFitKeepsTheMostMessages, Mac
+     * testStackedPanelThatDoesNotFitKeepsTheMostMessages aynı durum).
+     */
+    @Test
+    fun stackedPanelThatDoesNotFitKeepsTheMostMessages() {
+        fun part(text: String, panel: ScreenPhoneCard.PanelPart, top: Double, bottom: Double) =
+            ScreenTranslation.Item(text, text, TextBox(0.4, top, 0.6, bottom), 0.03, panel = panel)
+        val items = listOf(
+            part(ScreenPhoneCard.BACKDROP_TEXT, ScreenPhoneCard.PanelPart.CARD, 0.1, 0.9).copy(aligned = true),
+            part("Lucia", ScreenPhoneCard.PanelPart.TITLE, 0.1, 0.13),
+            part("Aile kasasına 1.500 $ yatırdım", ScreenPhoneCard.PanelPart.THEIRS, 0.15, 0.22),
+            part("Harika!!! Tommy üniversiteye gidiyor... ya da en azından liseyi bitiriyor. lol", ScreenPhoneCard.PanelPart.MINE, 0.24, 0.34),
+            part("Hey. Bize bir iş buldum.", ScreenPhoneCard.PanelPart.THEIRS, 0.36, 0.42),
+            part("Güzel. Biraz para kazanalım.", ScreenPhoneCard.PanelPart.MINE, 0.44, 0.50),
+            part("Para.", ScreenPhoneCard.PanelPart.MINE, 0.51, 0.54),
+            part("Kesinlikle.", ScreenPhoneCard.PanelPart.MINE, 0.70, 0.74),
+            part("Akıllıca davrandığımız sürece.", ScreenPhoneCard.PanelPart.MINE, 0.76, 0.80),
+        )
+        val panel = ScreenPhoneCard.panel(items)!!
+        val stacked = ScreenPhoneCard.stacked(panel, 1200.0, 242.0, 20.0)
+        // Eski düzen (dar sütun, 20 piksel) 3/7 gösteriyordu; şimdi geniş sütunda küçük yazıyla 5/7.
+        assertEquals(3, ScreenPhoneCard.stackedPanel(panel, 1200.0, 242.0, 20.0, 400.0 / 1200).messages.size)
+        assertEquals("telefon saydam pencerede: alan 1200x242, yazı 15 (istenen 20), sütun %90, 5/7 mesaj",
+            ScreenPhoneCard.stackedLog(panel, stacked, 1200.0, 242.0, 20.0))
+        assertEquals("Akıllıca davrandığımız sürece.", stacked.messages.last().translation)
+        assertTrue(stacked.messages.last().box.bottom <= 1 + 1e-9)
+        // Daha alçak alanda da en çok mesajı gösteren düzen seçilir.
+        val tight = ScreenPhoneCard.stacked(panel, 1200.0, 120.0, 20.0)
+        assertTrue(tight.messages.size < panel.messages.size)
+        assertTrue(tight.messages.size > ScreenPhoneCard.stackedPanel(panel, 1200.0, 120.0, 20.0, 400.0 / 1200).messages.size)
     }
 
     /**

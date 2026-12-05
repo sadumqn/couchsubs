@@ -10,21 +10,36 @@ namespace CouchSubs.RemotePlay;
 /// ekranda ya da dinlenme modunda null.</param>
 /// <param name="HostId">PS5'in değişmeyen kimliği (keşif yanıtındaki <c>host-id</c>, yani PS5'in MAC adresi; bkz.
 /// <see cref="ConsoleIdentity.Normalized"/>). Yanıtta yoksa null.</param>
+/// <param name="Target">libchiaki hedefi (<see cref="ConsoleTarget"/>): türü (PS5/PS4) ve PS4'ün sistem yazılımına göre protokol
+/// sürümü. Yoksa PS5.</param>
 public sealed record ConsoleInfo(string Host, string Name, bool IsAwake, string? RunningAppTitleId = null, string? RunningAppName = null,
-                                 string? HostId = null)
+                                 string? HostId = null, int? Target = null)
 {
     public string? HostId { get; init; } = ConsoleIdentity.Normalized(HostId);
+
+    /// <summary>Konsolun türü (hedef bilinmiyorsa PS5).</summary>
+    public ConsoleKind Kind => ConsoleTarget.KindOf(Target ?? ConsoleTarget.Ps5V1);
 }
 
-/// <summary>PS5'e kaydedilmiş bu bilgisayarın bağlantı bilgileri. Şifreli olarak saklanır.</summary>
+/// <summary>PS5'e (ya da PS4'e) kaydedilmiş bu bilgisayarın bağlantı bilgileri. Şifreli olarak saklanır.</summary>
 /// <param name="RegistKey">16 baytlık kayıt anahtarı (ASCII onaltılık, sıfırla doldurulmuş).</param>
 /// <param name="Morning">16 baytlık oturum anahtarı.</param>
 /// <param name="HostId">PS5'in değişmeyen kimliği (keşifteki <c>host-id</c>, yani PS5'in MAC adresi). Kayıtta PS5'in
 /// bildirdiği MAC'ten yazılır; eski kayıtlarda yoktur ve PS5 ilk kez adıyla bulunduğunda öğrenilir. PS5 yeni adreste bununla
 /// aranır: ad değişse de, aynı adlı iki PS5 olsa da doğru PS5 bulunur.</param>
-public sealed record RegisteredConsole(string Host, string Name, byte[] RegistKey, byte[] Morning, string? HostId = null)
+/// <param name="Target">libchiaki hedefi (<see cref="ConsoleTarget"/>): PS4 ya da PS5 ve PS4'ün protokol sürümü. PS4
+/// desteğinden önceki kayıtlarda yok: PS5.</param>
+public sealed record RegisteredConsole(string Host, string Name, byte[] RegistKey, byte[] Morning, string? HostId = null, int? Target = null)
 {
     public string? HostId { get; init; } = ConsoleIdentity.Normalized(HostId);
+
+    /// <summary>Kayıtlı hedef (eski kayıtta PS5).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int ConsoleTargetValue => Target ?? ConsoleTarget.Ps5V1;
+
+    /// <summary>Konsolun türü: oturumda ps5 bayrağı, uyandırmada kapı ve aramada paket buna göre seçilir.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ConsoleKind Kind => ConsoleTarget.KindOf(ConsoleTargetValue);
 
     /// <summary>Uyandırma için kayıt anahtarının onaltılık değeri.</summary>
     public ulong? WakeCredential
@@ -82,9 +97,13 @@ public enum DisconnectKind
     /// <summary>PS5 yeniden bağlanmadan sonra da akışı kapattı; yeniden bağlanma durduruldu (GitHub #353). Kullanıcı PS5'te
     /// CouchSubs'ın ikinci hesabıyla oynuyordur; eskiden sınırsız denenip PS5'te durmadan bildirim çıkıyordu.</summary>
     ConsoleClosedRepeatedly,
-    /// <summary>Ağ kopmasından sonra art arda <see cref="ReconnectLimit.MaxNetworkRetries"/> deneme tutmadı; yeniden
-    /// bağlanma durduruldu.</summary>
+    /// <summary>Ağ kopmasından sonra PS5 <see cref="ReconnectLimit.NetworkGiveUpAfter"/> boyunca dönmedi (ya da bağlan-kop
+    /// döngüsü sürdü); yeniden bağlanma durduruldu.</summary>
     ReconnectGaveUp,
+    /// <summary>Hızlı ağ denemeleri tutmadı; PS5 ağa dönene kadar seyrek denenir (en çok
+    /// <see cref="ReconnectLimit.NetworkGiveUpAfter"/>). Ana ekran ve TV "PS5'e ulaşılamıyor, ağa dönünce kendiliğinden
+    /// bağlanacak" der (GitHub #1590, #1592).</summary>
+    Unreachable,
 }
 
 /// <summary>PS5 oturum giriş şifresi (4 hane). PS5 ikinci hesapta şifre isterse Ayarlar'da kayıtlı şifre gönderilir.</summary>
@@ -157,12 +176,17 @@ public enum RegistrationFailure
 
 /// <param name="reason">PS5'in bildirdiği RP-Application-Reason (ör. 0x80108b09); PS5 yanıt vermediyse null.</param>
 /// <param name="detail">Kullanıcıya ve günlüğe yazılan teknik ayrıntı (PS5'in kodu ya da libchiaki'nin hata satırı).</param>
-public sealed class RegistrationException(RegistrationFailure failure, uint? reason = null, string? detail = null)
-    : Exception($"PS5 registration failed: {failure} {detail}")
+/// <summary><paramref name="console"/>: hatanın hangi konsol türüne ait olduğu (iletideki ad bununla yazılır,
+/// <see cref="ConsoleNames.Label"/>); elle yazılan adreste tür bilinmiyor ve konsol hiçbir aramaya yanıt vermediyse null
+/// ("Konsol yanıt vermedi", #1672).</summary>
+public sealed class RegistrationException(RegistrationFailure failure, uint? reason = null, string? detail = null,
+                                          ConsoleKind? console = ConsoleKind.PS5)
+    : Exception($"{(console is { } kind ? kind.Name() : "Console")} registration failed: {failure} {detail}")
 {
     public RegistrationFailure Failure { get; } = failure;
     public uint? Reason { get; } = reason;
     public string? Detail { get; } = detail;
+    public ConsoleKind? Console { get; } = console;
 }
 
 /// <summary>PS5'e Remote Play bağlantısı (gerçekte StreamSession). Ses kapalıdır, kol girdisi gönderilmez.</summary>

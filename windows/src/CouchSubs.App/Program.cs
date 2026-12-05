@@ -19,6 +19,10 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // Yalnız CI: dar pencere görüntüleri Türkçe çizilir (windows.yml, COUCHSUBS_RENDER_LANG); dil, metinler yüklenmeden seçilir.
+        if (args is ["--render-screens", _] && Environment.GetEnvironmentVariable("COUCHSUBS_RENDER_LANG") is { Length: > 0 } renderLanguage)
+            System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = System.Globalization.CultureInfo.CurrentUICulture =
+                new System.Globalization.CultureInfo(renderLanguage);
         var hook = StartupGuard.InstallHook(args);
         try
         {
@@ -34,6 +38,8 @@ public static class Program
             if (args is ["--crash-test", var kind]) return CrashTest(kind);
             if (args is ["--crash-report", var output]) return CrashReport(output);
             if (args is ["--stress-okuma", var seconds, var result]) return ReadStressRun(seconds, result);
+            // Tek kopya: CouchSubs zaten açıksa onun penceresi öne gelir, bu süreç çıkar (ölçüm ve ekran çizimi hariç).
+            if (args is not ["--render-screens", _] and not ["--olc-bosta", _, _] && !AcquireSingleInstance()) return 0;
             // Yerel çökmeler (erişim ihlali) .NET'in hata düzenine uğramaz; kayıt için işleyici en başta kurulur.
             InstallCrashHandler();
             try
@@ -79,6 +85,10 @@ public static class Program
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     static void InstallCrashHandler() => CrashHandler.Install();
+
+    /// <summary>Güncellemeden sonraki yeniden açılışta eski süreç kapanırken kısa süre beklenir.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool AcquireSingleInstance() => Services.SingleInstance.Acquire(TimeSpan.FromSeconds(3));
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     static int CrashTest(string kind) => Services.CrashWatch.RunTest(kind);

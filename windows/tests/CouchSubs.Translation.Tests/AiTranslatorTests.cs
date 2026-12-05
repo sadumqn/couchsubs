@@ -290,7 +290,7 @@ public class AiTranslatorTests
                 }),
             },
             // Yerel model sunucuları (Ollama, LM Studio) OpenAI biçimiyle yanıt verir.
-            "api.openai.com" or "localhost" or "127.0.0.1" or "192.168.1.20" => new JsonObject
+            "api.openai.com" or "api.deepseek.com" or "localhost" or "127.0.0.1" or "192.168.1.20" => new JsonObject
             {
                 ["choices"] = new JsonArray(new JsonObject
                 {
@@ -397,6 +397,31 @@ public class AiTranslatorTests
         Assert.Equal("disabled", json["thinking"]!["type"]!.GetValue<string>());
     }
 
+    /// <summary>DeepSeek OpenAI uyumlu Chat Completions kullanır; düşünme altyazı hızı için kapalı gider.</summary>
+    [Fact]
+    public async Task DeepSeekRequest()
+    {
+        var fake = new FakeAi();
+        await Make(AiProvider.DeepSeek, fake).TranslateAsync("Run!");
+        var (request, body) = fake.Requests[0];
+        Assert.Equal("https://api.deepseek.com/chat/completions", request.RequestUri!.AbsoluteUri);
+        Assert.Equal($"Bearer {Secret}", Assert.Single(request.Headers.GetValues("Authorization")));
+        Assert.False(request.Headers.Contains("x-api-key"));
+        var json = JsonNode.Parse(body)!;
+        Assert.Equal("deepseek-flash", json["model"]!.GetValue<string>());
+        Assert.Equal(AiRequest.MaxOutputTokens, json["max_tokens"]!.GetValue<int>());
+        Assert.False(json["stream"]!.GetValue<bool>());
+        Assert.Equal("disabled", json["thinking"]!["type"]!.GetValue<string>());
+        var messages = json["messages"]!.AsArray();
+        Assert.Equal(["system", "user"], messages.Select(m => m!["role"]!.GetValue<string>()));
+        Assert.Equal(AiRequest.SystemPrompt, messages[0]!["content"]!.GetValue<string>());
+
+        await Make(AiProvider.DeepSeek, fake, model: "deepseek-v4-pro").TranslateAsync("Stay close.");
+        var second = JsonNode.Parse(fake.Requests[1].Body)!;
+        Assert.Equal("deepseek-v4-pro", second["model"]!.GetValue<string>());
+        Assert.Equal("disabled", second["thinking"]!["type"]!.GetValue<string>());
+    }
+
     /// <summary>Effort ve düşünme ayarı listedeki modelden gelir, adından tahmin edilmez.</summary>
     [Fact]
     public async Task PerModelParametersAreSent()
@@ -427,6 +452,7 @@ public class AiTranslatorTests
         Assert.Equal("gpt-6-luna", JsonNode.Parse(fake.Requests[0].Body)!["model"]!.GetValue<string>());
         Assert.Equal("gemini-3.5-flash-lite", AiProvider.Gemini.Model("").Id);
         Assert.Equal("claude-haiku-5-5", AiProvider.Claude.Model(null).Id);
+        Assert.Equal("deepseek-flash", AiProvider.DeepSeek.Model(null).Id);
         Assert.Equal("gemini:gemini-3.5-flash-lite", AiProvider.Gemini.EngineId("gemini-3.5-flash-lite"));
         Assert.Equal("openai:gpt-6-luna", AiProvider.OpenAi.EngineId(AiProvider.OpenAi.DefaultModel().Id));
     }
@@ -440,7 +466,7 @@ public class AiTranslatorTests
     {
         var file = Path.Combine(RepoRoot(), "core", "Sources", "CouchSubsCore", "Resources", "ai-models.json");
         var parsed = AiModel.Parse(File.ReadAllText(file));
-        Assert.Equal(["claude", "gemini", "openai"], parsed.Keys.Order());
+        Assert.Equal(["claude", "deepseek", "gemini", "openai"], parsed.Keys.Order());
         Assert.Equal(parsed.Keys.Order(), AiProviders.Cloud.Select(p => p.Id()).Order());
         // Yerel modelin listesi yoktur; model adını kullanıcı yazar.
         Assert.Empty(AiProvider.Local.Models());
@@ -899,6 +925,47 @@ public class AiTranslatorTests
         Assert.Equal(4, fake.Requests.Count);
     }
 
+    /// <summary>
+    /// #1551: Claude "Sağ ol" yerine "Saƒü ol" döndürdü (UTF-8 baytları Mac Roman okunmuş). Baytlar geri çevrilir,
+    /// yeniden istek gitmez; gerçek Türkçe yanıta dokunulmaz (Mac/iPhone testBrokenEncodingReplyIsRepaired ile aynı).
+    /// </summary>
+    [Fact]
+    public async Task BrokenEncodingReplyIsRepaired()
+    {
+        var fake = new FakeAi((request, _) => Wrap(request, "[\"Sa\u0192\u00fc ol. G\u221a\u2202rd\u221a\u00ban m\u221a\u00ba?\"]"));
+        var translator = new AiTranslator(AiProvider.Claude, Secret, null, new FakeLocal(), new HttpClient(fake), budget: new RequestBudget(1000));
+        Assert.Equal("Sağ ol. Gördün mü?", await translator.TranslateAsync("Thanks, you see that?"));
+        Assert.Equal("Sağ ol. Gördün mü?", await translator.TranslateAsync("Thanks, you see that?"));
+        Assert.Single(fake.Requests);
+
+        var turkish = new FakeAi((request, _) => Wrap(request, "[\"Ağaç, şöyle; İyi öğle! Çünkü Iğdır ıslak, hâlâ…\"]"));
+        var clean = new AiTranslator(AiProvider.Claude, Secret, null, new FakeLocal(), new HttpClient(turkish), budget: new RequestBudget(1000));
+        Assert.Equal("Ağaç, şöyle; İyi öğle! Çünkü Iğdır ıslak, hâlâ…", await clean.TranslateAsync("Tree."));
+        Assert.Single(turkish.Requests);
+    }
+
+    /// <summary>
+    /// Onarılamayan yanıt bağlamsız bir kez yeniden istenir; o da bozuksa cümle ücretsiz motorla çevrilir ve önbelleğe
+    /// yazılmaz (#1551; Mac/iPhone testUnrepairableEncodingIsAskedAgainThenFallsBack ile aynı).
+    /// </summary>
+    [Fact]
+    public async Task UnrepairableEncodingIsAskedAgainThenFallsBack()
+    {
+        var replies = new Queue<string>(["[\"Merhaba.\"]", "[\"Sa\ufffd ol.\"]", "[\"Sağ ol.\"]"]);
+        var fake = new FakeAi((request, _) => Wrap(request, replies.Count > 0 ? replies.Dequeue() : "[\"Sa\ufffd ol.\"]"));
+        var translator = new AiTranslator(AiProvider.Claude, Secret, null, new FakeLocal(), new HttpClient(fake), budget: new RequestBudget(1000));
+        await translator.TranslateAsync("Hello.");
+        Assert.Equal("Sağ ol.", await translator.TranslateAsync("Thanks."));
+        Assert.Equal(3, fake.Requests.Count);
+        Assert.Contains("Previous subtitles", UserText(fake.Requests[1].Request, fake.Requests[1].Body));
+        Assert.DoesNotContain("Previous subtitles", UserText(fake.Requests[2].Request, fake.Requests[2].Body));
+
+        Assert.Equal("yerel: Bye.", await translator.TranslateAsync("Bye."));
+        Assert.Equal(5, fake.Requests.Count);
+        await translator.TranslateAsync("Bye.");
+        Assert.Equal(7, fake.Requests.Count);
+    }
+
     private sealed class BlankLocal : ITextTranslator
     {
         public Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default) => Task.FromResult("");
@@ -936,6 +1003,26 @@ public class AiTranslatorTests
         Assert.Equal(OnlineKeyState.Busy, AiRequest.Failure(HttpStatusCode.GatewayTimeout, ""));
         Assert.Equal(OnlineKeyState.Busy, AiRequest.Failure(HttpStatusCode.RequestTimeout, ""));
         Assert.Equal(OnlineKeyState.Unreachable, AiRequest.Failure(HttpStatusCode.Redirect, ""));
+    }
+
+    /// <summary>
+    /// DeepSeek hata kodları (api-docs.deepseek.com/quick_start/error_codes): 401 anahtar, 402 bakiye, 422 parametre,
+    /// 429 her zaman geçici hız sınırı (gövde biçimi belgelenmemiş). Başka hizmette tanınmayan 429 kota sayılır (Mac ve Android ile aynı).
+    /// </summary>
+    [Fact]
+    public void DeepSeekFailureMapping()
+    {
+        const string unknown = """{"error":{"message":"Rate Limit Reached"}}""";
+        Assert.Equal(OnlineKeyState.Invalid, AiRequest.Failure(HttpStatusCode.Unauthorized, "", AiProvider.DeepSeek));
+        Assert.Equal(OnlineKeyState.QuotaExceeded, AiRequest.Failure(HttpStatusCode.PaymentRequired,
+            """{"error":{"message":"Insufficient Balance"}}""", AiProvider.DeepSeek));
+        Assert.Equal(OnlineKeyState.ModelRejected, AiRequest.Failure(HttpStatusCode.UnprocessableEntity, "", AiProvider.DeepSeek));
+        Assert.Equal(OnlineKeyState.Busy, AiRequest.Failure(HttpStatusCode.TooManyRequests, unknown, AiProvider.DeepSeek));
+        Assert.Equal(OnlineKeyState.Busy, AiRequest.Failure(HttpStatusCode.ServiceUnavailable, "", AiProvider.DeepSeek));
+        Assert.NotNull(AiRequest.RateLimit(HttpStatusCode.TooManyRequests, unknown, AiProvider.DeepSeek));
+        Assert.Null(AiRequest.RateLimit(HttpStatusCode.PaymentRequired, unknown, AiProvider.DeepSeek));
+        Assert.Equal(OnlineKeyState.QuotaExceeded, AiRequest.Failure(HttpStatusCode.TooManyRequests, unknown, AiProvider.OpenAi));
+        Assert.Null(AiRequest.RateLimit(HttpStatusCode.TooManyRequests, unknown, AiProvider.OpenAi));
     }
 
     // --- Hata ve yerel çeviri ---
@@ -1199,6 +1286,165 @@ public class AiTranslatorTests
         translator.FailureChanged += reported.Add;
         await translator.TranslateAsync("Run!");
         Assert.Equal([OnlineKeyState.QuotaExceeded], reported);
+    }
+
+    /// <summary>CS-5KWE5M'deki Gemini yanıtı: kota türünü söylemiyor.</summary>
+    private const string UnknownQuota = """{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}""";
+
+    /// <summary>Kota türü hata gövdesinden okunur (Android QuotaHoldTest, Mac/iPhone QuotaHoldTests ile aynı).</summary>
+    [Fact]
+    public void QuotaKindIsReadFromErrorBody()
+    {
+        Assert.True(AiRequest.IsDailyQuota(HttpStatusCode.TooManyRequests, RateLimitBody("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "250", "17s")));
+        Assert.True(AiRequest.IsDailyQuota(HttpStatusCode.TooManyRequests, """{"error":{"details":[{"violations":[{"quotaId":"requests_per_day"}]}]}}"""));
+        Assert.False(AiRequest.IsDailyQuota(HttpStatusCode.TooManyRequests, UnknownQuota));
+        Assert.False(AiRequest.IsDailyQuota(HttpStatusCode.TooManyRequests, RateLimitBody(PerMinute)));
+        Assert.False(AiRequest.IsDailyQuota(HttpStatusCode.ServiceUnavailable, RateLimitBody("GenerateRequestsPerDayPerProjectPerModel-FreeTier")));
+    }
+
+    /// <summary>Google günlük kotayı Pasifik gece yarısı sıfırlar: Türkiye'de kışın 11:00, yazın 10:00.</summary>
+    [Fact]
+    public void DailyHoldLastsUntilPacificMidnight()
+    {
+        static DateTimeOffset At(string text) => DateTimeOffset.Parse(text, System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(At("2026-12-04T08:00:00Z"), QuotaHold.NextPacificMidnight(At("2026-12-03T22:43:00Z")));
+        Assert.Equal(At("2026-12-05T08:00:00Z"), QuotaHold.NextPacificMidnight(At("2026-12-04T08:00:00Z")));
+        Assert.Equal(At("2026-07-02T07:00:00Z"), QuotaHold.NextPacificMidnight(At("2026-07-01T20:00:00Z")));
+        Assert.Equal(At("2026-03-09T07:00:00Z"), QuotaHold.NextPacificMidnight(At("2026-03-08T12:00:00Z")));
+        Assert.Equal(At("2026-11-02T08:00:00Z"), QuotaHold.NextPacificMidnight(At("2026-11-01T12:00:00Z")));
+        var hold = new QuotaHold();
+        var until = hold.NoteQuota(true, At("2026-12-03T22:43:00Z"));
+        Assert.Equal(At("2026-12-04T08:02:00Z"), until);
+        Assert.Equal("çeviri: gemini günlük kota doldu, yedek motor kullanılıyor (yeniden deneme 08:02)",
+                     QuotaHold.LogLine("gemini", true, hold.Streak, until, TimeZoneInfo.Utc));
+    }
+
+    [Fact]
+    public void UnknownQuotaPauseGrowsAndResetsOnSuccess()
+    {
+        Assert.Equal([1, 2, 4, 8, 15, 15, 15, 15, 15, 15], Enumerable.Range(1, 10).Select(n => (int)QuotaHold.PauseFor(n).TotalMinutes));
+        var hold = new QuotaHold();
+        var start = DateTimeOffset.UnixEpoch;
+        Assert.Equal(start.AddMinutes(1), hold.NoteQuota(false, start));
+        Assert.Equal(start.AddMinutes(2), hold.NoteQuota(false, start));
+        Assert.Equal("çeviri: gemini kota doldu (2. kez üst üste), yedek motor kullanılıyor (yeniden deneme 00:02)",
+                     QuotaHold.LogLine("gemini", false, hold.Streak, start.AddMinutes(2), TimeZoneInfo.Utc));
+        hold.NoteSuccess();
+        Assert.Equal(0, hold.Streak);
+        Assert.Equal(start.AddMinutes(1), hold.NoteQuota(false, start));
+    }
+
+    /// <summary>CS-5KWE5M: günlük kota dolunca Gemini her dakika yeniden denenmez; satırlar beklemeden yedek motorla çevrilir.</summary>
+    [Fact]
+    public async Task DailyQuotaIsNotRetriedEveryMinute()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"altyazi-{Guid.NewGuid():N}.log");
+        SubtitleLog.Enable(path);
+        try
+        {
+            var daily = true;
+            var fake = new FakeAi((request, body) => daily
+                ? Json(RateLimitBody("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "250", "17s"), HttpStatusCode.TooManyRequests)
+                : Echo(request, body));
+            var time = DateTimeOffset.Parse("2026-12-03T22:43:00Z", System.Globalization.CultureInfo.InvariantCulture);
+            var local = new FakeLocal();
+            var translator = new AiTranslator(AiProvider.Gemini, Secret, null, local, new HttpClient(fake), budget: new RequestBudget(1000))
+            { Now = () => time };
+            Assert.Equal("yerel: Run!", await translator.TranslateAsync("Run!"));
+            Assert.Equal(OnlineKeyState.QuotaExceeded, translator.LastError);
+            for (var i = 0; i < 150; i++)
+            {
+                time = time.AddMinutes(1);
+                Assert.Equal("yerel: Go!", await translator.TranslateAsync("Go!"));
+            }
+            Assert.Single(fake.Requests);
+            daily = false;
+            time = QuotaHold.NextPacificMidnight(time) + QuotaHold.ResetMargin;
+            Assert.Equal("[tr] Run!", await translator.TranslateAsync("Run!"));
+            Assert.Equal(2, fake.Requests.Count);
+            Assert.Null(translator.LastError);
+            SubtitleLog.Flush();
+            Assert.Contains("çeviri: gemini günlük kota doldu, yedek motor kullanılıyor (yeniden deneme ", File.ReadAllText(path));
+        }
+        finally
+        {
+            SubtitleLog.Disable();
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>Türü bilinmeyen kota hatasında bekleme artar; ortak bekleme öteki çevirmeni de durdurur.</summary>
+    [Fact]
+    public async Task UnknownQuotaBacksOffAndIsShared()
+    {
+        var fake = new FakeAi((_, _) => Json(UnknownQuota, HttpStatusCode.TooManyRequests));
+        var time = DateTimeOffset.UnixEpoch;
+        var hold = new QuotaHold();
+        var subtitles = new AiTranslator(AiProvider.Gemini, Secret, null, new FakeLocal(), new HttpClient(fake),
+                                         budget: new RequestBudget(1000), quotaHold: hold) { Now = () => time };
+        var area = new AiTranslator(AiProvider.Gemini, Secret, null, new FakeLocal(), new HttpClient(fake),
+                                    budget: new RequestBudget(1000), quotaHold: hold) { Now = () => time };
+        await subtitles.TranslateAsync("One.");
+        Assert.Single(fake.Requests);
+        Assert.Equal("yerel: Two.", await area.TranslateAsync("Two."));
+        Assert.Single(fake.Requests);
+        time = time.AddMinutes(1);
+        await subtitles.TranslateAsync("Three.");
+        Assert.Equal(2, fake.Requests.Count);
+        time = time.AddMinutes(1);
+        await subtitles.TranslateAsync("Four.");
+        Assert.Equal(2, fake.Requests.Count);
+        time = time.AddMinutes(1);
+        await subtitles.TranslateAsync("Five.");
+        Assert.Equal(3, fake.Requests.Count);
+        Assert.Equal(3, hold.Streak);
+    }
+
+    /// <summary>
+    /// #1461: sınır, kota ya da red yanıtında HTTP kodu ve hata gövdesinin özeti (status, reason, quotaId, ileti) en çok
+    /// 200 karakter; anahtar hiçbir biçimde yazılmaz (Mac/iPhone AITranslationTests, Android RateLimitTest ile aynı).
+    /// </summary>
+    [Fact]
+    public void ErrorSummaryShowsStatusAndQuotaWithoutKey()
+    {
+        const string key = "AIzaSyTestKey1234567890abcdef";
+        const string day = """{"error":{"code":429,"message":"You exceeded your current quota.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier","quotaValue":"20"}]}]}}""";
+        Assert.Equal("HTTP 429 RESOURCE_EXHAUSTED quota=GenerateRequestsPerDayPerProjectPerModel-FreeTier: You exceeded your current quota.",
+                     AiRequest.ErrorSummary(HttpStatusCode.TooManyRequests, day, key));
+        var invalid = """{"error":{"code":400,"message":"API key not valid: """ + key +
+                      """ AIzaSyOtherKey1234567890abcd","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}""";
+        Assert.Equal("HTTP 400 INVALID_ARGUMENT reason=API_KEY_INVALID: API key not valid: *** ***",
+                     AiRequest.ErrorSummary(HttpStatusCode.BadRequest, invalid, key));
+        Assert.Equal("HTTP 403", AiRequest.ErrorSummary(HttpStatusCode.Forbidden, "", key));
+        Assert.Equal("HTTP 502: <html> bad gateway </html>", AiRequest.ErrorSummary(HttpStatusCode.BadGateway, "<html>\n bad gateway\n</html>", key));
+        var longer = AiRequest.ErrorSummary(HttpStatusCode.TooManyRequests,
+            "{\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"" + new string('x', 500) + "\"}}", key);
+        Assert.Equal(AiRequest.ErrorSummaryLength, longer.Length);
+        Assert.EndsWith("…", longer);
+    }
+
+    /// <summary>#1461: Gemini'nin günlük sınır yanıtı uyarıyla birlikte altyazı günlüğüne de yazılır; anahtar yazılmaz.</summary>
+    [Fact]
+    public async Task LimitResponseIsLogged()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"altyazi-{Guid.NewGuid():N}.log");
+        SubtitleLog.Enable(path);
+        try
+        {
+            var fake = new FakeAi((_, _) => Json(RateLimitBody("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "1000"), HttpStatusCode.TooManyRequests));
+            var translator = Make(AiProvider.Gemini, fake);
+            await translator.TranslateAsync("Run!");
+            SubtitleLog.Flush();
+            var text = File.ReadAllText(path);
+            Assert.Contains("çeviri: gemini hizmet yanıtı: HTTP 429", text);
+            Assert.Contains("quota=GenerateRequestsPerDayPerProjectPerModel-FreeTier", text);
+            Assert.DoesNotContain(Secret, text);
+        }
+        finally
+        {
+            SubtitleLog.Disable();
+            File.Delete(path);
+        }
     }
 
     [Fact]

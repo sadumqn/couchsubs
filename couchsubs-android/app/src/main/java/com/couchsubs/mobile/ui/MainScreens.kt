@@ -184,7 +184,8 @@ fun MainScreen(
     var coverTitles by remember { mutableStateOf(listOf("Grand Theft Auto V", "Red Dead Redemption 2", "Mafia")) }
     LaunchedEffect(Unit) {
         val shelf = withContext(Dispatchers.IO) {
-            runCatching { GameCatalog.packShelf(Services.catalog(context).filter { it.installed }, { it.id }, { it.title }, { it.entries }) }
+            // Yalnız kurulu paketler gerekiyor: sunucu listesi beklenmez, liste önbellekten gelir (#1465).
+            runCatching { GameCatalog.packShelf(Services.localCatalog(context), { it.id }, { it.title }, { it.entries }) }
                 .getOrDefault(emptyList())
         }
         if (shelf.isNotEmpty()) coverTitles = shelf.map { it.title }
@@ -204,15 +205,15 @@ fun MainScreen(
                         leading = { Icon(Icons.Filled.PlayArrow, null, tint = Tokens.Color.onAccent, modifier = Modifier.size(20.dp)) },
                         onClick = onStart)
                     else {
-                        PrimaryButton(stringResource(R.string.main_pair_button), modifier = mark(TourStep.START), onClick = onPairing)
+                        PrimaryButton(stringResource(ConsoleText.pairButton(xbox)), modifier = mark(TourStep.START), onClick = onPairing)
                         // Kurulum bitmeden de uygulama örnek görüntülerle denenebilir.
                         GhostButton(stringResource(R.string.demo_mode_try), Modifier.fillMaxWidth(), onClick = onDemo)
                     }
                 }) {
-                    if (paired) Heading(stringResource(R.string.main_ready), stringResource(R.string.main_ready_body))
+                    if (paired) Heading(stringResource(R.string.main_ready), stringResource(ConsoleText.readyBody(xbox)))
                     else {
-                        Heading(stringResource(R.string.main_unpaired), stringResource(R.string.main_unpaired_body))
-                        NoteTile(stringResource(R.string.main_unpaired_note), Tokens.Color.secondary)
+                        Heading(stringResource(ConsoleText.unpaired(xbox)), stringResource(R.string.main_unpaired_body))
+                        NoteTile(stringResource(ConsoleText.unpairedNote(xbox)), Tokens.Color.secondary)
                     }
                     AnimatedNote(status.error)
                     TvAppUpdateCard(onTvUpdate)
@@ -242,7 +243,8 @@ fun MainScreen(
                         { if (xbox) StatusTile(CouchIcons.Gamepad, "Xbox · Beta", settings.xboxConsole?.name ?: stringResource(R.string.perde_choose_xbox), it,
                             status = stringResource(if (paired) R.string.main_ready else R.string.perde_not_set_up), statusOk = paired,
                             iconTone = if (paired) IconTone.TEAL else IconTone.GRAY, onClick = onPairing)
-                          else StatusTile(CouchIcons.Gamepad, "PS5", settings.console?.name ?: stringResource(R.string.perde_pair_ps5), it,
+                          else StatusTile(CouchIcons.Gamepad, settings.console?.kind?.displayName ?: "PS5",
+                            settings.console?.name ?: stringResource(R.string.perde_pair_ps5), it,
                             status = stringResource(if (settings.console != null) R.string.perde_paired else R.string.perde_not_set_up),
                             statusOk = settings.console != null, iconTone = if (settings.console != null) IconTone.TEAL else IconTone.GRAY,
                             onClick = onPairing) },
@@ -277,7 +279,7 @@ fun MainScreen(
             }
             }
             if (!status.demo) tour?.let { step ->
-                TourOverlay(step, bounds[step], onSkip = {
+                TourOverlay(step, bounds[step], xbox, onSkip = {
                     settings.tourShown = true
                     tour = null
                 }, onNext = {
@@ -321,6 +323,7 @@ fun engineName(context: Context): String = when (Services.settings.engine) {
     com.couchsubs.mobile.settings.EngineChoice.GEMINI -> "Gemini"
     com.couchsubs.mobile.settings.EngineChoice.OPENAI -> "OpenAI"
     com.couchsubs.mobile.settings.EngineChoice.CLAUDE -> "Claude"
+    com.couchsubs.mobile.settings.EngineChoice.DEEPSEEK -> "DeepSeek"
     com.couchsubs.mobile.settings.EngineChoice.LOCAL -> context.getString(R.string.engine_local)
 }
 
@@ -371,6 +374,10 @@ private fun RunningScreen(status: LiveStatus, topBar: @Composable () -> Unit, on
                 }
                 if (status.streaming) ScreenTranslateButton(status, Modifier.weight(1f))
             }
+        // "Ekranı Karart" (#1584): çeviri sürer, ekran siyaha döner; dokununca açılır (iPhone ile aynı yer).
+        val activity = context.findActivity()
+        if (activity != null && ScreenDim.allowed(status))
+            SecondaryButton(stringResource(R.string.dim_screen), Modifier.fillMaxWidth()) { ScreenDim.dim(activity, status) }
         // Perde: kırmızı yumuşak hap + nabız noktası; deneme modundan çıkış kare simgeli.
         if (status.demo) StopButton(stringResource(R.string.demo_mode_exit), onClick = onStop)
         else LiveButton(stringResource(R.string.stop), onClick = onStop)
@@ -396,7 +403,7 @@ private fun RunningScreen(status: LiveStatus, topBar: @Composable () -> Unit, on
         // TV uygulaması bağlı değil: CouchSubs TV'de nerede bulunur (markaya göre), otomatik açma neden olmadı ve
         // "Otomatik açmayı dene" (Windows, Mac ve iPhone ile aynı).
         if (!status.demo && Services.settings.target.showsOnTv && status.connectedTvs == 0)
-            Services.settings.installedTv?.let { tv -> TvOpenCard(tv.brand, status.tvOpenProblem, status.tvReconnecting) { onTvInstall(tv) } }
+            Services.settings.installedTv?.let { tv -> TvOpenCard(tv.brand, status.tvOpenProblem, status.tvReconnecting, status.hostPcDrift) { onTvInstall(tv) } }
         // #1303: arka plandayken TV bağlantısı koptu; altyazı yalnız telefonda kalıyordu (iPhone ile aynı not).
         if (!status.demo && Services.settings.target.showsOnTv && status.tvLostWhileAway) {
             Tile(Modifier.fillMaxWidth()) {
@@ -502,18 +509,21 @@ private fun RunningScreen(status: LiveStatus, topBar: @Composable () -> Unit, on
  */
 @Composable
 private fun TvOpenCard(brand: com.couchsubs.mobile.tv.TvBrand, problem: com.couchsubs.mobile.tv.TvOpenProblem?, reconnecting: Boolean,
-                       onInstall: () -> Unit) {
+                       drift: com.couchsubs.mobile.tv.SamsungHostPcDrift?, onInstall: () -> Unit) {
     Tile(Modifier.fillMaxWidth()) {
         // TV bağlantısı koptu ya da TV alındı göndermeyi bıraktı: "Bağlı" yerine "yeniden bağlanılıyor"; bekçi uygulamayı
         // kendisi yeniden açar, 60 sn içinde bağlanmazsa yalnız "TV'de açın" kalır (Mac/iPhone/Windows ile aynı).
         if (reconnecting) Text(stringResource(R.string.tv_reconnecting), style = Tokens.Type.body, color = Tokens.Color.warning)
         Text(stringResource(com.couchsubs.mobile.tv.TvOpenProblem.openOnTv(brand)), style = Tokens.Type.body, color = Tokens.Color.text)
-        com.couchsubs.mobile.tv.TvOpenProblem.reason(problem)?.let {
+        // Samsung'da Host PC IP bu telefonun şimdiki adresi değilse genel neden yerine iki adres ve sabit IP önerisi.
+        if (problem != null && drift != null) {
+            Text(stringResource(R.string.tv_open_host_pc_changed, drift.device, drift.hostPcIp), style = Tokens.Type.caption, color = Tokens.Color.warning)
+        } else com.couchsubs.mobile.tv.TvOpenProblem.reason(problem)?.let {
             Text(stringResource(it), style = Tokens.Type.caption, color = Tokens.Color.warning)
         }
         SecondaryButton(stringResource(R.string.tv_open_try)) {
             com.couchsubs.mobile.tv.TvOpenRetry.request()
-            com.couchsubs.mobile.service.LiveState.update { it.copy(tvOpenProblem = null) }
+            com.couchsubs.mobile.service.LiveState.update { it.copy(tvOpenProblem = null, hostPcDrift = null) }
         }
         // TV uygulaması kurulu değilse ya da açılmıyorsa bu telefondan kurulur (iPhone'daki "TV uygulamasını bu telefondan kur").
         GhostButton(stringResource(R.string.tvinstall_entry), onClick = onInstall)
@@ -525,7 +535,7 @@ private fun TvOpenCard(brand: com.couchsubs.mobile.tv.TvBrand, problem: com.couc
  * paralel kalsın); kart surface2. Karartma alttaki ekrana dokunuş geçirmez; Geri tuşu turu "Geç" gibi kapatır.
  */
 @Composable
-private fun TourOverlay(step: TourStep, target: Rect?, onSkip: () -> Unit, onNext: () -> Unit) {
+private fun TourOverlay(step: TourStep, target: Rect?, xbox: Boolean, onSkip: () -> Unit, onNext: () -> Unit) {
     BackHandler(onBack = onSkip)
     BoxWithConstraints(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
         Canvas(Modifier.fillMaxSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }) {
@@ -550,7 +560,7 @@ private fun TourOverlay(step: TourStep, target: Rect?, onSkip: () -> Unit, onNex
                 GhostButton(stringResource(R.string.skip), onClick = onSkip)
             }
             Text(stringResource(step.title), style = Tokens.Type.headline, color = Tokens.Color.text)
-            Text(stringResource(step.body), style = Tokens.Type.body, color = Tokens.Color.secondary)
+            Text(stringResource(if (step == TourStep.START) ConsoleText.tourStart(xbox) else step.body), style = Tokens.Type.body, color = Tokens.Color.secondary)
             PrimaryButton(stringResource(if (step == TourStep.PROFILE) R.string.tour_done else R.string.next), onClick = onNext)
         }
     }
@@ -558,7 +568,7 @@ private fun TourOverlay(step: TourStep, target: Rect?, onSkip: () -> Unit, onNex
 
 /** Oyun paketleri (ücretsiz): anahtarla toptan, karoya dokunarak paket başına açılıp kapatılır. */
 @Composable
-fun PacksScreen(onBack: () -> Unit, packInUse: String?) {
+fun PacksScreen(onBack: () -> Unit, packInUse: String?, onSettings: () -> Unit = {}) {
     val context = LocalContext.current
     val settings = Services.settings
     val version by Services.packsVersion.collectAsState()
@@ -566,7 +576,15 @@ fun PacksScreen(onBack: () -> Unit, packInUse: String?) {
     var catalog by remember { mutableStateOf<List<Services.CatalogEntry>?>(null) }
     var disabled by remember { mutableStateOf(settings.disabledPacks) }
     var packsOn by remember { mutableStateOf(settings.packsEnabled) }
-    LaunchedEffect(version) { catalog = withContext(Dispatchers.IO) { Services.catalog(context) } }
+    // Önce bu telefondaki paketler (dosyalar değişmediyse önbellekten, hemen), sonra sunucudaki henüz inmemiş olanlar:
+    // eskiden ekran her açılışta bütün paketleri baştan çözüp sunucuyu da bekliyor, Ayarlar'dan her dönüşte uzun süre
+    // "Paketler yükleniyor…" kalıyordu (#1465).
+    LaunchedEffect(version) {
+        val local = withContext(Dispatchers.IO) { Services.installedPacks(context) }
+        catalog = Services.merge(local, emptyList())
+        val remote = withContext(Dispatchers.IO) { Services.remotePacks() }
+        if (remote.isNotEmpty()) catalog = Services.merge(local, remote)
+    }
     val unlocked = packsOn
     // Oyunun "(ek satırlar)" paketi asıl paketin karosunda; ikisi birlikte açılıp kapanır (#353).
     val list = GameCatalog.packShelf(catalog.orEmpty(), { it.id }, { it.title }, { it.entries })
@@ -583,7 +601,7 @@ fun PacksScreen(onBack: () -> Unit, packInUse: String?) {
         scope.launch {
             val before = withContext(Dispatchers.IO) {
                 catalog?.filter { it.installed }?.map { it.id to it.entries }
-                    ?: Services.packLibrary(context).infos.map { it.id to it.entries }
+                    ?: Services.installedPacks(context).map { it.id to it.entries }
             }
             val result = try {
                 Services.updatePacksNow(before)
@@ -604,10 +622,15 @@ fun PacksScreen(onBack: () -> Unit, packInUse: String?) {
                     enabled = !busy) { updateNow() }
             }) {
                 Text(stringResource(R.string.packs_auto), style = Tokens.Type.body, color = Tokens.Color.secondary)
-                Tile(Modifier.fillMaxWidth()) {
-                    SwitchRow(stringResource(R.string.settings_packs), stringResource(R.string.packs_switch_note), packsOn) {
-                        packsOn = it; settings.packsEnabled = it
-                    }
+                // Paketleri açıp kapatma, Yalnız Paket ve oyun sorusu Ayarlar › Çeviri'de (iPhone ile aynı; eskiden burada da
+                // "Oyun paketlerini kullan" anahtarı vardı).
+                Tile(Modifier.fillMaxWidth(), spacing = 0.dp) {
+                    SettingsLinkRow(stringResource(R.string.ss_pack_settings), stringResource(R.string.ss_pack_settings_note),
+                        detail = stringResource(when (settings.gamePacksChoice) {
+                            com.couchsubs.mobile.core.GamePacksChoice.OFF -> R.string.ss_off
+                            com.couchsubs.mobile.core.GamePacksChoice.ON -> R.string.ss_on
+                            com.couchsubs.mobile.core.GamePacksChoice.PACK_ONLY -> R.string.ss_pack_only
+                        }), onClick = onSettings)
                 }
                 // Güncelleme hatası sessizce yutulmaz (iPhone'daki gibi): ulaşılamazsa telefondaki paketlerin kullanıldığı yazar.
                 when (status) {
@@ -773,4 +796,16 @@ internal fun onlineIssueReason(issue: com.couchsubs.mobile.translation.OnlineKey
     com.couchsubs.mobile.translation.OnlineKeyState.UNREACHABLE -> R.string.online_issue_unreachable
     com.couchsubs.mobile.translation.OnlineKeyState.BUSY -> R.string.online_issue_busy
     else -> null
+}
+
+/** Altyazı hedefinin adı: TV'nin adı, "Bu telefon" ya da ikisi birden (iPhone ile aynı). */
+@Composable
+fun targetName(settings: com.couchsubs.mobile.settings.AppSettings): String {
+    val tv = settings.tvName ?: stringResource(R.string.main_target_tv)
+    return when (settings.target) {
+        SubtitleTarget.TV -> tv
+        SubtitleTarget.PHONE -> stringResource(R.string.main_target_phone)
+        SubtitleTarget.BOTH -> stringResource(R.string.main_target_both, tv)
+        SubtitleTarget.OBS -> stringResource(R.string.target_obs)
+    }
 }

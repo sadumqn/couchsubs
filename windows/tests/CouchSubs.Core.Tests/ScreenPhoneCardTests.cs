@@ -345,12 +345,82 @@ public class ScreenPhoneCardTests
         // Punto alt sınırı.
         var tiny = ScreenPhoneCard.Stacked(panel, 1600, 400, 6);
         Assert.Equal(ScreenPhoneCard.StackedMinFont, tiny.Card.LineHeight * 400 * 0.85, 9);
-        // Alan dolarsa yazı küçülmez, en eski mesajlar düşer; son mesaj görünür.
+        // Alan dolarsa en eski mesajlar düşer; son mesaj görünür.
         var shortPanel = ScreenPhoneCard.Stacked(panel, 1600, 90, 20);
-        Assert.Equal(20, shortPanel.Card.LineHeight * 90 * 0.85, 9);
         Assert.Equal("Tamam", shortPanel.Messages[^1].Translation);
         Assert.True(shortPanel.Messages.Count < 3);
         Assert.True(shortPanel.Messages[^1].Box.Bottom <= 1 + 1e-9);
+    }
+
+    /// <summary>
+    /// #1616 (Windows, beta.119, GTA 6, saydam pencere 1200x242): Lucia sohbeti (başlık, 5 balon, 2 seçenek) hiçbir düzene
+    /// tam sığmayınca dar sütunda 20 piksel yazıyla yalnız 3/7 mesaj çiziliyordu; aynı sohbetin başlıksız okunuşu ise geniş
+    /// sütunda 6/6 sığıyordu, panel her okumada dar ve geniş sütun arasında gidip geliyordu. Artık sığmayan sohbette en çok
+    /// mesajı gösteren düzen seçilir (Mac testStackedPanelThatDoesNotFitKeepsTheMostMessages, Android
+    /// stackedPanelThatDoesNotFitKeepsTheMostMessages aynı durum).
+    /// </summary>
+    [Fact]
+    public void StackedPanelThatDoesNotFitKeepsTheMostMessages()
+    {
+        static ScreenTranslation.Item Part(string text, ScreenPhoneCard.PanelPart panel, double top, double bottom) =>
+            new(text, text, new TextBox(0.4, top, 0.6, bottom), 0.03) { Panel = panel };
+        List<ScreenTranslation.Item> items =
+        [
+            Part(ScreenPhoneCard.BackdropText, ScreenPhoneCard.PanelPart.Card, 0.1, 0.9) with { Aligned = true },
+            Part("Lucia", ScreenPhoneCard.PanelPart.Title, 0.1, 0.13),
+            Part("Aile kasasına 1.500 $ yatırdım", ScreenPhoneCard.PanelPart.Theirs, 0.15, 0.22),
+            Part("Harika!!! Tommy üniversiteye gidiyor... ya da en azından liseyi bitiriyor. lol", ScreenPhoneCard.PanelPart.Mine, 0.24, 0.34),
+            Part("Hey. Bize bir iş buldum.", ScreenPhoneCard.PanelPart.Theirs, 0.36, 0.42),
+            Part("Güzel. Biraz para kazanalım.", ScreenPhoneCard.PanelPart.Mine, 0.44, 0.50),
+            Part("Para.", ScreenPhoneCard.PanelPart.Mine, 0.51, 0.54),
+            Part("Kesinlikle.", ScreenPhoneCard.PanelPart.Mine, 0.70, 0.74),
+            Part("Akıllıca davrandığımız sürece.", ScreenPhoneCard.PanelPart.Mine, 0.76, 0.80),
+        ];
+        var panel = ScreenPhoneCard.PanelOf(items)!;
+        var stacked = ScreenPhoneCard.Stacked(panel, 1200, 242, 20);
+        // Eski düzen (dar sütun, 20 piksel) 3/7 gösteriyordu; şimdi geniş sütunda küçük yazıyla 5/7.
+        const double narrow = 400.0 / 1200;
+        Assert.Equal(3, ScreenPhoneCard.StackedPanel(panel, 1200, 242, 20, narrow).Messages.Count);
+        Assert.Equal("telefon saydam pencerede: alan 1200x242, yazı 15 (istenen 20), sütun %90, 5/7 mesaj",
+                     ScreenPhoneCard.StackedLog(panel, stacked, 1200, 242, 20));
+        Assert.Equal("Akıllıca davrandığımız sürece.", stacked.Messages[^1].Translation);
+        Assert.True(stacked.Messages[^1].Box.Bottom <= 1 + 1e-9);
+        // Daha alçak alanda da en çok mesajı gösteren düzen seçilir.
+        var tight = ScreenPhoneCard.Stacked(panel, 1200, 120, 20);
+        Assert.True(tight.Messages.Count < panel.Messages.Count);
+        Assert.True(tight.Messages.Count > ScreenPhoneCard.StackedPanel(panel, 1200, 120, 20, narrow).Messages.Count);
+    }
+
+    /// <summary>
+    /// #1479 (Windows, beta.109, Chiaki-ng penceresi): saydam pencerede telefon çevirileri telefonun yanında küçücük
+    /// çıkıyordu; günlükte panelin hangi alana, hangi yazı boyuyla dizildiği yoktu. Satır alanı, çizilen ve istenen yazı
+    /// boyunu, sütunun oranını ve sığan mesaj sayısını verir (Mac testStackedLogTellsTheAreaAndTheFont, Android
+    /// stackedLogTellsTheAreaAndTheFont aynı metin).
+    /// </summary>
+    [Fact]
+    public void StackedLogTellsTheAreaAndTheFont()
+    {
+        static ScreenTranslation.Item Part(string text, ScreenPhoneCard.PanelPart panel, double top, double bottom) =>
+            new(text, text, new TextBox(0.1, top, 0.3, bottom), 0.03) { Panel = panel };
+        List<ScreenTranslation.Item> items =
+        [
+            Part(ScreenPhoneCard.BackdropText, ScreenPhoneCard.PanelPart.Card, 0.2, 0.8) with { Aligned = true },
+            Part("Lucia", ScreenPhoneCard.PanelPart.Title, 0.2, 0.24),
+            Part("Hey, başka meditasyon yeri buldun mu? Burası güzelmiş.", ScreenPhoneCard.PanelPart.Theirs, 0.30, 0.40),
+            Part("Şelale Meditasyon Noktası", ScreenPhoneCard.PanelPart.Theirs, 0.42, 0.46),
+            Part("Aa güzel, bir bakarım. Ne zaman iyi bir yer bulsam biri silah patlatıyor.", ScreenPhoneCard.PanelPart.Mine, 0.50, 0.70),
+            Part("Göt heriflerin arasında olmayı severim. İnsanı tetikte tutar.", ScreenPhoneCard.PanelPart.Mine, 0.72, 0.80),
+        ];
+        var panel = ScreenPhoneCard.PanelOf(items)!;
+        // Geniş alan: yazı istenen boyda, dar sütun.
+        var roomy = ScreenPhoneCard.Stacked(panel, 1600, 1000, 20);
+        Assert.Equal("telefon saydam pencerede: alan 1600x1000, yazı 20 (istenen 20), sütun %25, 4/4 mesaj",
+                     ScreenPhoneCard.StackedLog(panel, roomy, 1600, 1000, 20));
+        // Alçak alan (kullanıcının altyazı penceresi): yazı küçülür, sütun genişler; satır bunu söyler.
+        var low = ScreenPhoneCard.Stacked(panel, 840, 190, 25.3);
+        Assert.Equal("telefon saydam pencerede: alan 840x190, yazı 13 (istenen 25), sütun %90, 4/4 mesaj",
+                     ScreenPhoneCard.StackedLog(panel, low, 840, 190, 25.3));
+        Assert.Null(ScreenPhoneCard.StackedLog(panel, panel, 0, 190, 25));
     }
 
     [Fact]

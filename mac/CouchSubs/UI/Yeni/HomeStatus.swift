@@ -75,8 +75,8 @@ struct ProblemCard: View {
         switch problem {
         case .pictureStopped:
             if let last = model.lastFrameAt {
-                return LocalizedStringKey(String(format: String(localized: "The PS5 picture hasn't arrived for %lld seconds."),
-                                                 max(1, Int(ticker.now.timeIntervalSince(last)))))
+                return LocalizedStringKey(ConsoleText.pictureStoppedTitle(xbox: model.isXbox,
+                                                                    seconds: max(1, Int(ticker.now.timeIntervalSince(last)))))
             }
             return "Picture Stopped"
         case .readingStuck, .readingFailed: return "macOS can't read the text on the screen."
@@ -91,7 +91,7 @@ struct ProblemCard: View {
     private var message: String {
         switch problem {
         case .pictureStopped:
-            return String(localized: "The connection may have weakened. CouchSubs is trying to reconnect; if it doesn't, check that you're on the same Wi-Fi network as the PS5 and using 5 GHz.")
+            return ConsoleText.pictureStoppedMessage(xbox: model.isXbox)
                 + "\n\n" + model.ps5StatusText
         case .readingStuck:
             return String(localized: "Text reading got stuck. It usually recovers within a minute or two: macOS prepares its text model after the first launch or an update. Don't quit while waiting. If it doesn't recover, restart CouchSubs.")
@@ -111,7 +111,10 @@ struct ProblemCard: View {
                 + " " + String(localized: "CouchSubs reads the English subtitles on screen, not the audio. Turn on the game's own subtitles.")
         case .tvNotConnected:
             let open = model.tv.map { String(localized: String.LocalizationValue(TVOpenText.openOnTV($0.brand))) } ?? ""
-            let reason = TVOpenText.reason(model.tvOpenProblem).map { String(localized: String.LocalizationValue($0)) }
+            // Samsung'da Host PC IP bu Mac'in şimdiki adresi değilse genel neden yerine iki adres ve sabit IP önerisi.
+            let drift = model.tvOpenProblem == nil ? nil : model.hostPcDrift
+            let reason = drift.map { String(format: String(localized: String.LocalizationValue(TVOpenText.hostPcChangedReason)), $0.device, $0.hostPcIp) }
+                ?? TVOpenText.reason(model.tvOpenProblem).map { String(localized: String.LocalizationValue($0)) }
             return [open, reason].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n").replacingOccurrences(of: "**", with: "")
         }
     }
@@ -129,9 +132,9 @@ struct ProblemCard: View {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension")!)
                 }
             }
-            FixRow(id: "engine", title: "Advanced", done: $done) { model.openSettings(.advanced) }
+            FixRow(id: "engine", title: "Translation Engine", done: $done) { model.openSettings(.translation) }
         case .areaEmpty:
-            FixRow(id: "draw", title: "Draw the Area Manually", primary: true, done: $done) { model.openSettings(.area) }
+            FixRow(id: "draw", title: "Draw the Area Manually", primary: true, done: $done) { model.openSettings(.reading) }
             FixRow(id: "auto", title: "Translate On-Screen Text Automatically",
                    state: model.settings.autoScreenText ? "On" : "Off", done: $done) { model.settings.autoScreenText.toggle() }
         case .tvNotConnected:
@@ -315,14 +318,14 @@ struct HomeNotices: View {
                                                     keychainFailure: String(localized: "The API key could not be saved to the Mac keychain."),
                                                     freeTranslation: Translator.isAvailable)) { EmptyView() }
         case .autoScreenText:
-            NoticeCard(text: String(localized: "Automatic on-screen text translation was turned off; you can turn it on in Settings › Advanced › On-screen text.")) { EmptyView() }
+            NoticeCard(text: String(localized: "Automatic on-screen text translation was turned off; you can turn it on in Settings › Reading › On-Screen Text.")) { EmptyView() }
         case .gamePhone:
             NoticeCard(text: String(localized: "The phone translation is off. Turn it on?")) {
                 Button("Turn On") { model.enableGamePhone() }.buttonStyle(.dsPrimary)
                 Button("No") { model.dismissGamePhoneHint() }.buttonStyle(.dsSecondary)
             }
         case .usage:
-            NoticeCard(text: String(localized: "CouchSubs measures how the app is used without linking it to you; no subtitle text, picture or account data is sent. You can turn this off in Settings › Game packs › Usage data.")) { EmptyView() }
+            NoticeCard(text: String(localized: "CouchSubs measures how the app is used without linking it to you; no subtitle text, picture or account data is sent. You can turn this off in Settings › App › Privacy.")) { EmptyView() }
         case .setup:
             NoticeCard(text: setupText) {
                 DemoModeButton(kind: .secondary)
@@ -332,7 +335,7 @@ struct HomeNotices: View {
 
     private var setupText: String {
         if model.remotePlayMissing {
-            return String(localized: "The Remote Play app isn't installed on this Mac. Download it in Settings › Picture source.")
+            return String(localized: "The Remote Play app isn't installed on this Mac. Download it in Settings › Devices › Picture Source.")
         }
         return model.ps5StatusText
     }

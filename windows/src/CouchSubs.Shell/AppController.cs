@@ -488,6 +488,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             ClearFirewallPrompt();
             // Sihirbaz bitince ana ekran TV'siz de açılsın.
             if (value == OnboardingStep.Done) store.Save(StoreKeys.SetupComplete, true);
+            // Kurulumu yeni bitiren kullanıcı Ayarlar'ı zaten yeni düzende tanır: "Ayarlar yenilendi" notu yalnız eski
+            // kullanıcılara (güncellemeden sonraki ilk açılışta) bir kez görünür.
+            if (value == OnboardingStep.Done && !settings.SettingsLayoutNoticeSeen) Settings = settings with { SettingsLayoutNoticeSeen = true };
             services.Usage?.Record(UsageStats.Event.Screen(ScreenName(value)));
             if (value == OnboardingStep.Done && !demoMode)
                 services.Usage?.Record(UsageStats.Event.OnboardingDone(UsageTarget, UsageConsole));
@@ -498,7 +501,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public GameConsoleKind ConsoleKind => consoleKind;
     public bool ConsoleKindLocked => consoleKindLocked;
     public bool IsXbox => consoleKind == GameConsoleKind.Xbox;
-    public string ConsoleTitle => demoMode ? text["Demo mode"] : ReadsCaptureWindow ? text["Selected window"] : IsXbox ? "Xbox" : "PS5";
+    public string ConsoleTitle => demoMode ? text["Demo mode"] : ReadsCaptureWindow ? text["Selected window"] : IsXbox ? "Xbox" : ConsoleNames.Title(PsKind);
+    /// <summary>Kayıtlı PlayStation'ın türü (kayıt yoksa PS5): durum metinleri ve TV notu onun adıyla yazılır (#1648).</summary>
+    private CouchSubs.RemotePlay.ConsoleKind PsKind => console?.Kind ?? CouchSubs.RemotePlay.ConsoleKind.PS5;
     /// <summary>
     /// Xbox seçili ve görüntü seçilen OBS/oyun penceresinden okunuyor (#853): oyun Xbox uygulamasında, play.xbox.com'da ya
     /// da capture card ile OBS'te oynanır; CouchSubs Xbox'a bağlanmaz (Xbox aynı anda tek bağlantıya izin verir), Microsoft
@@ -720,8 +725,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         : ReadsCaptureWindow ? CaptureWindowStatusText(sessionState, isRunning, text, settings.CaptureWindow)
         : IsXbox ? XboxStatusText()
         : ReadsRemotePlayWindow ? WindowStatusText(sessionState, isRunning, text, installed: !RemotePlayMissing)
-                : StatusText(sessionState, isRunning, text, console is null ? null : string.IsNullOrEmpty(console.Name) ? "PS5" : console.Name,
-                    connectingHint);
+                : ConsoleNames.Named(PsKind, StatusText(sessionState, isRunning, text,
+                    console is null ? null : string.IsNullOrEmpty(console.Name) ? ConsoleNames.Title(PsKind) : console.Name, connectingHint));
 
     /// <summary>"Bağlanıyor…"un başladığı an ve 30 sn geçince söylenen nedeni (<see cref="ConnectingHint"/>; Mac, iPhone ve
     /// Android ile aynı). Ana ekranın birkaç saniyede bir çağırdığı <see cref="CheckConnectionsAsync"/> ve durum değişince
@@ -765,7 +770,10 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public bool ShowTvOpenHint => isRunning && !demoMode && ShowsOnTv && HasTv && tvClients == 0;
     public string TvOpenHintText => tv is { } target ? text[TvOpenText.OpenOnTv(target.Brand)] : "";
     /// <summary>Bekçinin son açma denemesi neden olmadı; bilinmiyorsa ya da açıldıysa boş.</summary>
-    public string TvOpenReasonText => TvOpenText.Reason(tvOpenProblem) is { } key ? text[key] : "";
+    /// Samsung'da Host PC IP bu bilgisayarın şimdiki adresi değilse genel neden yerine iki adres ve sabit IP önerisi.
+    public string TvOpenReasonText => tvOpenProblem is not null && hostPcDrift is { } drift
+        ? text.Format(TvOpenText.HostPcChangedReason, drift.Device, drift.HostPcIp)
+        : TvOpenText.Reason(tvOpenProblem) is { } key ? text[key] : "";
     public bool HasTvOpenReason => tvOpenProblem is not null;
     private TvOpenProblem? tvOpenProblem;
     private TvOpenProblem? OpenProblem
@@ -774,14 +782,44 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         set => Set(ref tvOpenProblem, value, [nameof(TvOpenReasonText), nameof(HasTvOpenReason)]);
     }
 
-    private void OpenResult(TvOpenProblem? problem, TvBrand brand) =>
+    /// <summary>Samsung'da açma olmayınca TV'deki Host PC IP ile bu bilgisayarın adresi (bkz. <see cref="SamsungHostPcDrift"/>).</summary>
+    private SamsungHostPcDrift? hostPcDrift;
+    /// <summary>Host PC IP'nin hangi bekçi için sorulduğu (bekçi başına bir kez).</summary>
+    private IKeeper? hostPcDriftKeeper;
+
+    private void OpenResult(TvOpenProblem? problem, TvBrand brand)
+    {
         OpenProblem = isRunning && tvClients == 0
             ? TvOpenText.Shown(problem, brand, !string.IsNullOrEmpty(store.Load<string>(StoreKeys.TvKey))) : null;
+        if (OpenProblem is not null && brand == TvBrand.Samsung) _ = CheckHostPcDriftAsync();
+    }
+
+    /// <summary>
+    /// Samsung'da TV uygulaması açılmadıysa TV'deki Host PC IP bu bilgisayarın şimdiki adresi mi; bekçi başına bir kez
+    /// sorulur (Mac, iPhone ve Android ile aynı).
+    /// </summary>
+    private async Task CheckHostPcDriftAsync()
+    {
+        if (tv is not { Brand: TvBrand.Samsung } target || keeper is null || ReferenceEquals(hostPcDriftKeeper, keeper)) return;
+        var asked = keeper;
+        hostPcDriftKeeper = asked;
+        hostPcDrift = null;
+        var check = await services.CheckSamsungAsync(target.Host);
+        post(() =>
+        {
+            if (!ReferenceEquals(keeper, asked)) return;
+            hostPcDrift = SamsungHostPcDrift.Detect(check.Info, check.ComputerAddress);
+            if (hostPcDrift is { } drift) SubtitleLog.Write(drift.LogLine);
+            Changed(nameof(TvOpenReasonText));
+        });
+    }
 
     /// <summary>Ana ekrandaki "Otomatik açmayı dene": bekçi TV uygulamasını beklemeden yeniden açmaya çalışır.</summary>
     public void RetryTvOpen()
     {
         OpenProblem = null;
+        hostPcDrift = null;
+        hostPcDriftKeeper = null;
         if (!isRunning) return;
         if (keeper is null) StartKeeper();
         else keeper.Reconnect();
@@ -874,7 +912,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     /// </summary>
     public bool ShowsSubtitleOffTip { get => showsSubtitleOffTip; private set => Set(ref showsSubtitleOffTip, value); }
     /// <summary>
-    /// Otomatik ekran yazısı göçle kapatıldı (beta.63'te açıktı): bu oturumda bir kez "kapatıldı; Ayarlar › Gelişmiş › Ekran yazıları'ndan açabilirsiniz"
+    /// Otomatik ekran yazısı göçle kapatıldı (beta.63'te açıktı): bu oturumda bir kez "kapatıldı; Ayarlar › Okuma › Ekran Yazıları'ndan açabilirsiniz"
     /// bilgisi görünür. Kullanıcı ayarı değiştirince kalkar.
     /// </summary>
     public bool ShowsAutoScreenTextNotice { get => showsAutoScreenTextNotice; private set => Set(ref showsAutoScreenTextNotice, value); }
@@ -913,6 +951,38 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public bool OcrMissing { get => ocrMissing; private set => Set(ref ocrMissing, value); }
     /// <summary>Canlı altyazı çevirisi duraklatıldı (Num 0); ek bölge ve serbest alan çevirileri çalışmaya devam eder.</summary>
     public bool SubtitlesPaused { get => subtitlesPaused; private set => Set(ref subtitlesPaused, value); }
+
+    // "Ekranı Karart" (#1584)
+    private readonly ScreenDimmer dimmer = new();
+    private bool screenDimmed;
+    /// <summary>
+    /// CouchSubs'ın bulunduğu ekranı siyah pencere örtüyor (ScreenDimWindow; altyazı penceresi onun üstünde kalır). Çeviri,
+    /// TV'ye gönderim ve ses aynen sürer; bilgisayarın uyuması çeviri sürerken zaten engellenir, donanım parlaklığı değişmez.
+    /// </summary>
+    public bool ScreenDimmed { get => screenDimmed; private set => Set(ref screenDimmed, value); }
+    /// <summary>"Tıklayınca ya da bir tuşa basınca açılır" yazısının bu karartmadaki yeri (ekranın payı).</summary>
+    public ScreenDimmer.HintSpot DimHintSpot => dimmer.Spot;
+
+    /// <summary>"Ekranı Karart" düğmesi (yalnız çeviri sürerken).</summary>
+    public void DimScreen()
+    {
+        if (dimmer.Dim(brightness: null, translating: isRunning)) ApplyDim(automatic: false);
+    }
+
+    /// <summary>Ekran açılır: tıklama ya da tuş, çeviri durdu.</summary>
+    public void WakeScreen(ScreenDimmer.WakeReason reason)
+    {
+        var wake = dimmer.WakeUp(reason);
+        if (wake is null) return;
+        ScreenDimmed = false;
+        SubtitleLog.Write(wake.LogLine);
+    }
+
+    private void ApplyDim(bool automatic)
+    {
+        ScreenDimmed = true;
+        SubtitleLog.Write(ScreenDimmer.DimmedLine(automatic));
+    }
     public Frame? LastFrame { get => lastFrame; private set => Set(ref lastFrame, value); }
     /// <summary>Son karenin geldiği an (ana ekrandaki "Görüntü Durdu" ve kare hızı için; bildirilmez, okunur).</summary>
     public DateTime? LastFrameAt { get; private set; }
@@ -992,17 +1062,21 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                                      || old.GeminiModel != value.GeminiModel || old.GeminiPaidTier != value.GeminiPaidTier
                                      || old.OpenAiModel != value.OpenAiModel
                                      || old.ClaudeModel != value.ClaudeModel
+                                     || old.DeepSeekModel != value.DeepSeekModel
                                      || old.LocalAiBaseUrl != value.LocalAiBaseUrl || old.LocalAiModel != value.LocalAiModel
                                      || old.AiInstruction != value.AiInstruction
                                      || old.TranslationDevice != value.TranslationDevice
                                      || old.CpuTranslationThreads != value.CpuTranslationThreads;
             if (translationChanged && !isRunning) RefreshTranslatorStatus();
+            // "Yalnızca Oyun Paketi" değişti: hat yeniden kurulur (Mac ile aynı).
+            var packOnlyChanged = old.UsesPackOnlySubtitles() != value.UsesPackOnlySubtitles();
             if (isRunning && (old.SourceLanguage != value.SourceLanguage || old.TargetLanguage != value.TargetLanguage
-                              || translationChanged || old.FastSubtitleDetection != value.FastSubtitleDetection
+                              || translationChanged || packOnlyChanged || old.FastSubtitleDetection != value.FastSubtitleDetection
                               || old.OcrEngine != value.OcrEngine))
             {
                 RefreshTranslatorStatus();
                 MakePipeline();
+                if (packOnlyChanged) SubtitleLog.Write($"yalnızca oyun paketi: {(value.UsesPackOnlySubtitles() ? "açık" : "kapalı")}");
             }
         }
     }
@@ -1108,8 +1182,10 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     public Task<IReadOnlyList<ConsoleInfo>> DiscoverConsolesAsync() => services.DiscoverConsolesAsync();
 
-    /// <summary>PS5'e kayıt olur. Her başarısızlık <see cref="AppException"/> ile anlatılır; sessiz dönüş yok.</summary>
-    public async Task RegisterAsync(string host, string pin)
+    /// <summary>PS5'e (ya da PS4'e) kayıt olur. Her başarısızlık <see cref="AppException"/> ile anlatılır; sessiz dönüş yok.
+    /// <paramref name="target"/>: aramada bulunan ya da elle seçilen tür (<see cref="ConsoleTarget"/>); null ("Otomatik") ise adres
+    /// sorulur, yanıt yoksa PS5 ve PS4 ikisi de denenir ve hata iletisi konsolu türsüz anar (#1672).</summary>
+    public async Task RegisterAsync(string host, string pin, int? target = null)
     {
         host = host.Trim();
         if (host.Length == 0) throw Error(AppError.MissingConsole);
@@ -1118,7 +1194,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         RegisteredConsole registered;
         try
         {
-            registered = await services.RegisterAsync(host, accountId, value);
+            registered = await services.RegisterAsync(host, accountId, value, target);
         }
         catch (RegistrationException error)
         {
@@ -1205,8 +1281,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             RegistrationFailure.NoFreePort => AppError.NoFreePort,
             _ => AppError.RegistrationFailed,
         };
-        var message = AppException.Describe(kind, text);
-        return new AppException(kind, WithLogHint(string.IsNullOrEmpty(error.Detail) ? message : $"{message} ({error.Detail})"));
+        // PS5 metni PS4'te PS4'ün adıyla, tür bilinmiyorken "konsol" diye (#1672).
+        var message = ConsoleNames.Label(error.Console, AppException.Describe(kind, text));
+        return new AppException(kind, WithLogHint(string.IsNullOrEmpty(error.Detail) ? message : $"{message} ({error.Detail})"), error.Console);
     }
 
     /// <summary>PSN girişinin hatası: Sony'nin bildirdiği hata ya da HTTP kodu iletiye eklenir.</summary>
@@ -1562,12 +1639,56 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private static bool IsInstallStep(string? step) =>
         step is "signin" or "certificate" or "signing" or "installing" or "uninstalling";
 
+    /// <summary>Kablosuz hata ayıklamayla kurulum isteği (formdan; bir kerelik). Bkz. <see cref="InstallAndroidTvWirelessAsync"/>.</summary>
+    private AndroidWireless? androidWireless;
+
+    /// <summary>
+    /// Android 11+ "Kablosuz hata ayıklama" ile kurulum (#1433): TV'de yazan IP adresi ve port, ilk kurulumda eşleme
+    /// penceresinin adresi ve 6 haneli kod (daha önce eşlenen TV'de kod boş bırakılır). Formdaki değerler geçersizse kurulum
+    /// başlamaz, gösterilecek metnin anahtarı döner. Adreste port yoksa ağda aranır; bulunamazsa kod varsa yalnız eşlenir ve
+    /// port istenir (AndroidWireless.ResolvePortAsync). Mac'teki installAndroidTVWireless ve telefonlardaki kurulum ekranıyla aynı.
+    /// </summary>
+    public async Task<string?> InstallAndroidTvWirelessAsync(string address, string pairAddress, string code)
+    {
+        var (parsed, problem) = AndroidWireless.Parse(address, pairAddress, code);
+        if (parsed is null) return problem;
+        if (tv is not { Brand: TvBrand.AndroidTv }) return null;
+        AndroidWireless? request;
+        try
+        {
+            (request, problem) = await AndroidWireless.ResolvePortAsync(parsed, async host =>
+            {
+                var found = await services.FindAndroidWirelessPortAsync(host);
+                services.WriteTvInstallLog($"TV kurulumu (Android TV): formda port yok; ağda (mDNS) {(found is { } port ? $"bulundu: {host}:{port}" : "bulunamadı")}");
+                return found;
+            }, pairing => services.PairAndroidTvAsync(pairing.Host, pairing.PairPort!.Value, pairing.Code!));
+        }
+        catch (Exception error)
+        {
+            services.WriteTvInstallLog($"TV kurulumu (Android TV): eşleme olmadı: {error.Message}");
+            return TvAppMessages.PairingFailedMessage;
+        }
+        if (request is null) return problem;
+        services.WriteTvInstallLog($"TV kurulumu (Android TV): kablosuz hata ayıklama, {request.Host}:{request.Port}"
+            + (request.Pairs ? $", eşleme portu {request.PairPort}" : ", eşleme kodu yok (daha önce eşlendi)"));
+        // Süren bir denetim (3 sn'de bir yenileme) varsa bitmesi beklenir; istek bir sonraki denetimde kullanılır.
+        if (refreshingTvApp && tvAppRefreshDone is { } running) await running.Task;
+        androidWireless = request;
+        TvApp = new TvAppState(TvAppKind.Working);
+        await RefreshTvAppAsync();
+        return null;
+    }
+
     /// <summary>Android TV: ağda ADB'si açık TV'yi bulur, uygulamayı kurar ve açar.</summary>
     private async Task RefreshAndroidAppAsync(LgTv target)
     {
         if (services.BundledApp(TvBrand.AndroidTv) is not { } bundled) return;
         var host = target.Host;
-        if (host.Length == 0 || !await services.IsAndroidDebugOnAsync(host))
+        // Kablosuz hata ayıklama formu: adres ve port kullanıcıdan; ağ taranmaz, 5555'e bakılmaz.
+        var wireless = androidWireless;
+        androidWireless = null;
+        if (wireless is not null) host = wireless.Host;
+        else if (host.Length == 0 || !await services.IsAndroidDebugOnAsync(host))
         {
             // Bu bilgisayarın kurduğu sürüm kayıtlıysa ve TV'de hata ayıklama kapalıysa yapılacak bir şey yok. Ama kayda
             // ancak TV'nin adresi biliniyorsa ya da TV uygulaması şu an bağlıysa güvenilir: TV sihirbazda yeniden seçilince
@@ -1607,7 +1728,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             // Linux'ta COUCHSUBS_SERVER_PORT) TV uygulaması onu bulur (#617). Eşleştirme yine TV'deki kodla yapılır.
             try { await StartServerAsync(); } catch (SocketException) { }
             var launch = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> { ["server"] = ServerAddress(target with { Host = host }) });
-            var version = await services.InstallAndroidAppAsync(host, bundled, open, launch, replaceForeignApp, e => post(() => InstallEvent(e)));
+            var version = await services.InstallAndroidAppAsync(host, bundled, open, launch, replaceForeignApp, wireless, e => post(() => InstallEvent(e)));
             // TV'nin adresi bundan sonra sürüm denetimi için kullanılır.
             var located = target with { Host = host };
             var addressChanged = tv?.Host != located.Host;
@@ -2394,7 +2515,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (lastFrame is not { } frame)
         {
             // Çeviri sürüyor ama PS5'ten henüz görüntü gelmedi: tuş sessizce yok sayılmasın.
-            if (!refresh) server.SendSubtitle(text["Couldn't capture the screen: no picture from the PS5 yet."], 4000);
+            if (!refresh) server.SendSubtitle(ConsoleText.ScreenNoPicture(text, IsXbox), 4000);
             return ScreenOutcome.NotRunning;
         }
         if (screenWork is { } running)
@@ -2686,8 +2807,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             if (settings.Dubbing.Enabled && DubbingInstalled) MakeDubber()?.Prepare();
             SubtitleLog.Write($"oturum başladı: {settings.SourceLanguage}→{settings.TargetLanguage}, "
                 + $"motor: {(OnlineTranslationActive ? settings.OnlineEngine.ToString() : "ücretsiz")}, seçilen motor: {settings.Engine}, paketler: {(settings.GamePacks ? "açık" : "kapalı")}, "
+                + $"yalnızca oyun paketi: {(!demoMode && settings.UsesPackOnlySubtitles() ? "açık" : "kapalı")}, "
                 + $"görüntü: {(demoMode ? "deneme modu" : readsCapture ? IsXbox ? "seçilen pencere (Xbox, bağlanılmaz)" : "seçilen pencere" : IsXbox ? "Xbox" : readsWindow ? "Remote Play penceresi" : "PS5")}"
-                + $", {SessionSummary.ScreenText(settings)}");
+                + $", {SessionSummary.ScreenText(settings)}, {SessionSummary.ScreenTextKinds(settings)}");
 
             IStreamSession stream;
             if (demoMode)
@@ -2978,6 +3100,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         StopDubber();
         if (isRunning) sleep.End();
         IsRunning = false;
+        WakeScreen(ScreenDimmer.WakeReason.TranslationStopped);
         SetTvReconnecting(false);
         SessionState = SessionState.Disconnected(DisconnectKind.Stopped);
         reconnectOffer.Reset();
@@ -3148,7 +3271,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     public static string CaptureWindowStatusText(SessionState state, bool running, Localizer text, WindowCaptureTarget? target)
     {
         if (target is not { ProcessName.Length: > 0, Title.Length: > 0 })
-            return text["Choose an OBS or game window in Settings › Picture source."];
+            return text["Choose an OBS or game window in Settings › Devices › Picture Source."];
         if (state.Phase == SessionPhase.Streaming) return text["Reading the selected window"];
         if (!running) return text.Format("Ready to read %@ when translation starts.", target.Title);
         return state.Reason?.Detail is { Length: > 0 } detail
@@ -3160,7 +3283,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     {
         const string waiting = "Waiting for the Remote Play window. Open PS Remote Play or chiaki-ng on this PC.";
         if (state.Phase != SessionPhase.Streaming && !installed)
-            return text["The Remote Play app isn't installed on this PC. Download it in Settings › Picture source."];
+            return text["The Remote Play app isn't installed on this PC. Download it in Settings › Devices › Picture Source."];
         switch (state.Phase)
         {
             case SessionPhase.Streaming: return text["Reading the Remote Play window"];
@@ -3207,6 +3330,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             // PS5 yeniden bağlanmadan sonra da kapattı: durulur (eskiden sınırsız deneniyor, oyun bölünüyordu; GitHub #353).
             DisconnectKind.ConsoleClosedRepeatedly => text["The PS5 ended Remote Play. While playing, choose your own main account on the PS5; don't play with the second account CouchSubs uses."],
             DisconnectKind.ReconnectGaveUp => text["The connection to the PS5 kept dropping, so reconnecting stopped. Make sure the PS5 is on and on the same network, then press Reconnect."],
+            // Hızlı denemeler tutmadı; PS5 ağa dönene kadar seyrek denenir (GitHub #1590, #1592; eskiden ~1 dk sonra durulurdu).
+            DisconnectKind.Unreachable => text["Can't reach the PS5. It will reconnect on its own when the PS5 is back on the network."],
             DisconnectKind.ConsoleRemotePlayCrashed => text["Remote Play on the PS5 has crashed. Turn the PS5 off completely (not rest mode) and back on, then connect again."],
             DisconnectKind.Other when !string.IsNullOrEmpty(detail) => text.Format("Reconnecting… (%@)", detail),
             _ => text["Reconnecting…"],
@@ -3536,7 +3661,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             {
                 try { await Task.Delay(TimeSpan.FromSeconds(15), token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
-                if (gameSense.ShouldLogPhoneIdle(DateTime.UtcNow - started, settings.ReadsGamePhone)) SubtitleLog.Write(GameSense.PhoneIdleLog);
+                if (gameSense.ShouldLogPhoneIdle(DateTime.UtcNow - started, settings.ReadsGamePhone)) SubtitleLog.Write(gameSense.PhoneIdleLine);
                 if (!gameSense.ShouldAsk(DateTime.UtcNow - started, settings.AskGame && settings.SharePool)) continue;
                 gameSense.MarkAsked();
                 post(() => { if (!token.IsCancellationRequested) AskingGame = true; });
@@ -3826,6 +3951,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         var sender = new MenuPausedSender(server, () => Volatile.Read(ref screenText)?.InMenu == true, SubtitleLog.Write);
         var built = new SubtitlePipeline(reader, MakeTranslator(), sender, scheduler)
         {
+            // "Yalnızca Oyun Paketi" (#1431): deneme modunda kapalı (Mac ile aynı).
+            PackOnly = !demoMode && settings.UsesPackOnlySubtitles(),
             ShowSpeakerNames = settings.ShowSpeakerNames,
             SkipsTurkish = settings.TargetLanguage == "tr",
             DropsScreenText = () => !demoMode && ScreenText.IsGta(gameSense.Current?.Name),
@@ -3860,7 +3987,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             var hit = services.GamePacks?.TakeDistinctiveHit();
             if (origin != LineOrigin.Pack) hit = IdentifyFromPacks(source);
             var recognised = gameSense.NoteLine(hit?.Id, hit?.Title);
-            if (recognised && gameSense.Current?.Name is { } recognisedName) SubtitleLog.Write(GameSense.RecognizedLog(recognisedName));
+            // Oyun tanındı, başka oyuna geçildi ya da bırakıldı (#1576): günlükte "oyun değişti: X → Y (neden)".
+            if (recognised && gameSense.ChangeLine is { } changeLine) SubtitleLog.Write(changeLine);
             var pack = origin == LineOrigin.Pack ? services.GamePacks?.SearchScope : null;
             post(() =>
             {
@@ -4100,6 +4228,14 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             regionWatcher.TranslatesUiCommands = settings.SourceLanguage == "en" && settings.TargetLanguage == "tr";
             regionWatcher.EnglishPhoneMessages = settings.SourceLanguage == "en";
             regionWatcher.Game = () => gameSense.Current?.Name;
+            // Konsolun ana ekranı görülünce paketten tanınan oyun bırakılır (#1576: GTA 6'dan Lies of P'ye geçilince GTA 6'nın
+            // alanları ve telefon araması sürüyordu). Mac, iPhone ve Android aynı.
+            regionWatcher.TextRead = text =>
+            {
+                if (demoMode || !gameSense.NoteScreenText(text)) return;
+                if (gameSense.ChangeLine is { } line) SubtitleLog.Write(line);
+                post(PublishGame);
+            };
             // Ayarlar'daki ekran yazısı türleri (telefon, görev, yardım/eylemler, menüler, diğer).
             regionWatcher.Allows = kind => Volatile.Read(ref settings).ScreenTextAllows(kind);
             // "GTA 6 Telefon Mesajları: Yanda Panel / Balonların Üstünde"; panelin yazısı altyazı boyutuyla (Mac ile aynı).
@@ -4519,7 +4655,13 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (sessionIsConsole && !IsXbox && state.Reason?.Kind is DisconnectKind.InUse or DisconnectKind.ConsoleClosed or DisconnectKind.ConsoleClosedRepeatedly
             && state.Reason?.Kind != SessionState.Reason?.Kind)
             NoteRunningRemotePlay(state.Reason!.Kind.ToString());
+        var wasUnreachable = SessionState.Reason?.Kind == DisconnectKind.Unreachable;
+        var wasStreaming = SessionState.Phase == SessionPhase.Streaming;
         SessionState = state;
+        // "Çeviri Başlayınca Ekranı Karart" (#1584): görüntü ilk geldiğinde (oturumda bir kez) ekran kendiliğinden kararır.
+        if (state.Phase == SessionPhase.Streaming && !wasStreaming && isRunning
+            && dimmer.StreamingStarted(Settings.DimScreenOnStart, brightness: null))
+            ApplyDim(automatic: true);
         reconnectOffer.Update(live: state.Phase == SessionPhase.Streaming, Clock());
         UpdateReconnectOffer();
         // Bağlantı kopunca görüntü süresi baştan sayılır.
@@ -4541,7 +4683,13 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             server.Clear();
             dubber?.Stop();
         }
+        // PS5'e uzun süre ulaşılamıyor: TV'de de kısa not (bu duruma girerken bir kez; Mac, iPhone, Android ile aynı).
+        if (state.Reason?.Kind == DisconnectKind.Unreachable && !wasUnreachable)
+            server.SendSubtitle(ConsoleNames.Named(PsKind, text["Can't reach the PS5. It will reconnect on its own when the PS5 is back on the network."]), UnreachableNoteMs);
     }
+
+    /// <summary>PS5'e ulaşılamıyor notunun TV'de kalma süresi.</summary>
+    internal const int UnreachableNoteMs = 8000;
 
     /// <summary>
     /// Kare iş parçacığında çağrılır. async void olduğu için buradan hiçbir hata kaçmamalı: kaçan hata eşzamanlama

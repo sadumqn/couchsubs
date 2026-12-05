@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+using System.Text.Json;
 using CouchSubs.Core;
 using Xunit;
 
@@ -223,7 +224,79 @@ public class GameSenseTests
         sense.StartSession();
         sense.Choose("GTA 6");
         Assert.False(sense.ShouldLogPhoneIdle(TimeSpan.FromSeconds(130), readsPhone: true));
-        Assert.StartsWith("telefon aranmıyor: oynanan oyun bilinmiyor", GameSense.PhoneIdleLog);
+        Assert.StartsWith(GameSense.PhoneIdlePrefix, sense.PhoneIdleLine);
+    }
+
+    /// <summary>
+    /// #1443 beta-109 günlüğü (paketler kapalı, PS5 oyunu bildirmedi): dört dakikada altyazı hattından 11 satır geçti, yalnız
+    /// üçü ("Locals: Why you trippin'?…", iki kez "That's so sweet. / Thank you!") yalnız GTA 6 paketindeydi; tanımaya beş
+    /// gerekir. Tanı satırı bunu yazar; tanıma vazgeçmez, sonra gelen satırlarla oyun tanınır (Mac, iPhone, Android ile aynı).
+    /// </summary>
+    [Fact]
+    public void PhoneIdleLineCountsVotesAndRecognitionKeepsTryingAfterwards()
+    {
+        var sense = new GameSense();
+        sense.StartSession();
+        Assert.Equal("telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi; okunan satır: 0, hiçbiri tek bir oyun paketinde değil; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin", sense.PhoneIdleLine);
+        // Extra, menü satırları, Update, Active (birkaç pakette ortak), bozuk okuma: oy yok.
+        for (var i = 0; i < 7; i++) Assert.False(sense.NoteLine(null, null));
+        Assert.False(sense.NoteLine("gta-6", "Grand Theft Auto VI")); // Locals: Why you trippin'?
+        Assert.False(sense.NoteLine(null, null)); // Yo Dimez performing at
+        Assert.False(sense.NoteLine("gta-6", "Grand Theft Auto VI")); // That's so sweet. / Thank you!
+        Assert.False(sense.NoteLine("gta-6", "Grand Theft Auto VI"));
+        Assert.True(sense.ShouldLogPhoneIdle(TimeSpan.FromSeconds(130), readsPhone: true));
+        Assert.Equal("telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi; okunan satır: 11, yalnız Grand Theft Auto VI paketinde olan: 3, tanımak için son 20 satırda 5 gerekir; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin", sense.PhoneIdleLine);
+        Assert.Null(sense.Current);
+        // Tanı satırından sonra gelen satırlar da sayılır: iki GTA 6 satırı daha gelince oyun tanınır.
+        Assert.False(sense.NoteLine("gta-6", "Grand Theft Auto VI"));
+        Assert.True(sense.NoteLine("gta-6", "Grand Theft Auto VI"));
+        Assert.Equal(GameSense.GameSource.Pack, sense.Source);
+        Assert.Equal("gta 6", GameName.Key(sense.Current?.Name));
+    }
+
+    /// <summary>
+    /// #1576 (Windows beta.116 günlüğü): GTA 6'dan PS5 ana ekranına dönüp Lies of P'ye geçilince paketten tanınan GTA 6 kalıyor,
+    /// GTA 6'nın alanları ve telefon araması Lies of P'de de çalışıyordu. Ortak deneme dosyası game-change.json (Mac
+    /// GameSenseTests.swift ve Android GameSenseTest.kt aynı dosyayı okur): ana ekran okumaları, günlükteki dizi, 60 sn kuralı,
+    /// başka oyuna geçiş ve elle seçimin değişmemesi.
+    /// </summary>
+    [Fact]
+    public void GameChangesFollowTheConsoleHomeAndOtherGamesLines()
+    {
+        var vectors = JsonDocument.Parse(File.ReadAllText(PackFixtures.Path("game-change.json"))).RootElement;
+        foreach (var home in vectors.GetProperty("homes").EnumerateArray()) Assert.True(GameSense.IsConsoleHome(home.GetString()), home.GetString());
+        foreach (var other in vectors.GetProperty("notHomes").EnumerateArray()) Assert.False(GameSense.IsConsoleHome(other.GetString()), other.GetString());
+        foreach (var scenario in vectors.GetProperty("scenarios").EnumerateArray())
+        {
+            var name = scenario.GetProperty("name").GetString();
+            var sense = new GameSense();
+            sense.StartSession();
+            var step = 0;
+            foreach (var item in scenario.GetProperty("steps").EnumerateArray())
+            {
+                step++;
+                var at = item.TryGetProperty("at", out var time) ? time.GetInt64() : 0;
+                bool changed;
+                if (item.TryGetProperty("choose", out var choose))
+                {
+                    sense.Choose(choose.GetString());
+                    changed = false;
+                }
+                else if (item.TryGetProperty("screen", out var screen)) changed = sense.NoteScreenText(screen.GetString());
+                else
+                {
+                    var line = item.GetProperty("line");
+                    changed = line.ValueKind == JsonValueKind.Null
+                        ? sense.NoteLine(null, null, at)
+                        : sense.NoteLine(line[0].GetString(), line[1].GetString(), at);
+                }
+                var where = $"{name} / adım {step}";
+                Assert.True(item.GetProperty("changed").GetBoolean() == changed, where);
+                var game = item.GetProperty("game");
+                Assert.True((game.ValueKind == JsonValueKind.Null ? null : game.GetString()) == sense.Current?.Name, $"{where}: {sense.Current?.Name}");
+                if (item.TryGetProperty("log", out var log)) Assert.Equal(log.GetString(), sense.ChangeLine);
+            }
+        }
     }
 }
 

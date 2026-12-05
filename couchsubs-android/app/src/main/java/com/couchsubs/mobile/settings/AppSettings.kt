@@ -10,11 +10,17 @@ import com.couchsubs.mobile.core.AreaProfile
 import com.couchsubs.mobile.core.AreaProfiles
 import com.couchsubs.mobile.core.AreaSet
 import com.couchsubs.mobile.core.AreaStore
+import com.couchsubs.mobile.core.ChoiceFields
+import com.couchsubs.mobile.core.GamePacksChoice
+import com.couchsubs.mobile.core.GamePhoneChoice
+import com.couchsubs.mobile.core.ScreenTextChoice
+import com.couchsubs.mobile.core.SettingsChoices
 import com.couchsubs.mobile.core.SubtitlePipeline
 import com.couchsubs.mobile.core.SubtitlePlacement
 import com.couchsubs.mobile.core.toJson
 import com.couchsubs.mobile.core.SubtitleStyle
 import com.couchsubs.mobile.core.SubtitleTextColor
+import com.couchsubs.mobile.core.TranslationPace
 import com.couchsubs.mobile.remoteplay.LoginPasscode
 import com.couchsubs.mobile.remoteplay.RegisteredConsole
 import com.couchsubs.mobile.translation.AiProvider
@@ -44,11 +50,14 @@ enum class SubtitleTarget {
 
     val showsOnTv: Boolean get() = this == TV || this == BOTH
     val showsOnPhone: Boolean get() = this == PHONE || this == BOTH
+
+    /** Yer (üstünde/altında/sabit) ve zemin alanı yalnız TV'de ve OBS katmanında işler; bu telefonun ekranı onları kullanmaz. */
+    val usesPlacement: Boolean get() = showsOnTv || this == OBS
 }
 
 /** Çeviri motoru: ücretsiz cihaz üstü (ML Kit) ya da kullanıcının anahtarıyla çevrimiçi hizmet. */
 /** LOCAL: aynı ağdaki bilgisayarda Ollama / LM Studio (Mac ve Windows'taki "Yerel model"). */
-enum class EngineChoice { FREE, DEEPL, GEMINI, OPENAI, CLAUDE, LOCAL }
+enum class EngineChoice { FREE, DEEPL, GEMINI, OPENAI, CLAUDE, DEEPSEEK, LOCAL }
 
 /**
  * "Ekran yazılarını otomatik çevir" bir kerelik göçü (Windows AutoScreenTextMigration, Mac/iPhone
@@ -91,6 +100,22 @@ object GamePhoneMigration {
 object SessionLogSummary {
     fun of(autoScreenText: Boolean, readsGamePhone: Boolean): String =
         "otomatik ekran yazısı: ${if (autoScreenText) "açık" else "kapalı"}, telefon: ${if (readsGamePhone) "açık" else "kapalı"}"
+
+    /**
+     * Ekran yazısı türlerinin anahtarları ve "Menülerde Türkçeyi yanına yaz" (#1391: günlükte ayar görünmüyordu, aynı ekranda
+     * örtü ile yanın birlikte geçmesinin ayardan mı geldiği anlaşılamıyordu). "oturum başladı" satırının sonu ve paylaşılan
+     * günlüğün başlığı. Mac/iPhone (SubtitleLog.screenTextKinds) ve Windows (SessionSummary.ScreenTextKinds) aynı.
+     */
+    fun kinds(phone: Boolean, mission: Boolean, help: Boolean, menus: Boolean, other: Boolean, beside: Boolean): String {
+        fun on(value: Boolean) = if (value) "açık" else "kapalı"
+        return "ekran yazısı türleri: telefon ${on(phone)}, görev ${on(mission)}, yardım ${on(help)}, menü ${on(menus)}, " +
+            "diğer ${on(other)}, menülerde yanına yaz: ${on(beside)}"
+    }
+
+    /** Kayıtlı ayarlardan bütün ayar kısmı: [of] ve [kinds]. */
+    fun of(settings: AppSettings): String =
+        of(settings.autoScreenText, settings.readsGamePhone) + ", " + kinds(settings.screenTextPhone, settings.screenTextMission,
+            settings.screenTextHelp, settings.screenTextMenus, settings.screenTextOther, settings.screenTextBeside)
 }
 
 /**
@@ -183,7 +208,7 @@ class AppSettings(context: Context) : AreaStore {
 
     /**
      * Hizmetin seçili yapay zekâ modeli (ai-models.json'daki kimlik); kayıt yoksa ya da listede yoksa listenin ilki
-     * (varsayılan) kullanılır. Adlar Mac/iPhone UserSettings ile aynı: geminiModel, openAIModel, claudeModel.
+     * (varsayılan) kullanılır. Adlar Mac/iPhone UserSettings ile aynı: geminiModel, openAIModel, claudeModel, deepSeekModel.
      */
     fun aiModel(provider: AiProvider): String? = prefs.getString(modelKey(provider), null)
     fun setAiModel(provider: AiProvider, id: String) = prefs.edit().putString(modelKey(provider), id).apply()
@@ -200,6 +225,7 @@ class AppSettings(context: Context) : AreaStore {
         AiProvider.GEMINI -> "geminiModel"
         AiProvider.OPENAI -> "openAIModel"
         AiProvider.CLAUDE -> "claudeModel"
+        AiProvider.DEEPSEEK -> "deepSeekModel"
         AiProvider.LOCAL -> "localAIModel"
     }
 
@@ -223,6 +249,19 @@ class AppSettings(context: Context) : AreaStore {
     var packsEnabled: Boolean
         get() = prefs.getBoolean("packsEnabled", true)
         set(value) = prefs.edit().putBoolean("packsEnabled", value).apply()
+
+    /**
+     * "Yalnızca Oyun Paketi" (#1431): altyazıda yalnız oyun paketindeki hazır çeviriler gösterilir, pakette eşleşmeyen okuma
+     * çeviri motoruna gitmez. Varsayılan kapalı; paketler kullanılmıyorsa etkisizdir ([PackOnlyMode]). Mac/iPhone
+     * UserSettings.packOnlySubtitles ve Windows ile aynı.
+     */
+    var packOnlySubtitles: Boolean
+        get() = prefs.getBoolean("packOnlySubtitles", false)
+        set(value) = prefs.edit().putBoolean("packOnlySubtitles", value).apply()
+
+    /** "Yalnızca Oyun Paketi" etkili mi (Mac/iPhone usesPackOnlySubtitles). */
+    val usesPackOnlySubtitles: Boolean
+        get() = com.couchsubs.mobile.core.PackOnlyMode.active(packsEnabled, sourceLanguage, targetLanguage, packOnlySubtitles)
 
     var disabledPacks: Set<String>
         get() = prefs.getStringSet("disabledPacks", emptySet()) ?: emptySet()
@@ -435,6 +474,74 @@ class AppSettings(context: Context) : AreaStore {
         get() = prefs.getBoolean("phoneMessagesPanel", true)
         set(value) = prefs.edit().putBoolean("phoneMessagesPanel", value).apply()
 
+    /**
+     * Sadeleştirilmiş Ayarlar'ın "Ayarlar yenilendi" notu gösterildi (yeni düzenden sonraki ilk açılışta bir kez). Eski
+     * kayıtlarda yoktur (false). Mac/iPhone settingsLayoutNoticeSeen, Windows SettingsLayoutNoticeSeen.
+     */
+    var settingsLayoutNoticeSeen: Boolean
+        get() = prefs.getBoolean("settingsLayoutNoticeSeen", false)
+        set(value) = prefs.edit().putBoolean("settingsLayoutNoticeSeen", value).apply()
+
+    /**
+     * Sadeleştirilmiş Ayarlar'ın seçimlerinin okuyup yazdığı eski kayıt alanları ([ChoiceFields]; core/SettingsChoices.kt).
+     * Seçimler hesaplanır; kayıt anahtarları değişmez (Mac/iPhone ve Windows SettingsChoices ile aynı kurallar).
+     */
+    val choiceFields: ChoiceFields
+        get() = ChoiceFields(
+            autoScreenText = autoScreenText, gameAreaPresets = gameAreaPresets, screenTextPhone = screenTextPhone,
+            screenTextMission = screenTextMission, screenTextHelp = screenTextHelp, screenTextMenus = screenTextMenus,
+            screenTextOther = screenTextOther, autoReadGamePhone = autoReadGamePhone, phoneMessagesPanel = phoneMessagesPanel,
+            packsEnabled = packsEnabled, packOnlySubtitles = packOnlySubtitles, misreadWaitMs = misreadWaitMs,
+            partialWaitMs = partialWaitMs, speakerColors = speakerColors, nameColorMode = nameColorMode,
+            fastSubtitleDetection = fastSubtitleDetection, setTextApart = setTextApart, screenTextBeside = screenTextBeside,
+        )
+
+    /**
+     * Seçimin hesapladığı alanları kayda yazar: yalnız değişen anahtarlar (değişmeyen ve hiç kaydedilmemiş anahtar kayda
+     * eklenmez; "Özel" yazmak kaydı hiç değiştirmez). Otomatik ekran yazısı değişirse göç bilgisi kalkar (autoScreenText gibi).
+     */
+    fun applyChoiceFields(fields: ChoiceFields) {
+        val changes = fields.changes(choiceFields)
+        if (changes.isEmpty()) return
+        val edit = prefs.edit()
+        for ((key, value) in changes) {
+            when (value) {
+                is Boolean -> edit.putBoolean(key, value)
+                is Int -> edit.putInt(key, value)
+                else -> edit.putString(key, value.toString())
+            }
+        }
+        edit.apply()
+        if ("autoScreenText" in changes) autoScreenTextNotice = false
+    }
+
+    /** Ekran yazıları: Kapalı · Görev ve ipuçları · Hepsi (+ Özel). */
+    val screenTextChoice: ScreenTextChoice get() = SettingsChoices.screenText(choiceFields)
+    fun setScreenTextChoice(choice: ScreenTextChoice) = applyChoiceFields(SettingsChoices.withScreenText(choiceFields, choice))
+
+    /** Görev ve ipuçlarının alt anahtarı "Tuş ipuçlarını da çevir" (#1662; screenTextHelp). */
+    val translatesButtonPrompts: Boolean get() = SettingsChoices.buttonPrompts(choiceFields)
+    fun setTranslatesButtonPrompts(on: Boolean) = applyChoiceFields(SettingsChoices.withButtonPrompts(choiceFields, on))
+
+    /** GTA 6 telefonu: Kapalı · Yanda panel · Balonların üstünde. */
+    val gamePhoneChoice: GamePhoneChoice get() = SettingsChoices.gamePhone(choiceFields)
+    fun setGamePhoneChoice(choice: GamePhoneChoice) = applyChoiceFields(SettingsChoices.withGamePhone(choiceFields, choice))
+
+    /** Oyun paketleri: Kapalı · Açık · Yalnız paket. */
+    val gamePacksChoice: GamePacksChoice get() = SettingsChoices.gamePacks(choiceFields)
+    fun setGamePacksChoice(choice: GamePacksChoice) = applyChoiceFields(SettingsChoices.withGamePacks(choiceFields, choice))
+
+    /** Hız; null "Özel" (bekleme kaydırıcıları elle başka değerde). null yazmak hiçbir şeyi değiştirmez. */
+    val translationPace: TranslationPace? get() = SettingsChoices.pace(choiceFields)
+    fun setTranslationPace(pace: TranslationPace?) = applyChoiceFields(SettingsChoices.withPace(choiceFields, pace))
+
+    /** Karakter adı rengi: mod ve speakerColors birlikte yazılır. */
+    val nameColorChoice: com.couchsubs.mobile.core.NameColorMode get() = SettingsChoices.nameColor(choiceFields)
+    fun setNameColorChoice(mode: com.couchsubs.mobile.core.NameColorMode) = applyChoiceFields(SettingsChoices.withNameColor(choiceFields, mode))
+
+    /** Uygulama › Gelişmiş › "Tümünü varsayılana döndür" (Mac/iPhone restoringAdvancedDefaults). */
+    fun restoreAdvancedDefaults() = applyChoiceFields(SettingsChoices.restoringAdvancedDefaults(choiceFields))
+
     /** Bu PS5'te son seçilen oyun ("Hangi oyunu oynuyorsunuz?" kartının ilk önerisi). */
     fun lastGame(console: String): String? = prefs.getString("lastGame.$console", null)
 
@@ -461,6 +568,14 @@ class AppSettings(context: Context) : AreaStore {
     var tvBackgroundShape: com.couchsubs.mobile.core.SubtitleBackgroundShape
         get() = enumOr(prefs.getString("tvBackgroundShape", null), com.couchsubs.mobile.core.SubtitleBackgroundShape.FIT)
         set(value) = prefs.edit().putString("tvBackgroundShape", value.name).apply()
+
+    /**
+     * Altyazı kutusunun köşesi (Ayarlar › Altyazı › Görünüm › Köşe, #1613). Eski kayıtta anahtar yoktur ve tanınmayan değer
+     * de yuvarlak sayılır: güncellemeden sonra görünüm değişmez.
+     */
+    var corners: com.couchsubs.mobile.core.SubtitleCorners
+        get() = com.couchsubs.mobile.core.SubtitleCorners.stored(prefs.getString("corners", null))
+        set(value) = prefs.edit().putString("corners", value.name).apply()
 
     /** Hızlı konuşmada önceki satırları üstte tut: varsayılan açık (Windows, Mac ve iPhone ile aynı). */
     var stackPrevious: Boolean
@@ -500,7 +615,7 @@ class AppSettings(context: Context) : AreaStore {
      */
     val style: SubtitleStyle
         get() = SubtitleStyle(fontSize = fontSize, placement = tvPlacement,
-            bottomPercent = tvBottomPercent, background = tvBackground, backgroundShape = tvBackgroundShape, bold = bold, textColor = textColor,
+            bottomPercent = tvBottomPercent, background = tvBackground, backgroundShape = tvBackgroundShape, corners = corners, bold = bold, textColor = textColor,
             stackPrevious = stackPrevious, displayMode = tvDisplayMode, backgroundColor = backgroundColor, textHex = textHex,
             nameColorMode = nameColorMode, nameHex = nameHex, characterColors = characterColors, nameOnly = nameOnly, hdmiInput = hdmiInput)
 
@@ -576,6 +691,10 @@ class AppSettings(context: Context) : AreaStore {
     var transitionAnimations: Boolean
         get() = prefs.getBoolean("transitionAnimations", true)
         set(value) = prefs.edit().putBoolean("transitionAnimations", value).apply()
+    /** Ayarlar › Uygulama › Ekran: "Çeviri Başlayınca Ekranı Karart" (#1584). Varsayılan kapalı (Mac/iPhone dimScreenOnStart). */
+    var dimScreenOnStart: Boolean
+        get() = prefs.getBoolean("dimScreenOnStart", false)
+        set(value) = prefs.edit().putBoolean("dimScreenOnStart", value).apply()
 
     /** Ayarlar › Temel › Görünüm: açık, koyu ya da sisteme uy. Varsayılan koyu (Mac/iPhone appearance). */
     var appearance: AppAppearance
@@ -707,7 +826,7 @@ class AppSettings(context: Context) : AreaStore {
 
         /** Görünüm ayarlarının kayıt adları: biri değişince TV'ye yeni görünüm gider. */
         val STYLE_KEYS = setOf("subtitleScale", "fontSize", "textColor", "textHex", "tvFontSize", "tvBackground", "backgroundColor",
-            "tvBackgroundShape", "bold", "stackPrevious", "tvDisplayMode", "tvPlacement", "tvBottomPercent", "nameColorMode", "nameHex",
+            "tvBackgroundShape", "corners", "bold", "stackPrevious", "tvDisplayMode", "tvPlacement", "tvBottomPercent", "nameColorMode", "nameHex",
             "characterColors", "nameOnly", "hdmiInput", "speakerColors")
 
         /** Oyunun dili seçenekleri (Mac/iPhone LanguageCard ile aynı sıra). */
@@ -769,6 +888,11 @@ class AppSettings(context: Context) : AreaStore {
     var translating: Boolean
         get() = prefs.getBoolean("translating", false)
         set(value) = prefs.edit().putBoolean("translating", value).apply()
+
+    /** Süren çeviri oturumunun başladığı an (ms); "önceki oturum beklenmedik bitti" satırının başlangıcı. */
+    var translatingSince: Long
+        get() = prefs.getLong("translatingSince", 0)
+        set(value) = prefs.edit().putLong("translatingSince", value).apply()
 
     /** Son raporlanan önceki kapanışın anı (ApplicationExitInfo.timestamp; bkz. ExitReport). */
     var lastExitReportAt: Long

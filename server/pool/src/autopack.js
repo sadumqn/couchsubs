@@ -19,6 +19,7 @@ import { accepts } from "./filter.js";
 import { EMPTY_EVIDENCE, cleanPool, decodeEvidence } from "./packclean.js";
 import { STATS_KEY, canon, key } from "./index.js";
 import { EXTRA_SUFFIX, gameKey, gameSlug } from "./games.js";
+import { isOfficialTurkish, officialTurkishTitle } from "./official-tr.js";
 
 /** Bir satırın pakete girmesi için onu okuyan en az farklı kurulum sayısı. */
 export const MIN_INSTALLS = 2;
@@ -559,15 +560,24 @@ export function mainPackFor(job, packs) {
   return main?.id ?? null;
 }
 
-/** Elle hazırlanmış paketin temizlik kanıtı (scripts/build-evidence.mjs); yoksa ya da bozuksa boş kanıt. */
-async function loadEvidence(env, mainId) {
-  if (!mainId) return EMPTY_EVIDENCE;
+/** Elle hazırlanmış paketin temizlik kanıtı (scripts/build-evidence.mjs). Kanıt yoksa ya da okunamazsa paket yine
+ *  kurulur (yalnız havuzun kendi satırları kanıt sayılır) ama durum sessiz geçmez: günlüğe açık bir satır düşer ve
+ *  `status` paket sonucuyla auto/state.json'a yazılır ("yok", "okunamadi: …", "tamam"). */
+export async function loadEvidence(env, mainId) {
+  if (!mainId) return { evidence: EMPTY_EVIDENCE, status: "asil-paket-yok" };
+  const key = `auto/evidence/${mainId}.bin`;
   try {
-    const object = await env.PACKS.get(`auto/evidence/${mainId}.bin`);
-    if (!object?.arrayBuffer) return EMPTY_EVIDENCE;
-    return decodeEvidence(new Uint8Array(await object.arrayBuffer()));
-  } catch {
-    return EMPTY_EVIDENCE;
+    const object = await env.PACKS.get(key);
+    if (!object?.arrayBuffer) {
+      console.log(`autopack: temizlik kanıtı yok (${key}); havuz paketi yalnız kendi satırlarıyla temizleniyor`);
+      return { evidence: EMPTY_EVIDENCE, status: "yok" };
+    }
+    const evidence = decodeEvidence(new Uint8Array(await object.arrayBuffer()));
+    return { evidence, status: "tamam" };
+  } catch (e) {
+    const reason = String(e?.message || e);
+    console.log(`autopack: HATA temizlik kanıtı okunamadı (${key}): ${reason}; havuz paketi kanıtsız temizleniyor`);
+    return { evidence: EMPTY_EVIDENCE, status: `okunamadi: ${reason}`.slice(0, 200) };
   }
 }
 
@@ -598,12 +608,12 @@ export function packBody(id, title, cache, known, titleId = null, evidence = EMP
     if (pool !== line.k && !isKnown(known, pool)) segments[pool] = line.tr;
   }
   for (const k of Object.keys(segments)) if (k in entries) delete segments[k];
-  cleanPool({ entries, segments }, evidence ?? EMPTY_EVIDENCE, (k) => isKnown(known, k));
+  const removed = cleanPool({ entries, segments }, evidence ?? EMPTY_EVIDENCE, (k) => isKnown(known, k));
   const count = Object.keys(entries).length;
   // Oyun kimliği uygulamalara da gider: paketle tanınan oyun havuza kimliğiyle döner.
   const head = titleId ? { format: 2, id, title, titleId } : { format: 2, id, title };
   const body = JSON.stringify({ ...head, source: SOURCE, entries: sorted(entries), segments: sorted(segments) });
-  return { body, count };
+  return { body, count, cleaned: removed.length };
 }
 
 async function readIndex(env) {
@@ -639,18 +649,24 @@ export function packTitle(job, packs) {
 
 async function buildPack(env, job, cache, known) {
   const id = jobPackId(job);
+  // Plan bu işi zaten almaz; gece ortasında (eski planla) sıraya kalmış iş de liste girdisi açmasın.
+  if (isOfficialTurkish(job)) return { id, built: false, official: true, entries: 0 };
   const packs = await readIndex(env);
   // Ad gövdede de durduğundan ad değişince (asıl paket eklendi ya da kalktı) içerik özeti de değişir ve paket aynı
   // gece yeniden yazılır; listedeki ad böylece kendiliğinden güncellenir.
   const title = packTitle(job, packs);
-  const evidence = job.titleId === GENERAL ? EMPTY_EVIDENCE : await loadEvidence(env, mainPackFor(job, packs));
-  const { body, count } = packBody(id, title, cache, known, job.titleId === GENERAL ? null : job.titleId, evidence);
+  const { evidence, status } = job.titleId === GENERAL
+    ? { evidence: EMPTY_EVIDENCE, status: "genel" } : await loadEvidence(env, mainPackFor(job, packs));
+  const { body, count, cleaned } = packBody(id, title, cache, known, job.titleId === GENERAL ? null : job.titleId, evidence);
+  // Temizlik her pakette görünür: yayındaki kodun temizliği gerçekten çalıştırdığı günlükten ve state.json'dan okunur.
+  console.log(`autopack: temizlik ${id} kanıt=${status} silinen=${cleaned} kalan=${count}`);
+  const clean = { cleaned, evidence: status };
   const previous = packs.find((p) => p.id === id);
   // A syntactically valid but empty translation cache (or lines filtered into
   // segments only) can produce a pack clients reject: GamePack requires entries.
   // Never replace an already published working pack with that empty result.
-  if (previous && count === 0) return { id, built: false, preserved: true, entries: count };
-  if (!previous && count < MIN_LINES) return { id, built: false, entries: count };
+  if (previous && count === 0) return { id, built: false, preserved: true, entries: count, ...clean };
+  if (!previous && count < MIN_LINES) return { id, built: false, entries: count, ...clean };
   const contentSha = await sha256Hex(new TextEncoder().encode(body));
   if (previous && cache.contentSha === contentSha) {
     // The index may outlive an R2 object removed independently.
@@ -659,7 +675,7 @@ async function buildPack(env, job, cache, known) {
     const published = env.PACKS.head
       ? await env.PACKS.head(packKey)
       : await env.PACKS.get(packKey);
-    if (published) return { id, built: false, unchanged: true, entries: count };
+    if (published) return { id, built: false, unchanged: true, entries: count, ...clean };
   }
   const data = await gzip(body);
   const sha256 = await sha256Hex(data);
@@ -676,7 +692,7 @@ async function buildPack(env, job, cache, known) {
   await putJson(env, "index.json", { packs: list });
   cache.contentSha = contentSha;
   await putJson(env, cacheFile(job), cache);
-  return { id, built: true, version, entries: count, size: data.length };
+  return { id, built: true, version, entries: count, size: data.length, ...clean };
 }
 
 /** Herkese açık sayıların gecelik özeti (R2 auto/stats.json; GET /v1/stats yalnız bunu okur). Ağır sorgu (bütün
@@ -765,23 +781,37 @@ export async function runAutopack(env, now = new Date()) {
   const validState = state && Array.isArray(state.queue) && state.queue.every(validJob)
     && Array.isArray(state.done) && Number.isSafeInteger(state.translated) && state.translated >= 0
     && (state.namedGames == null || (Array.isArray(state.namedGames)
-      && state.namedGames.every((game) => typeof game === "string")));
+      && state.namedGames.every((game) => typeof game === "string")))
+    && (state.officialGames == null || (Array.isArray(state.officialGames)
+      && state.officialGames.every((game) => typeof game === "string")));
   if (state?.night !== night || !validState) {
     const { results } = await env.DB.prepare(
       "SELECT title_id, MAX(game) AS game, COUNT(*) AS lines FROM lines WHERE title_id IS NOT NULL AND installs>=? " +
       "GROUP BY title_id ORDER BY lines DESC LIMIT 50"
     ).bind(MIN_INSTALLS).all();
-    const packs = await readIndex(env);
-    const titles = results.map((r) => ({ titleId: r.title_id, game: r.game, lines: r.lines }));
+    let packs = await readIndex(env);
+    // Resmi Türkçesi olan oyunun otomatik paketi listeden çıkar (dosya kovada kalır); elle paketlere dokunulmaz.
+    const official = packs.filter((p) => p.auto && isOfficialTurkish(p));
+    if (official.length) {
+      packs = packs.filter((p) => !official.includes(p));
+      await putJson(env, "index.json", { packs });
+      console.log(`autopack: resmi Türkçesi olan oyun listeden çıktı ${official.map((p) => p.id).join(", ")}`);
+    }
+    const titles = results.map((r) => ({ titleId: r.title_id, game: r.game, lines: r.lines }))
+      .filter((t) => !isOfficialTurkish(t));
     // Kimliksiz ama adıyla gelen oyunlar: adın anahtarına göre birleşir, en az iki kurulumun oyladığı ayrı iş olur.
     const voted = await allRows(env.DB.prepare(
       "SELECT game_key, COUNT(*) AS installs FROM game_votes GROUP BY game_key HAVING COUNT(*)>=?"
     ).bind(MIN_VOTERS));
     const votes = new Map(voted.map((r) => [r.game_key, r.installs]));
-    const named = votes.size ? nameJobs(await allRows(env.DB.prepare(
+    const nameRows = await allRows(env.DB.prepare(
       "SELECT game, COUNT(*) AS lines FROM lines WHERE title_id IS NULL AND game IS NOT NULL AND installs>=? " +
       "GROUP BY game ORDER BY lines DESC LIMIT 300"
-    ).bind(MIN_INSTALLS)), votes).slice(0, 30) : [];
+    ).bind(MIN_INSTALLS));
+    // Resmi Türkçesi olan adın satırları (oyu yetsin yetmesin) ne kendi paketine ne ortak pakete girer.
+    const officialGames = nameRows.map((r) => r.game).filter((game) => officialTurkishTitle(game));
+    const named = votes.size
+      ? nameJobs(nameRows.filter((r) => !officialTurkishTitle(r.game)), votes).slice(0, 30) : [];
     titles.push(...named);
     const general = await env.DB.prepare("SELECT COUNT(*) AS lines FROM lines WHERE title_id IS NULL AND installs>=?")
       .bind(MIN_INSTALLS).first();
@@ -799,7 +829,7 @@ export async function runAutopack(env, now = new Date()) {
       return listed?.auto && listed.title !== packTitle(t, packs);
     });
     queue = retitle.map((t) => ({ ...t, retitle: true })).concat(queue.filter((t) => !retitle.includes(t)));
-    state = { night, titles, queue, namedGames, translated: 0, done: [] };
+    state = { night, titles, queue, namedGames, officialGames, translated: 0, done: [] };
     await putJson(env, STATE, state);
     // Plan yazıldıktan sonra gecelik özet: ağır sorgu çevirinin önüne geçmez, hatası geceyi düşürmez.
     let summary = null;
@@ -849,7 +879,8 @@ export async function runAutopack(env, now = new Date()) {
   const published = new Set(state.done
     .filter((finished) => finished?.gameKey && (finished.built || finished.unchanged))
     .flatMap((finished) => finished.games?.length ? finished.games : [finished.game]));
-  const separate = new Set((state.namedGames ?? []).filter((name) => published.has(name)));
+  const separate = new Set((state.namedGames ?? []).filter((name) => published.has(name))
+    .concat(state.officialGames ?? []));
   const want = Math.min(limits.linesPerRun, limits.nightly - state.translated, limits.jobNightly - (job.did ?? 0));
   const todo = [];
   let looked = 0;

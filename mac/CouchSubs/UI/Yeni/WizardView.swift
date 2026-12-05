@@ -398,7 +398,7 @@ private struct ConsoleChoiceStep: View {
             }
         }
         if model.showsUsageNotice {
-            Text("CouchSubs measures how the app is used without linking it to you; no subtitle text, picture or account data is sent. You can turn this off in Settings › Game packs › Usage data.")
+            Text("CouchSubs measures how the app is used without linking it to you; no subtitle text, picture or account data is sent. You can turn this off in Settings › App › Privacy.")
                 .dsMuted().padding(.top, DS.space("l"))
         }
     }
@@ -536,8 +536,18 @@ private struct ConnectPS5Step: View {
     @State private var tips = false
     @State private var checks: [SetupCheck]?
     @State private var checking = false
+    /// Elle eklemede konsol türü: nil "Otomatik" (adres sorulur, yanıt yoksa PS5 ve PS4 ikisi de denenir; #1672).
+    @State private var manualKind: ConsoleKind?
+    /// Son hatanın konsol türü (başlıkta ad; tür bilinmiyorken "konsol").
+    @State private var errorKind: ConsoleKind? = .ps5
 
     private var host: String { selected ?? manualHost.trimmingCharacters(in: .whitespaces) }
+
+    /// Kaydın hedefi: aramada bulunan konsolun türü, elle eklemede seçilen tür; ikisi de yoksa nil (adres sorulur).
+    private var target: Int? {
+        if let selected, let found = consoles.first(where: { $0.host == selected })?.target { return found }
+        return manualKind.map { ConsoleTarget.from(kind: $0, systemVersion: nil) }
+    }
 
     var body: some View {
         if let checks {
@@ -570,7 +580,7 @@ private struct ConnectPS5Step: View {
                     .frame(width: 56, height: 56)
                 }
                 VStack(alignment: .leading, spacing: DS.space("xxs")) {
-                    Text(consoles.isEmpty ? "Searching for the PS5" : "PS5 Found").font(.dsH3)
+                    Text(consoles.isEmpty ? "Searching for the PS5 / PS4" : "Console Found").font(.dsH3)
                     Text(consoles.isEmpty ? "Scanning devices on the same network." : "Choose the one you want to connect to.").dsMuted()
                 }
                 Spacer()
@@ -607,6 +617,16 @@ private struct ConnectPS5Step: View {
                     .textFieldStyle(DSTextFieldStyle(mono: true))
                     .onSubmit { selected = nil }
             }
+            DSUnit(title: "Console Type", hint: "With Automatic the address is asked first; if it doesn't answer, both PS5 and PS4 are tried.") {
+                Picker("Console Type", selection: $manualKind) {
+                    Text("Automatic").tag(ConsoleKind?.none)
+                    Text(verbatim: "PS5").tag(ConsoleKind?.some(.ps5))
+                    Text(verbatim: "PS4").tag(ConsoleKind?.some(.ps4))
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 280)
+            }
         }
         .transition(.opacity.combined(with: .offset(y: 12)))
     }
@@ -621,7 +641,7 @@ private struct ConnectPS5Step: View {
             let chosen: LocalizedStringKey? = selected.map { host in
                 LocalizedStringKey(String(format: String(localized: "%@ selected."), consoles.first { $0.host == host }?.name ?? host))
             }
-            let foundTitle: LocalizedStringKey = found ? "PS5 Found" : "Searching for the PS5"
+            let foundTitle: LocalizedStringKey = found ? "Console Found" : "Searching for the PS5 / PS4"
             let steps: [DSStepTimeline.Step] = [
                 DSStepTimeline.Step(title: "PlayStation Account", detail: "Signed in with the second account.",
                                     state: stepPhase(done: account, current: true)),
@@ -632,6 +652,8 @@ private struct ConnectPS5Step: View {
             DSStepTimeline(steps: steps)
             Text("Turn on the PS5. As the second user, open Settings › System › Remote Play › Pair Device and enter the 8-digit code shown there.")
                 .dsMuted().padding(.top, DS.space("xs"))
+            // PS4'te eşleştirme menüsü başka yerde.
+            Text("On a PS4: Settings › Remote Play Connection Settings › Add Device, with the second account.").dsMuted()
             TextField("8-digit code", text: Binding(get: { pin }, set: { pin = $0; if !$0.isEmpty { paired = false } }), prompt: Text(verbatim: "12345678"))
                 .textFieldStyle(DSTextFieldStyle(mono: true))
                 .onSubmit { Task { await register() } }
@@ -644,7 +666,8 @@ private struct ConnectPS5Step: View {
                     .disabled(working || host.isEmpty || pin.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if let error {
-                DSErrorBox(title: "Couldn't connect to the PS5", message: error) {
+                DSErrorBox(title: LocalizedStringKey(ConsoleKind.label(errorKind, String(localized: "Couldn't connect to the PS5"))),
+                           message: error) {
                     Button("Show Log File") { showLogFile() }.buttonStyle(DSButtonStyle(kind: .compact))
                     Button("Check What's Missing") { Task { await runChecks() } }.buttonStyle(DSButtonStyle(kind: .compact))
                 }
@@ -682,10 +705,11 @@ private struct ConnectPS5Step: View {
         working = true
         error = nil
         do {
-            try await model.register(host: host, pin: pin)
+            try await model.register(host: host, pin: pin, target: target)
             paired = true
             pin = ""
         } catch {
+            errorKind = (error as? DetailedError).map { $0.console } ?? .ps5
             self.error = error.localizedDescription
         }
         working = false
@@ -901,7 +925,7 @@ private struct HDMIStep: View {
                             .buttonStyle(DSButtonStyle(kind: .secondary, fullWidth: true))
                     }
                 }
-                Text("The choice is remembered. You can change it later in Settings › Consoles.").dsMuted()
+                Text("The choice is remembered. You can change it later in Settings › Devices.").dsMuted()
             }
             .frame(width: 340)
         }

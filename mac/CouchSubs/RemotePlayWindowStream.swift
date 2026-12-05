@@ -105,6 +105,8 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
 
     /// Okunan pencerenin kimliği (yerinde çizim katmanı onun üstüne konur).
     var windowID: CGWindowID? { lock.withLock { window?.id } }
+    /// Okumanın kurulduğu pencere boyu (nokta; boy değişince en geç bir saniyede yenilenir). Kare bu oranda gelir.
+    var capturedSize: CGSize? { lock.withLock { window?.size } }
 
     /// Yakalama hızı: yerinde çizimde saniyede 30, yoksa 10. Yakalama sürüyorsa hemen uygulanır.
     func setFastFrames(_ on: Bool) {
@@ -375,6 +377,9 @@ final class RemotePlayWindowStream: NSObject, StreamControlling, SCStreamOutput,
                 }
                 guard let size = Self.currentSize(of: window.id) else { continue }
                 guard abs(size.width - window.size.width) > 2 || abs(size.height - window.size.height) > 2 else { continue }
+                // #1479: boy değişimi günlüğe (Windows RemotePlayWindowStream ile aynı satır); Chiaki-ng penceresinde kare
+                // 1900x1023 ile 1920x1080 arasında gidip geliyordu, nedeni günlükte yoktu.
+                SubtitleLog.write("pencere boyu değişti: \(Int(window.size.width))x\(Int(window.size.height)) → \(Int(size.width))x\(Int(size.height))")
                 self.lock.withLock { self.window = (window.id, size) }
                 try? await stream.updateConfiguration(Self.configuration(for: size, framesPerSecond: self.framesPerSecondNow))
             }

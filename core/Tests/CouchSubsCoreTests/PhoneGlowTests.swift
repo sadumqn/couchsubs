@@ -33,6 +33,26 @@ final class PhoneGlowTests: XCTestCase {
         }
     }
 
+    /// Uygulama değişince ekranın tonu kayıtlıdan çok sapar; iz kısmen tutuyorsa ışıklı ekran telefonu yine tutar (#1443,
+    /// beta.113 Windows günlüğü).
+    func testLitScreenWithPartialPrintHoldsThePhone() throws {
+        for item in try vectors()["holdsWithPrint"] as! [[String: Any]] {
+            let name = item["name"] as! String
+            let recorded = Self.glow(item["recorded"]), current = Self.glow(item["current"])
+            let similarity = (item["similarity"] as! NSNumber).doubleValue
+            XCTAssertEqual(PhoneGlow.holds(recorded, current, print: similarity), item["holds"] as! Bool, name)
+        }
+    }
+
+    /// Işık kaydının yenilenmesi: ışıklı ölçülmeyen yenileme önceki ışıklı kaydı silmez (#1443, beta.111).
+    func testGlowRefreshKeepsTheLastLitRecord() throws {
+        func optional(_ value: Any?) -> PhoneGlow.Glow? { value is NSNull ? nil : Self.glow(value) }
+        for item in try vectors()["refreshed"] as! [[String: Any]] {
+            let name = item["name"] as! String
+            XCTAssertEqual(PhoneGlow.refreshed(optional(item["recorded"]), optional(item["measured"])), optional(item["result"]), name)
+        }
+    }
+
     /// Sentetik kare: her yer `background`, ekran kutusu `screen` tonunda (nil: ekran yok).
     private static func frame(width: Int, height: Int, background: Int, screen: Int?, box: [Double]) -> CGImage {
         let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
@@ -61,7 +81,9 @@ final class PhoneGlowTests: XCTestCase {
             let name = sequence["name"] as! String
             let background = (sequence["background"] as! NSNumber).intValue, screen = (sequence["screen"] as! NSNumber).intValue
             let opener = Self.frame(width: width, height: height, background: background, screen: screen, box: screenBox)
-            let tracker = GamePhoneTracker(sight: { $0 === opener ? (pose, true) : nil }, glows: true)
+            // Gözlem sayılan kareler: açılış karesi ve 'seen' parçalarının kareleri.
+            var sighted: [CGImage] = [opener]
+            let tracker = GamePhoneTracker(sight: { image in sighted.contains { $0 === image } ? (pose, true) : nil }, glows: true)
             var log: [String] = []
             tracker.onLog = { log.append($0) }
             var t = 0
@@ -75,6 +97,7 @@ final class PhoneGlowTests: XCTestCase {
                 let lit = part["frame"] as! String == "lit"
                 let image = Self.frame(width: width, height: height, background: (part["background"] as? NSNumber)?.intValue ?? background,
                                        screen: lit ? (part["screen"] as? NSNumber)?.intValue ?? screen : nil, box: screenBox)
+                if part["seen"] as? Bool == true { sighted.append(image) }
                 for i in 0..<(part["samples"] as! NSNumber).intValue {
                     open = tracker.sample(image, now: t).pose != nil
                     t += GamePhoneTracker.intervalMs
@@ -105,6 +128,34 @@ final class PhoneGlowTests: XCTestCase {
                 let frame = try GamePhoneFirstSightingTests.fresh(name, transform)
                 let current = try XCTUnwrap(GamePhoneGeometry.glow(frame, pose), name)
                 XCTAssertFalse(PhoneGlow.holds(recorded, current), "\(name) (\(transform)): \(current)")
+            }
+        }
+    }
+
+    /// Altyazı hattının kendi telefon takibi de karanlıkta ekran ışığıyla tutulur (izleyiciyle aynı eşikler ve süre): tutulan
+    /// telefonun satırları altyazı sayılmaz; telefon indirilince her zamanki gibi kalkar.
+    @MainActor
+    func testSubtitlePipelineHoldsTheDarkPhoneByItsScreen() throws {
+        let vectors = try vectors()
+        let p = Self.doubles((vectors["scene"] as! [String: Any])["pose"])
+        let pose = GamePhoneGeometry.Pose(topX: p[0], topY: p[1], bottomX: p[2], bottomY: p[3])
+        let handset = ScreenPhoneCard.Handset(pose: pose, aspect: 16.0 / 9)
+        for sequence in vectors["subtitle"] as! [[String: Any]] {
+            let name = sequence["name"] as! String
+            var keeper = PhoneGlowKeeper()
+            var shown: ScreenPhoneCard.Handset?
+            var misses = 0
+            var t = 0, step = 0
+            for item in sequence["steps"] as! [[String: Any]] {
+                let found = item["found"] as! Bool
+                let glow = (item["glow"] as? [NSNumber]).map { PhoneGlow.Glow(screen: $0[0].doubleValue, ring: $0[1].doubleValue) }
+                for _ in 0..<((item["repeat"] as? NSNumber)?.intValue ?? 1) {
+                    let result = keeper.observe(found: found ? pose : nil, shown: shown?.pose, now: t, measure: { _ in glow })
+                    shown = SubtitlePipeline.heldPhone(found ? handset : nil, shown: shown, misses: &misses, glowing: result.holds)
+                    step += 1
+                    XCTAssertEqual(shown != nil, item["open"] as! Bool, "\(name): \(step). arama")
+                    t += GamePhoneTracker.intervalMs
+                }
             }
         }
     }

@@ -196,9 +196,11 @@ internal sealed class FakeServices : IAppServices
     public Task<byte[]> AccountIdFromRedirectAsync(Uri redirect) =>
         LoginError is not null ? Task.FromException<byte[]>(LoginError) : Task.FromResult(Enumerable.Repeat((byte)1, 8).ToArray());
     public uint? RegisteredPin { get; private set; }
-    public Task<RegisteredConsole> RegisterAsync(string host, byte[] accountId, uint pin)
+    public int? RegisteredTarget { get; private set; }
+    public Task<RegisteredConsole> RegisterAsync(string host, byte[] accountId, uint pin, int? target = null)
     {
         RegisteredPin = pin;
+        RegisteredTarget = target;
         if (RegisterError is not null) throw RegisterError;
         Registered = new RegisteredConsole(host, "PS5-789", Enumerable.Repeat((byte)0x31, 16).ToArray(), Enumerable.Repeat((byte)2, 16).ToArray());
         return Task.FromResult(Registered);
@@ -418,6 +420,30 @@ internal sealed class FakeServices : IAppServices
     {
         Foreign(replaceForeign);
         return InstallAndroidAppAsync(host, app, openIfInstalled, launchParams, onEvent);
+    }
+    /// <summary>Android kurulumlarının kablosuz hata ayıklama istekleri (null: 5555 / hatırlanan port; #1433).</summary>
+    public List<AndroidWireless?> AndroidWirelessRequests { get; } = [];
+    /// <summary>mDNS'in bulacağı bağlantı portu (null: bulunamaz); sıra sıra verilir, son değer kalır.</summary>
+    public Queue<int?> WirelessPorts { get; } = [];
+    public int? LastWirelessPort { get; set; }
+    public Task<int?> FindAndroidWirelessPortAsync(string host)
+    {
+        if (WirelessPorts.Count > 0) LastWirelessPort = WirelessPorts.Dequeue();
+        return Task.FromResult(LastWirelessPort);
+    }
+    /// <summary>Yalnız eşleme istekleri (host, eşleme portu, kod).</summary>
+    public List<(string Host, int PairPort, string Code)> AndroidPairings { get; } = [];
+    public bool PairingFails { get; set; }
+    public Task PairAndroidTvAsync(string host, int pairPort, string code)
+    {
+        AndroidPairings.Add((host, pairPort, code));
+        return PairingFails ? throw new DevModeException(DevModeError.PairingFailed) : Task.CompletedTask;
+    }
+    public Task<string> InstallAndroidAppAsync(string host, BundledTvApp app, bool openIfInstalled, string? launchParams, bool replaceForeign,
+                                               AndroidWireless? wireless, Action<TvInstallEvent> onEvent)
+    {
+        AndroidWirelessRequests.Add(wireless);
+        return InstallAndroidAppAsync(host, app, openIfInstalled, launchParams, replaceForeign, onEvent);
     }
     public Task<string> InstallAndroidAppAsync(string host, BundledTvApp app, bool openIfInstalled, Action<TvInstallEvent> onEvent)
     {
@@ -1400,7 +1426,7 @@ public class AppControllerRunTests
         var services = new FakeServices { RemotePlayIsInstalled = false };
         var controller = AppControllerTests.Make(services, settings: settings);
         Assert.True(controller.RemotePlayMissing);
-        Assert.Equal("The Remote Play app isn't installed on this PC. Download it in Settings › Picture source.", controller.Ps5StatusText);
+        Assert.Equal("The Remote Play app isn't installed on this PC. Download it in Settings › Devices › Picture Source.", controller.Ps5StatusText);
         services.RemotePlayIsInstalled = true;
         Assert.False(controller.RemotePlayMissing);
         Assert.Equal("Reads the Remote Play window on this PC when you start translating.", controller.Ps5StatusText);
@@ -1640,6 +1666,44 @@ public class AppControllerRunTests
         controller.Dispose();
     }
 
+    /// X (Samsung QN70F, beta.122; 3 kişi): bilgisayarın adresi modemde değişince TV sdb'yi reddediyor, Tizen 9.0 8002'deki
+    /// açmayı yok sayıyor; ana ekran genel neden yerine iki adresi ve sabit IP önerisini söyler.
+    [Fact]
+    public async Task SamsungOpenFailureNamesTheChangedAddressWhenHostPcIpIsAnotherDevice()
+    {
+        var (controller, services) = SamsungReady();
+        services.SamsungCheck = new SamsungPreflight(new SamsungDeveloperInfo(true, "192.168.1.50"), "192.168.1.34");
+        await controller.StartAsync();
+        services.OnOpenResult!(TvOpenProblem.NotOpened);
+        Assert.True(controller.HasTvOpenReason);
+        Assert.Contains("192.168.1.34", controller.TvOpenReasonText);
+        Assert.Contains("192.168.1.50", controller.TvOpenReasonText);
+        Assert.Contains("fixed IP", controller.TvOpenReasonText);
+        Assert.Contains("sabit IP", Localizer.ForLanguage("tr").Format(TvOpenText.HostPcChangedReason, "1", "2"));
+        Assert.Contains("sabit IP", Localizer.ForLanguage("tr")[TvOpenText.FixedAddressHint]);
+
+        // Host PC IP bu bilgisayarsa genel neden kalır.
+        controller.RetryTvOpen();
+        services.SamsungCheck = new SamsungPreflight(new SamsungDeveloperInfo(true, "192.168.1.34"), "192.168.1.34");
+        services.OnOpenResult!(TvOpenProblem.NotOpened);
+        Assert.Contains("didn't open CouchSubs", controller.TvOpenReasonText);
+        controller.Stop();
+        controller.Dispose();
+    }
+
+    [Fact]
+    public void SamsungHostPcDriftNeedsTwoDifferentAddresses()
+    {
+        Assert.Equal(new SamsungHostPcDrift("192.168.1.34", "192.168.1.50"),
+            SamsungHostPcDrift.Detect(new SamsungDeveloperInfo(true, " 192.168.1.50 "), "192.168.1.34"));
+        Assert.NotNull(SamsungHostPcDrift.Detect(new SamsungDeveloperInfo(null, "192.168.1.50"), "192.168.1.34"));
+        Assert.Null(SamsungHostPcDrift.Detect(new SamsungDeveloperInfo(true, "192.168.1.34"), "192.168.1.34"));
+        Assert.Null(SamsungHostPcDrift.Detect(new SamsungDeveloperInfo(false, "192.168.1.50"), "192.168.1.34"));
+        Assert.Null(SamsungHostPcDrift.Detect(new SamsungDeveloperInfo(true, null), "192.168.1.34"));
+        Assert.Null(SamsungHostPcDrift.Detect(new SamsungDeveloperInfo(true, "192.168.1.50"), null));
+        Assert.Null(SamsungHostPcDrift.Detect(null, "192.168.1.34"));
+    }
+
     [Fact]
     public void OpenProblemDependsOnTheSavedKey()
     {
@@ -1740,6 +1804,37 @@ public class AppControllerRunTests
         var moved = controller.Console!.WithHost("192.168.1.77");
         services.Streams[0].EmitMoved(moved);
         Assert.Equal("192.168.1.77", controller.Console!.Host);
+        controller.Dispose();
+    }
+
+    /// <summary>"Ekranı Karart" (#1584): yalnız çeviri sürerken kararır, çeviri durunca açılır; "Çeviri Başlayınca Ekranı
+    /// Karart" açıksa görüntü ilk geldiğinde bir kez kendiliğinden kararır, kullanıcı açtıysa yeniden bağlanmada kararmaz.</summary>
+    [Fact]
+    public async Task ScreenDimsOnlyWhileTranslatingAndWakesWhenTranslationStops()
+    {
+        var (controller, services, _) = Ready();
+        controller.DimScreen();
+        Assert.False(controller.ScreenDimmed);
+        await controller.StartAsync();
+        controller.DimScreen();
+        Assert.True(controller.ScreenDimmed);
+        controller.WakeScreen(ScreenDimmer.WakeReason.Touch);
+        Assert.False(controller.ScreenDimmed);
+        controller.DimScreen();
+        controller.Stop();
+        Assert.False(controller.ScreenDimmed);
+
+        controller.Settings = controller.Settings with { DimScreenOnStart = true };
+        await controller.StartAsync();
+        var stream = services.Streams[^1];
+        Assert.False(controller.ScreenDimmed);
+        stream.Emit(SessionState.Streaming);
+        Assert.True(controller.ScreenDimmed);
+        controller.WakeScreen(ScreenDimmer.WakeReason.Touch);
+        stream.Emit(SessionState.Disconnected(DisconnectKind.Network));
+        stream.Emit(SessionState.Streaming);
+        Assert.False(controller.ScreenDimmed);
+        controller.Stop();
         controller.Dispose();
     }
 
@@ -2157,6 +2252,24 @@ public class AppControllerRunTests
         controller.Dispose();
     }
 
+    /// DeepSeek kendi anahtarını ve modelini kullanır; başka hizmetlerin anahtarıyla karışmaz.
+    [Fact]
+    public async Task DeepSeekKeyUsesItsOwnModelAndEngine()
+    {
+        var services = new FakeServices { AiTest = new AiTestResult(OnlineKeyState.Valid, "KRATOS: Şimdi gidiyoruz.") };
+        var (controller, _, _) = Ready(services);
+        controller.Settings = controller.Settings.WithModel(AiProvider.DeepSeek, "deepseek-v4-pro");
+        await controller.SetAiKeyAsync(AiProvider.DeepSeek, "sk-deep");
+        Assert.True(controller.HasKey(TranslationEngine.DeepSeek));
+        Assert.False(controller.HasKey(TranslationEngine.Claude));
+        Assert.Equal(TranslationEngine.DeepSeek, controller.Settings.Engine);
+        Assert.Equal((AiProvider.DeepSeek, "sk-deep", "deepseek-v4-pro"), Assert.Single(services.AiTests));
+
+        await controller.StartAsync();
+        Assert.Equal((AiProvider.DeepSeek, "sk-deep", "deepseek-v4-pro"), Assert.Single(services.AiTranslators));
+        controller.Dispose();
+    }
+
     /// Yerel model anahtarsız hazırdır; "Bağlantıyı dene" ayardaki adres ve modelle gider, yazılan anahtarı yalnız sunucu
     /// kabul ederse saklar; çevirmene sunucu ve anahtar gider; anahtar kaldırılınca yerel model seçili kalır.
     [Fact]
@@ -2207,11 +2320,12 @@ public class AppControllerRunTests
     public void UnknownSavedModelFallsBackToDefaultAndIsSaved()
     {
         var settingsStore = new MemorySettings();
-        settingsStore.Save(new UserSettings { OpenAiModel = "gpt-4o", GeminiModel = "", ClaudeModel = "claude-sonnet-5-5" });
+        settingsStore.Save(new UserSettings { OpenAiModel = "gpt-4o", GeminiModel = "", ClaudeModel = "claude-sonnet-5-5", DeepSeekModel = "deepseek-chat" });
         var controller = AppControllerTests.Make(settings: settingsStore);
         Assert.Equal("gpt-6-luna", controller.Settings.OpenAiModel);
         Assert.Equal("gemini-3.5-flash-lite", controller.Settings.GeminiModel);
         Assert.Equal("claude-sonnet-5-5", controller.Settings.ClaudeModel);
+        Assert.Equal("deepseek-flash", controller.Settings.DeepSeekModel);
         Assert.Equal(controller.Settings, settingsStore.Saved);
         controller.Dispose();
     }
@@ -2278,6 +2392,11 @@ public class AppControllerRunTests
             AppController.StatusText(SessionState.Disconnected(DisconnectKind.ConsoleClosedRepeatedly), true, text));
         Assert.Equal("PS5 bağlantısı art arda koptu, yeniden bağlanma durduruldu. PS5'in açık ve aynı ağda olduğundan emin olun, sonra Yeniden bağlan'a basın.",
             AppController.StatusText(SessionState.Disconnected(DisconnectKind.ReconnectGaveUp), true, Localizer.ForLanguage("tr")));
+        // GitHub #1590, #1592: hızlı denemeler tutmayınca PS5 ağa dönene kadar beklenir; sakin bir not.
+        Assert.Equal("PS5'e ulaşılamıyor. PS5 ağa dönünce kendiliğinden bağlanacak.",
+            AppController.StatusText(SessionState.Disconnected(DisconnectKind.Unreachable), true, Localizer.ForLanguage("tr")));
+        Assert.Equal("Can't reach the PS5. It will reconnect on its own when the PS5 is back on the network.",
+            AppController.StatusText(SessionState.Disconnected(DisconnectKind.Unreachable), true, text));
         // GitHub #519: İngilizce "Remote Play on Console has crashed" yerine yerelleştirilmiş yönlendirme.
         Assert.Equal("Remote Play on the PS5 has crashed. Turn the PS5 off completely (not rest mode) and back on, then connect again.",
             AppController.StatusText(SessionState.Disconnected(DisconnectKind.ConsoleRemotePlayCrashed), true, text));

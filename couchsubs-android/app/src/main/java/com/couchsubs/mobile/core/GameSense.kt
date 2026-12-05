@@ -29,6 +29,8 @@ class GameSense {
 
     private val lock = Any()
     private val recent = ArrayDeque<String?>()
+    /** Bu oturumda bakılan satır sayısı ([phoneIdleLine] tanısı için; pencere 20 satırla sınırlı). */
+    private var seen = 0
     private val titles = HashMap<String, String>()
     private var console: RunningGame? = null
     private var pack: RunningGame? = null
@@ -37,6 +39,14 @@ class GameSense {
     private var asked = false
     /** Bu oturumda "telefon aranmıyor" satırı yazıldı ([shouldLogPhoneIdle]). */
     private var phoneIdleLogged = false
+    /** Paketten tanınan oyunun son satırının (ya da tanınmasının) zamanı (ms; [STALE_MS]). */
+    private var ownAt = 0L
+    /** Paketten tanınan oyunun son satırından beri başka oyunların paketlerine düşen satırlar (oyun anahtarıyla). */
+    private val othersSince = HashMap<String, Int>()
+    private var lastChange: String? = null
+
+    /** Son değişikliğin günlük satırı ([noteLine] ya da [noteScreenText] true döndürünce): ilk tanınmada [recognizedLog], sonra [changedLog]. */
+    val changeLine: String? get() = synchronized(lock) { lastChange }
 
     /** Havuza giden oyun: PS5'in bildirdiği, yoksa kullanıcının seçtiği, yoksa paketten tanınan. */
     val current: RunningGame? get() = synchronized(lock) { console ?: chosen ?: pack }
@@ -59,20 +69,74 @@ class GameSense {
 
     /**
      * Bir satır gösterildi. [packId]/[title]: satır yalnız tek bir pakette bulunan anahtarla geldiyse o paket
-     * ([GamePackLibrary.takeDistinctiveHit]); motorla çevrildiyse ya da birkaç pakette ortaksa null. Oyun yeni tanındıysa true.
+     * ([GamePackLibrary.takeDistinctiveHit]); motorla çevrildiyse ya da birkaç pakette ortaksa null. Oyun bu satırla
+     * tanındıysa, başka oyuna geçildiyse ya da bırakıldıysa true (günlük satırı [changeLine]). Bir oyunun asıl paketi ile
+     * "(ek satırlar)" paketi aynı oyundur.
      */
-    fun noteLine(packId: String?, title: String?): Boolean = synchronized(lock) {
+    fun noteLine(packId: String?, title: String?, now: Long = System.nanoTime() / 1_000_000): Boolean = synchronized(lock) {
         val id = packId?.takeIf { it != GENERAL_PACK }
+        seen++
         recent.addLast(id)
         while (recent.size > WINDOW) recent.removeFirst()
         if (id == null) return false
         if (title != null) titles[id] = title
-        if (id == this.packId || recent.count { it == id } < THRESHOLD) return false
-        val game = RunningGame.named(titles[id] ?: id, titleIdFromPack(id)) ?: return false
-        pack = game
-        this.packId = id
-        true
+        val game = gameOf(id) ?: return false
+        val key = gameKey(game.name)
+        val pack = pack
+        if (pack != null && key == gameKey(pack.name)) {
+            ownAt = now
+            othersSince.clear()
+            return false
+        }
+        val before = console ?: chosen ?: pack
+        if (recent.count { it != null && gameKey(gameOf(it)?.name) == key } >= THRESHOLD) {
+            this.pack = game
+            this.packId = id
+            ownAt = now
+            othersSince.clear()
+            lastChange = if (pack == null) recognizedLog(game.name ?: "")
+            else changedLog(pack.name, game.name, "okunan satırlar ${game.name} paketinde")
+            return before != (console ?: chosen ?: this.pack)
+        }
+        if (pack == null) return false
+        val votes = (othersSince[key] ?: 0) + 1
+        othersSince[key] = votes
+        if (now - ownAt < STALE_MS || votes < OTHER_VOTES) return false
+        drop(everything = false)
+        lastChange = changedLog(pack.name, null, "${STALE_MS / 1000} sn'dir ${pack.name} satırı yok, $votes satır ${game.name} paketinde")
+        before != (console ?: chosen ?: this.pack)
     }
+
+    /**
+     * Ekranda okunan yazı (ek alanlar, otomatik ekran yazısı). PS5 ya da Xbox ana ekranı görülünce ([isConsoleHome])
+     * paketten tanınan oyun bırakılır: kullanıcı oyundan çıkmıştır, başka oyuna geçebilir (#1576). PS5'in bildirdiği ve
+     * kullanıcının elle seçtiği oyun değişmez. Oynanan oyun değiştiyse true (günlük satırı [changeLine]).
+     */
+    fun noteScreenText(text: String?): Boolean = synchronized(lock) {
+        val dropped = pack ?: return false
+        if (!isConsoleHome(text)) return false
+        val before = console ?: chosen ?: pack
+        drop(everything = true)
+        lastChange = changedLog(dropped.name, null, "konsolun ana ekranı görüldü")
+        before != (console ?: chosen ?: pack)
+    }
+
+    // lock altında: paketten tanınan oyun bırakılır; eski oyunun oyları onu yeniden tanımasın diye pencereden silinir (ana
+    // ekranda bütün pencere: önceki oyunun satırları yeni oyuna sayılmasın).
+    private fun drop(everything: Boolean) {
+        val key = gameKey(pack?.name)
+        pack = null
+        packId = null
+        othersSince.clear()
+        val kept = recent.map { id -> if (everything || id == null || gameKey(gameOf(id)?.name) == key) null else id }
+        recent.clear()
+        if (!everything) recent.addAll(kept)
+    }
+
+    // lock altında: paketin oyunu; "(ek satırlar)" paketi asıl oyunun adını alır ("Grand Theft Auto VI (ek satırlar)" GTA 6'dır;
+    // önceden ek paketle tanınan GTA 6'da telefon hiç aranmıyordu, #1576 günlüğü 12:34–12:51).
+    private fun gameOf(id: String): RunningGame? =
+        RunningGame.named((titles[id] ?: id).removeSuffix(GameCatalog.EXTRA_SUFFIX), titleIdFromPack(id))
 
     /**
      * PS5'in bildirdiği oyun (keşif yanıtı; bilinmiyorsa null). PS5 elle seçilenden başka bir oyun bildirirse elle seçim
@@ -101,11 +165,14 @@ class GameSense {
      */
     fun startSession() = synchronized(lock) {
         recent.clear()
+        seen = 0
         pack = null
         packId = null
         console = null
         asked = false
         phoneIdleLogged = false
+        othersSince.clear()
+        lastChange = null
         carried = chosen != null && chosenWhileRunning
         running = true
     }
@@ -123,7 +190,7 @@ class GameSense {
 
     /**
      * GTA 6 telefonu yalnız oyun GTA 6 olarak bilinince aranır. Telefon çevirisi açık, çeviri iki dakikadır sürüyor ve oyun
-     * hiçbir yoldan bilinmiyorsa oturumda bir kez true: günlüğe [PHONE_IDLE_LOG] yazılır (#1443: telefon hiç aranmıyordu,
+     * hiçbir yoldan bilinmiyorsa oturumda bir kez true: günlüğe [phoneIdleLine] yazılır (#1443: telefon hiç aranmıyordu,
      * günlükte tek satır yoktu). Windows, Mac ve iPhone ile aynı kural.
      */
     fun shouldLogPhoneIdle(runningForMs: Long, readsPhone: Boolean): Boolean = synchronized(lock) {
@@ -131,6 +198,26 @@ class GameSense {
         phoneIdleLogged = true
         true
     }
+
+    /**
+     * Günlüğe yazılacak "telefon aranmıyor" satırı: oturumda bakılan satır sayısı ve son 20 satırda en çok oy alan paketin
+     * oyu (#1443: beta-109 günlüğünde dört dakikada yalnız üç satır GTA 6 paketindeydi, tanımaya beş gerekir; satır neden
+     * eşleşmedi diye yazıyordu). Windows, Mac ve iPhone ile aynı metin.
+     */
+    val phoneIdleLine: String
+        get() = synchronized(lock) {
+            var best: String? = null
+            var votes = 0
+            for (id in recent) {
+                if (id == null) continue
+                val count = recent.count { it == id }
+                if (count > votes) {
+                    best = id
+                    votes = count
+                }
+            }
+            phoneIdleLog(seen, votes, best?.let { titles[it] ?: it })
+        }
 
     /**
      * Xbox çevirisi başladı. Xbox çalışan oyunu bildirmez: oyun başka yoldan bilinmiyorsa kullanıcının Xbox için son seçtiği
@@ -160,9 +247,49 @@ class GameSense {
         const val GENERAL_PACK = "pool-genel"
         /** Xbox'ta son seçilen oyunun saklandığı ad (Xbox'un adından bağımsız, Xbox'a özel). */
         const val XBOX_CONSOLE = "Xbox"
-        const val PHONE_IDLE_LOG = "telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi, okunan satırlar bir oyun paketiyle eşleşmedi); GTA 6 telefonu için ana ekrandan oyunu seçin"
+        const val PHONE_IDLE_PREFIX = "telefon aranmıyor: oynanan oyun bilinmiyor"
+
+        internal fun phoneIdleLog(seen: Int, votes: Int, title: String?): String {
+            val read = if (votes > 0 && title != null) {
+                "okunan satır: $seen, yalnız $title paketinde olan: $votes, tanımak için son $WINDOW satırda $THRESHOLD gerekir"
+            } else {
+                "okunan satır: $seen, hiçbiri tek bir oyun paketinde değil"
+            }
+            return "$PHONE_IDLE_PREFIX (PS5 bildirmedi; $read; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin"
+        }
         /** Oyun okunan satırlardan tanındı (paketler kapalıyken de, #1443). */
         fun recognizedLog(name: String) = "oyun okunan satırlardan tanındı: $name"
+        /** Paketten tanınan oyun değişti ya da bırakıldı (#1576); [to] null: oyun artık bilinmiyor. */
+        fun changedLog(from: String?, to: String?, reason: String) = "oyun değişti: ${from ?: ""} → ${to ?: "bilinmiyor"} ($reason)"
+
+        /**
+         * Paketten tanınan oyun bu kadar süredir kendi paketinden satır almıyorsa ve bu arada başka bir oyunun paketine
+         * [OTHER_VOTES] satır düştüyse bırakılır (#1576: GTA 6'dan Lies of P'ye geçilince GTA 6'nın alanları ve telefon araması
+         * Lies of P'de de çalışıyordu). Başka oyun [THRESHOLD] satıra ulaşınca ona geçilir.
+         */
+        const val STALE_MS = 60_000L
+        const val OTHER_VOTES = 3
+
+        private fun gameKey(name: String?) = GameName.key(name ?: "")
+
+        private val CONSOLE_HOME_MARKS = listOf("oyunlar medya", "games media", "oyunlarim ve uygulamalarim", "my games apps")
+
+        /**
+         * PS5 ya da Xbox ana ekranının sekmeleri: "Oyunlar Medya" / "Games Media" (PS5), "Oyunlarım ve uygulamalarım" / "My
+         * games & apps" (Xbox). Yazı tanımanın düzleştirdiği Türkçe harfler de tutar ("Oyunlar Medya iqerikleri"). Oyun içi
+         * menüler ("Map Game Store Help") tutmaz. Windows, Mac ve iPhone ile aynı.
+         */
+        fun isConsoleHome(text: String?): Boolean {
+            if (text.isNullOrBlank()) return false
+            val folded = StringBuilder(text.length)
+            for (c in text.lowercase(Locale.ROOT)) {
+                if (c == '\u0307') continue // "İ" küçülünce i + nokta
+                val f = when (c) { 'ı' -> 'i'; 'ş' -> 's'; 'ğ' -> 'g'; 'ü' -> 'u'; 'ö' -> 'o'; 'ç' -> 'c'; else -> c }
+                folded.append(if (f in 'a'..'z' || f in '0'..'9') f else ' ')
+            }
+            val joined = " " + folded.split(' ').filter { it.isNotEmpty() }.joinToString(" ") + " "
+            return CONSOLE_HOME_MARKS.any { joined.contains(" $it ") }
+        }
         const val XBOX_UNKNOWN_LOG = "Xbox: oyun tanınmadı, oyuna özel okumalar (telefon) kapalı"
         fun xboxRecalledLog(name: String) = "Xbox: son seçilen oyun kullanılıyor: $name"
         fun xboxChosenLog(name: String) = "Xbox: oyun elle seçildi: $name"

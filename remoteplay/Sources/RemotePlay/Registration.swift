@@ -3,7 +3,7 @@
 import CChiaki
 import Foundation
 
-/// PS5'e kaydedilmiş bu cihazın bağlantı bilgileri. Anahtarlıkta saklanır.
+/// PS5'e (ya da PS4'e) kaydedilmiş bu cihazın bağlantı bilgileri. Anahtarlıkta saklanır.
 public struct RegisteredConsole: Codable, Equatable, Sendable {
     public let host: String
     public let name: String
@@ -15,14 +15,24 @@ public struct RegisteredConsole: Codable, Equatable, Sendable {
     /// bildirdiği MAC'ten yazılır; eski kayıtlarda yoktur ve PS5 ilk kez adıyla bulunduğunda öğrenilir. PS5 yeni adreste
     /// bununla aranır: ad değişse de, aynı adlı iki PS5 olsa da doğru PS5 bulunur.
     public let hostId: String?
+    /// libchiaki hedefi (`ConsoleTarget`): PS4 ya da PS5 ve PS4'ün protokol sürümü. PS4 desteğinden önceki kayıtlarda yok:
+    /// PS5.
+    public let target: Int?
 
-    public init(host: String, name: String, registKey: Data, morning: Data, hostId: String? = nil) {
+    public init(host: String, name: String, registKey: Data, morning: Data, hostId: String? = nil, target: Int? = nil) {
         self.host = host
         self.name = name
         self.registKey = registKey
         self.morning = morning
         self.hostId = ConsoleIdentity.normalized(hostId)
+        self.target = target
     }
+
+    /// Kayıtlı hedef (eski kayıtta PS5).
+    public var consoleTarget: Int { target ?? ConsoleTarget.ps5v1 }
+
+    /// Konsolun türü: oturumda `ps5` bayrağı, uyandırmada kapı ve aramada paket buna göre seçilir.
+    public var kind: ConsoleKind { ConsoleTarget.kind(of: consoleTarget) }
 
     /// Uyandırma için kayıt anahtarının onaltılık değeri.
     public var wakeCredential: UInt64? {
@@ -32,8 +42,26 @@ public struct RegisteredConsole: Codable, Equatable, Sendable {
 
     /// Aynı kayıt (anahtarlar, kimlik) yeni adreste.
     public func withHost(_ newHost: String) -> RegisteredConsole {
-        RegisteredConsole(host: newHost, name: name, registKey: registKey, morning: morning, hostId: hostId)
+        RegisteredConsole(host: newHost, name: name, registKey: registKey, morning: morning, hostId: hostId, target: target)
     }
+}
+
+/// Kayıt aramasının (SRC2/SRC3, UDP 9295) gidiş yolu. Windows `RegistSearch`, Android `RegistSearch` ile aynı.
+public enum RegistSearch: Equatable, Sendable {
+    /// Konsolun adresine bağlı soketten (chiaki-ng arayüzünün varsayılanı): yanıt yalnız o adres ve kapıdan alınır.
+    case direct
+    /// Konsolun adresine bağlanmamış soketten: yanıt hangi adresten gelirse alınır.
+    case open
+    /// 255.255.255.255'e yayın (chiaki-ng'nin elle kayıttaki yayın adresi): konsol doğrudan aramaya yanıt vermiyorsa.
+    /// Kayıt isteği yanıt veren adrese gider.
+    case broadcast
+}
+
+/// Kayıt planının bir adımı: aramanın hangi hedefle (`ConsoleTarget`) ve hangi yoldan gideceği.
+public struct SearchStep: Equatable, Sendable {
+    public let target: Int
+    public let mode: RegistSearch
+    public var kind: ConsoleKind { ConsoleTarget.kind(of: target) }
 }
 
 public enum Registration {
@@ -44,33 +72,134 @@ public enum Registration {
     /// reddediliyor ve kullanıcı ilk (asıl) hata yerine "Connection refused"u görüp PS5'in bağlanmayı reddettiğini
     /// sanıyordu (GitHub #590: 12 eşleştirmenin hepsinde 2. ve 3. deneme reddedildi, hiçbiri tutmadı).
     static let searchAttempts = 3
+    static let broadcastHost = "255.255.255.255"
+
+    /// Kaçıncı denemede aramanın hangi yoldan gideceği. PS5: hep `.direct` (değişmedi). PS4: önce doğrudan, yanıt yoksa
+    /// bağlanmamış soketten, o da yanıtsızsa yayınla (IPv6 adreste yayın yok). İlk gerçek PS4 denemesinde (#1576, Windows
+    /// beta.117) PS4 aramada bulundu ama doğrudan kayıt aramasına üç kez yanıt vermedi.
+    static func searchMode(kind: ConsoleKind, attempt: Int, host: String) -> RegistSearch {
+        if kind == .ps5 || attempt <= 1 { return .direct }
+        if attempt == 2 || host.contains(":") { return .open }
+        return .broadcast
+    }
+
+    /// Aramanın gönderileceği adres: yayında 255.255.255.255, yoksa konsolun adresi.
+    static func searchHost(_ host: String, mode: RegistSearch) -> String { mode == .broadcast ? broadcastHost : host }
+
+    /// Konsol aramaya yanıt verdikten sonra mı düştü (kod, hesap, bağlantı ya da yanıt hatası).
+    static func consoleAnswered(_ kind: RegistrationError.Kind) -> Bool {
+        [.wrongAccount, .wrongCode, .inUse, .versionMismatch, .consoleCrashed, .pairingClosed, .connectFailed, .noReply]
+            .contains(kind)
+    }
+
+    /// Önceki denemenin hatası mı gösterilsin: yedek yol (bağlanmamış soket, yayın) konsola hiç ulaşmadan düştüyse (ör.
+    /// yayın bu ağda gönderilemedi, iPhone'da yayın izni yok) asıl hata önceki denemenin "yanıt vermedi"sidir.
+    static func keepPrevious(_ previous: RegistrationError.Kind, current: RegistrationError.Kind, mode: RegistSearch) -> Bool {
+        mode != .direct && previous == .noAnswer && !consoleAnswered(current)
+    }
+
+    /// Yedek yolla yapılan denemenin günlük satırı.
+    static func searchNote(kind: ConsoleKind, mode: RegistSearch, attempt: Int) -> String {
+        switch mode {
+        case .open: return "\(kind.displayName) kayıt araması bağlanmamış soketle (deneme \(attempt))"
+        case .broadcast: return "\(kind.displayName) kayıt araması ağa yayınla, \(broadcastHost) (deneme \(attempt))"
+        case .direct: return "\(kind.displayName) kayıt araması doğrudan (deneme \(attempt))"
+        }
+    }
 
     /// Bu hatadan sonra aynı kodla yeniden denensin mi.
     static func shouldRetry(_ error: RegistrationError, attempt: Int) -> Bool {
         error.kind == .noAnswer && attempt < searchAttempts
     }
 
-    /// PS5'in "Cihazı Bağla" ekranındaki 8 haneli kodla kayıt olur. Başarısızlıkta `RegistrationError`; her deneme
-    /// ve sonucu remoteplay.log'a yazılır.
-    public static func register(host: String, accountId: Data, pin: UInt32) async throws -> RegisteredConsole {
-        RemotePlayLog.write("PS5 kaydı başlıyor: \(host), hesap kimliği \(accountId.base64EncodedString())")
+    /// Kayıt aramasının adımları. Hedef biliniyorsa o türün yolları (`searchMode`: PS5 hep doğrudan; PS4 doğrudan,
+    /// bağlanmamış soket, yayın). Bilinmiyorsa (elle yazılan adres yoklamaya yanıt vermedi, kullanıcı "Otomatik" bıraktı) iki
+    /// tür sırayla: PS5 doğrudan, PS4 doğrudan, PS5 doğrudan, PS4 bağlanmamış soket, PS5 doğrudan, PS4 yayın (#1672).
+    static func searchSteps(target: Int?, host: String) -> [SearchStep] {
+        if let target {
+            let kind = ConsoleTarget.kind(of: target)
+            return (1...searchAttempts).map { SearchStep(target: target, mode: searchMode(kind: kind, attempt: $0, host: host)) }
+        }
+        return zip(searchSteps(target: ConsoleTarget.ps5v1, host: host), searchSteps(target: ConsoleTarget.ps4v10, host: host))
+            .flatMap { [$0.0, $0.1] }
+    }
+
+    /// Bu adımdan sonra plan sürsün mü: arama yanıtsız kaldıysa ya da yedek yol (bağlanmamış soket, yayın) konsola
+    /// ulaşmadan düştüyse sıradaki adım denenir. Konsol yanıt verdiyse (kod, hesap, bağlantı) durulur.
+    static func continues(_ kind: RegistrationError.Kind, mode: RegistSearch, last: Bool) -> Bool {
+        !last && (kind == .noAnswer || (mode != .direct && !consoleAnswered(kind)))
+    }
+
+    /// Hatanın konsol türü: hedef biliniyorsa onun türü; bilinmiyorsa yalnız konsol bu türün aramasına gerçekten yanıt
+    /// verdiyse o adımın türü. "Connection refused" (`pairingClosed`) türü göstermez (kapı kapalı): nil.
+    static func failureKind(target: Int?, step: SearchStep, kind: RegistrationError.Kind) -> ConsoleKind? {
+        if let target { return ConsoleTarget.kind(of: target) }
+        return consoleAnswered(kind) && kind != .pairingClosed ? step.kind : nil
+    }
+
+    /// Planın günlük satırı: tür bilinmiyorken her adım, biliniyorken yalnız yedek yollar yazılır.
+    static func stepNote(target: Int?, step: SearchStep, attempt: Int) -> String? {
+        target == nil || step.mode != .direct ? searchNote(kind: step.kind, mode: step.mode, attempt: attempt) : nil
+    }
+
+    private static func modeName(_ mode: RegistSearch) -> String {
+        switch mode {
+        case .direct: return "doğrudan"
+        case .open: return "bağlanmamış soket"
+        case .broadcast: return "yayın"
+        }
+    }
+
+    /// Planı yürütür: `once` tek bir aramayı ve kaydı dener (libchiaki; testte sahte konsol), başarısızsa
+    /// `RegistrationError` atar. Dönen kayıt yanıt veren türün hedefini taşır.
+    static func runSteps(host: String, target: Int?, log: (String) -> Void = { _ in },
+                         pause: () async -> Void = {},
+                         once: (SearchStep) async throws -> RegisteredConsole) async throws -> RegisteredConsole {
+        let steps = searchSteps(target: target, host: host)
+        if target == nil { log("Konsol türü bilinmiyor (\(host) yoklamaya yanıt vermedi): kayıt araması PS5 ve PS4 yollarıyla denenecek") }
+        var previous: RegistrationError?
+        for (index, step) in steps.enumerated() {
+            if let note = stepNote(target: target, step: step, attempt: index + 1) { log(note) }
+            do {
+                return try await once(step)
+            } catch var error as RegistrationError {
+                error.console = failureKind(target: target, step: step, kind: error.kind)
+                log("\(error.console?.displayName ?? "Konsol") kaydı başarısız (\(host), \(step.kind.displayName) \(modeName(step.mode)), deneme \(index + 1)): \(error)")
+                guard continues(error.kind, mode: step.mode, last: index == steps.count - 1) else {
+                    if let previous, keepPrevious(previous.kind, current: error.kind, mode: step.mode) { throw previous }
+                    throw error
+                }
+                if error.kind == .noAnswer { previous = error }
+            }
+            await pause()
+        }
+        throw previous ?? RegistrationError(.failed, console: target.map { ConsoleTarget.kind(of: $0) })
+    }
+
+    /// PS5'in (ya da PS4'ün) "Cihazı Bağla" ekranındaki 8 haneli kodla kayıt olur. Başarısızlıkta `RegistrationError`;
+    /// her deneme ve sonucu remoteplay.log'a yazılır.
+    ///
+    /// `target`: konsolun hedefi (`ConsoleTarget`, aramada bulunan `ConsoleInfo.target` ya da elle eklemede seçilen tür).
+    /// Verilmezse adres bir kez sorulur (PS5 ve PS4); yanıt yoksa tür bilinmiyor sayılır ve kayıt araması iki türle denenir
+    /// (#1672; eskiden PS5 sayılıyor, elle adresi yazılan PS4'e PS5 araması gidiyordu).
+    public static func register(host: String, accountId: Data, pin: UInt32, target: Int? = nil) async throws -> RegisteredConsole {
+        let resolved: Int?
+        if let target { resolved = target } else { resolved = await probeTarget(host: host) }
+        let kind = resolved.map { ConsoleTarget.kind(of: $0).displayName } ?? "Konsol"
+        RemotePlayLog.write("\(kind) kaydı başlıyor: \(host), hesap kimliği \(accountId.base64EncodedString())"
+                            + (resolved.map { kind == "PS5" ? "" : " (hedef \($0))" } ?? " (tür bilinmiyor)"))
         guard accountId.count == 8 else {
-            let error = RegistrationError(.failed, detail: "PSN account id must be 8 bytes (\(accountId.count))")
-            RemotePlayLog.write("PS5 kaydı başarısız (\(host)): \(error)")
+            let error = RegistrationError(.failed, detail: "PSN account id must be 8 bytes (\(accountId.count))",
+                                          console: resolved.map { ConsoleTarget.kind(of: $0) })
+            RemotePlayLog.write("\(kind) kaydı başarısız (\(host)): \(error)")
             throw error
         }
-        var attempt = 1
-        while true {
-            do {
-                let console = try await registerOnce(host: host, accountId: accountId, pin: pin)
-                RemotePlayLog.write("PS5 kaydı tamam (\(host)): \(console.name)")
-                return console.withHost(host)
-            } catch let error as RegistrationError {
-                RemotePlayLog.write("PS5 kaydı başarısız (\(host), deneme \(attempt)): \(error)")
-                guard shouldRetry(error, attempt: attempt) else { throw error }
-            }
-            attempt += 1
-            try? await Task.sleep(for: .milliseconds(500))
+        return try await runSteps(host: host, target: resolved, log: { RemotePlayLog.write($0) },
+                                  pause: { try? await Task.sleep(for: .milliseconds(500)) }) { step in
+            let console = try await registerOnce(host: searchHost(host, mode: step.mode), accountId: accountId, pin: pin,
+                                                 target: step.target, broadcast: step.mode != .direct)
+            RemotePlayLog.write("\(step.kind.displayName) kaydı tamam (\(host)): \(console.name)")
+            return console.withHost(host)
         }
     }
 
@@ -88,7 +217,15 @@ public enum Registration {
         return UInt32(digits)
     }
 
-    private static func registerOnce(host: String, accountId: Data, pin: UInt32) async throws -> RegisteredConsole {
+    /// Adresteki konsolun hedefi: adres PS5 ve PS4 aramasıyla bir kez sorulur; yanıt yoksa nil (tür bilinmiyor).
+    static func probeTarget(host: String) async -> Int? {
+        await Console.discover(timeout: .milliseconds(1500), host: host).first?.target
+    }
+
+    /// `broadcast`: arama bağlanmamış soketten gider, yanıt hangi adresten gelirse alınır (libchiaki
+    /// `ChiakiRegistInfo.broadcast`; `host` 255.255.255.255 ise ağın tamamına sorulur).
+    private static func registerOnce(host: String, accountId: Data, pin: UInt32, target: Int,
+                                     broadcast: Bool) async throws -> RegisteredConsole {
         let logger = ChiakiLogger()
         let regist = UnsafeMutablePointer<ChiakiRegist>.allocate(capacity: 1)
         let box = Box()
@@ -109,13 +246,14 @@ public enum Registration {
             if isError { box.errors.append(line) }
         }
 
+        box.target = target
         return try await withCheckedThrowingContinuation { continuation in
             box.continuation = continuation
             host.withCString { hostPointer in
                 var info = ChiakiRegistInfo()
-                info.target = CHIAKI_TARGET_PS5_1
+                info.target = ChiakiTarget(rawValue: numericCast(target))
                 info.host = hostPointer
-                info.broadcast = false
+                info.broadcast = broadcast
                 info.psn_online_id = nil
                 copy(accountId, into: &info.psn_account_id)
                 info.pin = pin
@@ -176,11 +314,15 @@ public enum Registration {
         /// PS5'in bildirdiği RP-Application-Reason (ör. 0x80108b09); PS5 yanıt vermediyse nil.
         public let reason: UInt32?
         public let detail: String?
+        /// Hatanın hangi konsol türüne ait olduğu (iletideki ad bununla yazılır, `ConsoleKind.label`); elle yazılan adreste
+        /// tür bilinmiyor ve konsol hiçbir aramaya yanıt vermediyse nil ("Konsol yanıt vermedi", #1672).
+        public var console: ConsoleKind?
 
-        public init(_ kind: Kind, reason: UInt32? = nil, detail: String? = nil) {
+        public init(_ kind: Kind, reason: UInt32? = nil, detail: String? = nil, console: ConsoleKind? = .ps5) {
             self.kind = kind
             self.reason = reason
             self.detail = detail
+            self.console = console
         }
 
         public var description: String { detail.map { "\(kind.rawValue): \($0)" } ?? kind.rawValue }
@@ -238,15 +380,16 @@ public enum Registration {
         return UInt32(line[range.upperBound...].prefix { $0.isHexDigit }, radix: 16)
     }
 
-    /// libchiaki'nin bitiş olayından sonuç (testlerde olay elle kurulur).
+    /// libchiaki'nin bitiş olayından sonuç (testlerde olay elle kurulur). `target`: kaydın istendiği hedef (kayda yazılır).
     static func result(type: ChiakiRegistEventType, host: ChiakiRegisteredHost?, reason: UInt32?,
-                       errors: [String]) -> Result<RegisteredConsole, RegistrationError> {
+                       errors: [String], target: Int = ConsoleTarget.ps5v1) -> Result<RegisteredConsole, RegistrationError> {
         switch type {
         case CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS:
             guard let host else { return .failure(RegistrationError(.failed, detail: "success without host")) }
             let console = RegisteredConsole(host: "", name: string(of: host.server_nickname),
                                             registKey: data(of: host.rp_regist_key), morning: data(of: host.rp_key),
-                                            hostId: ConsoleIdentity.hostId(mac: Array(data(of: host.server_mac))))
+                                            hostId: ConsoleIdentity.hostId(mac: Array(data(of: host.server_mac))),
+                                            target: target)
             // Anahtarsız kayıt sonra bağlanamaz; başarı sayılmaz.
             guard console.registKey.contains(where: { $0 != 0 }), console.morning.contains(where: { $0 != 0 }) else {
                 return .failure(RegistrationError(.failed, detail: "empty registration key"))
@@ -263,10 +406,11 @@ public enum Registration {
         var continuation: CheckedContinuation<RegisteredConsole, Error>?
         var reason: UInt32?
         var errors: [String] = []
+        var target = ConsoleTarget.ps5v1
 
         func finish(_ event: ChiakiRegistEvent) {
             let host = event.type == CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS ? event.registered_host?.pointee : nil
-            switch Registration.result(type: event.type, host: host, reason: reason, errors: errors) {
+            switch Registration.result(type: event.type, host: host, reason: reason, errors: errors, target: target) {
             case .success(let console): resume(.success(console))
             case .failure(let error): resume(.failure(error))
             }

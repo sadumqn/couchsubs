@@ -103,3 +103,23 @@ couchsubs-packs/auto/evidence/gta-6.bin --file gta-6.bin --remote`.
 28 Kasım 2026: `gta-6` v10 bu adımla yayınlandı (v9'dan 5.728 satır silindi: 5.344 birleşik konuşmacı, 281 tekrar, 103
 büyük harf çöpü; 200 satırlık elle denetimde doğru satır silinme oranı ~%1). v9 ve silinenler listesi R2'de
 `arsiv/2026-11-28/` altında.
+
+30 Kasım 2026: `gta-6` v11 aynı adımla yayınlandı (v10'dan 499 satır silindi: 493 birleşik konuşmacı, 2 tekrar, 4 büyük
+harf çöpü; 200 satırlık elle denetimde doğru satır silinme bulunmadı, silinen her satırın parçaları temiz pakette ayrı
+satır olarak duruyor). Havuz kanıtı değişmedi. v10, eski `index.json` ve silinenler listesi R2'de `arsiv/2026-11-30/`
+altında.
+
+1 Aralık 2026: `gta-6` v12 yayınlandı (kullanıcı bildirimleri #1460, #1463, #1464): "Hey!" artık "Selam." değil
+"Hey!" (seslenme), "Got it." "Anladım." değil "Tamamdır." (eşyayı almak da olabilir), konuşmacı adı bozuk iki satır
+("Lucia! Hey!", "Jason Hey.") düzeltildi. Anahtarlar değişmedi; kanıt (`auto/evidence/gta-6.bin`) yeniden yüklendi.
+v11 ve eski `index.json` yerelde yedekte.
+
+2 Aralık 2026: `gta-6` v13 yayınlandı (#1606): duş sahnesinin tuş eylemleri diyalog gibi çevrilmişti, "Scrub" "Ezik..."
+değil "Ovala", "Move Hands" "Elleri Hareket Ettir" değil "Ellerini oynat", "Leave and Dress" "ÇIK VE GİYİN." değil
+"Çık ve giyin"; "Welcome back." "Hoş geldiniz." değil "Hoş geldin." (Jason Lucia'ya). Anahtarlar değişmedi; kanıt
+yeniden yüklendi. v12 ve eski `index.json` yerelde yedekte.
+
+3 Aralık 2026: `gta-6` v14 yayınlandı (#1606): tuş ipucu "Locals" "Lanet olsun." değil "Bölge sakinleri", ad başlığı
+"Local" "Mahallede kal!" değil "Bölge sakini", "ATM" "Hmm." değil "ATM"; Jason'ın "Yeah, let me just figure out where.
+I'll text you." satırı "Tamam, önce neresi olacağına bir bakayım. Sana mesaj atarım." Anahtarlar değişmedi; kanıt
+yeniden yüklendi. v13 ve eski `index.json` yerelde yedekte.

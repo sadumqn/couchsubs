@@ -122,6 +122,28 @@ public sealed class Reading
         new(Lines.Select(line => line with { Text = OcrNoise.Clean(line.Text, keepIdentifiers) }));
 
     /// <summary>
+    /// Satır başındaki konuşma işaretinin okunuşu atılmış hali (<see cref="OcrNoise.WithoutLeadingMark"/>). İşaret ayrı bir
+    /// parça okununca <see cref="JoiningRows"/> onu cümlenin başına yapıştırır; altyazı hattı birleşmiş satırlara uygular.
+    /// </summary>
+    public Reading WithoutLeadingMarks() =>
+        new(Lines.Select(line => line with { Text = OcrNoise.WithoutLeadingMark(line.Text) }));
+
+    /// <summary>
+    /// Latin satırda Latin harfin yerine okunan Kiril/Yunan harfler (<see cref="LatinLookalikes.Fold"/>) ve yazı tanımanın
+    /// harf hataları ("Fuck you'", "VVERE", "-r HE", "Y o!"; <see cref="OcrLetters.Repair"/>, #1576) düzeltilmiş hali.
+    /// Altyazı hattı okumanın başında uygular (Mac: Reading.withLatinLetters, Android: Reading.withLatinLetters).
+    /// </summary>
+    public Reading WithLatinLetters() =>
+        new(Lines.Select(line => line with { Text = OcrLetters.Repair(LatinLookalikes.Fold(line.Text)) }));
+
+    /// <summary>
+    /// İki kez okunan konuşan adı teke inmiş hali (<see cref="SpeakerPrefix.CollapsingRepeatedName"/>). Renkli ad ayrı parça
+    /// okunup <see cref="JoiningRows"/> ile cümleye katılabildiğinden altyazı hattı birleşmiş satırlara uygular.
+    /// </summary>
+    public Reading WithoutRepeatedNames() =>
+        new(Lines.Select(line => line with { Text = SpeakerPrefix.CollapsingRepeatedName(line.Text) }));
+
+    /// <summary>
     /// Aynı satırda yan yana okunan parçalar soldan sağa tek satır olur. Renkli konuşan adını ("Arthur:", RDR2) yazı
     /// tanıma cümleden ayrı okuyabiliyor; parçalar yalnız üst kenarlarına göre dizilince ad cümlenin sonuna düşüyor ya da
     /// ayrı blok sayılıp atılıyordu. Yatayda aralarında en çok <see cref="RowGap"/> (alan genişliğine oranla) olan
@@ -303,6 +325,12 @@ public sealed class Reading
         return candidates.Where(reading =>
         {
             if (WordCount(reading.Text) < 3) return false;
+            // Alanın yan kenarında kesilen açıklama paragrafı yükseklikten bağımsız atılır (IsCutDescription, #1411).
+            if (IsCutDescription(reading, area))
+            {
+                dropped?.Invoke(reading, CutReason);
+                return false;
+            }
             if (band is null || band.IsEmpty || band.Contains(reading.Box!.Value.PlacedIn(area))
                 || !IsDescription(reading, area)) return true;
             dropped?.Invoke(reading, OffBandReason);
@@ -610,6 +638,34 @@ public sealed class Reading
     /// <summary>Menü açıklaması sayılmak için en az sözcük (<see cref="IsDescription"/>).</summary>
     internal const int DescriptionWords = 8;
 
+    /// <summary>
+    /// Ortalanmamış blok, okunan alanın sağ kenarında kesilmiş açıklama paragrafı mı: en az iki satır, sol kenarları hizalı
+    /// (yarım satır boyu), en az <see cref="DescriptionWords"/> sözcük, konuşan adı yok ve bir satırı alanın sağ kenarına
+    /// (<see cref="CutEdge"/>) dayanıp cümleyi bitirmeden kesiliyor. Paragraf alanın dışına taşıyor: oyunun altyazısı değil,
+    /// yanındaki panelin açıklamasıdır. Altyazının okunduğu yüksekliğe (SubtitleBand) bakılmaz; uzun yan konuşmalar o
+    /// yüksekliği yukarı taşıyınca panel açıklaması (<see cref="IsDescription"/>) yükseklikte sayılıyordu. Kullanıcı
+    /// bildirimi (#1411, Mac beta.122, GTA 6, "Yalnızca oyun paketi"; alan x 0,14-0,86): Ayarlar › Görüntü'deki açıklama
+    /// alanın sağ kenarında kesik ("Applies boosted colors on trails to ass / and colorblindness.") okunuyor, pakette de
+    /// bulunduğu için altyazı kutusunda çevriliyordu. Mac/iPhone ve Android aynı.
+    /// </summary>
+    internal static bool IsCutDescription(Reading block, TextBox area)
+    {
+        if (block.Lines.Count < 2 || IsSpoken(block) || WordCount(block.Text) < DescriptionWords) return false;
+        if (block.Lines.Any(line => line.Box is null)) return false;
+        if (!block.Lines.Any(line => line.Box!.Value.Right >= 1 - CutEdge && !SceneText.LooksSpoken(line.Text))) return false;
+        var boxes = block.Lines.Select(line => line.Box!.Value.PlacedIn(area)).ToList();
+        var lefts = boxes.Select(box => box.Left).ToList();
+        return lefts.Max() - lefts.Min() <= (boxes[0].Bottom - boxes[0].Top) / 2;
+    }
+
+    /// <summary>
+    /// <see cref="IsCutDescription"/>: satır kutusunun sağ kenarı okunan alanın sağ kenarına bu kadar yakınsa (alan
+    /// genişliğine oranla) satır alanın kenarında kesilmiş sayılır.
+    /// </summary>
+    internal const double CutEdge = 0.02;
+
+    internal const string CutReason = "ortalanmamış, alanın kenarında kesik açıklama paragrafı (menü açıklaması)";
+
     private static bool IsSpoken(Reading block) => SpeakerPrefix.Parse(block.Lines[0].Text) is not null;
 
     /// <summary>Ayrı konuşma blokları arasındaki en büyük boşluk (satır yüksekliğine oranla).</summary>
@@ -747,7 +803,166 @@ public static class ButtonPrompts
         if (Verbs.Contains(first) && tokens.Count is >= 2 and <= 10 &&
             (Buttons.Contains(tokens[1]) || Lookalikes.Contains(tokens[1])))
             return true;
-        return IsIconPrompt(tokens, line);
+        return IsIconPrompt(tokens, line) || IsGlyphPrompt(line) || IsGlyphBar(line) || IsColonGlyphPrompt(line)
+            || IsColonActionPrompt(line);
+    }
+
+    /// <summary>
+    /// Simgenin iki noktaya yapışık okunuşu: satır başında ya da boşluktan sonra en çok iki karakter (satır başında üç),
+    /// ardından boşluksuz iki nokta ve büyük harf ("A:Rest", "):Marker", "L :Map", ":Zoom", "Ove :Back").
+    /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex ColonMark =
+        new(@"^[^\s:]{3}\s?:(?=\p{Lu})|(?:^|(?<=\s))(?:[^\s:]{1,2}\s?)?:(?=\p{Lu})", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>Eylemin ilk harfine yapışık okunan simge ("ATouch grace": Xbox Ⓐ).</summary>
+    private static readonly System.Text.RegularExpressions.Regex GluedGlyph =
+        new(@"^[AXYB](?=\p{Lu}\p{Ll}{2,}(?:\s|$))", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Elden Ring (#1677): "Ⓐ:Rest at site of grace" ipucunda tuş simgesi tek harf okunup iki noktaya ve eyleme yapışıyor
+    /// ("A:Rest at site of grace", "O :Remove", "A:Open"), simge kimi zaman eylemin ilk harfine yapışıyor ("ATouch grace"),
+    /// sağ alttaki tuş çubuğu da tek satırda birden çok "simge :Eylem" çifti okunuyordu ("):Marker :Sites of grace L :Map Menu
+    /// :Zoom"); satırlar altyazı gibi çevriliyordu. İpucu: iki noktadan hemen sonra (boşluksuz) büyük harf gelen simge izi
+    /// satır başındaysa en çok altı sözcüklük eylem, satırda en az iki iz varsa tuş çubuğu ("itch display (mid) :Switch view
+    /// (right) 9 Simple view J:Help"), tek iz satır ortasındaysa önünde küçük harfle başlayan kesik sözcük ("t view :Help");
+    /// ya da satır başında A/X/Y/B eylemin büyük harfine yapışık ("ARest at site of grace"), en çok altı sözcük. Cümle sonu noktalaması, soru/ünlem, tırnak taşıyan satır ve iki
+    /// noktadan sonra boşluk bırakan konuşan adı ("O: Listen to me") ipucu değildir (Mac: ButtonPrompts.isColonActionPrompt,
+    /// Android: isColonActionPrompt).
+    /// </summary>
+    internal static bool IsColonActionPrompt(string line)
+    {
+        var trimmed = line.Trim();
+        if (trimmed.Any(c => "!?\"“”".Contains(c)) || SubtitleStabilizer.EndsSentence(trimmed)) return false;
+        var marks = ColonMark.Matches(trimmed);
+        var words = WithoutColonGlyphs(trimmed).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Where(word => word.Any(char.IsLetter)).ToList();
+        // Tuş çubuğunun başında simgenin harf kırıntısı kalabilir ("ck O:Remove A:Switch view").
+        if (marks.Count >= 2) return words.Count is > 0 and <= 16;
+        if (words.Count is 0 or > 6) return false;
+        var upper = char.IsUpper(words[0][0]);
+        // Tek iz satır başında değilse önündeki kesik sözcük küçük harfle başlar ("t view :Help", "t 9 :Detailed view").
+        if (marks.Count == 1) return marks[0].Index == 0 ? upper : !upper;
+        return upper && GluedGlyph.IsMatch(trimmed) && !trimmed.Any(c => ",;:".Contains(c));
+    }
+
+    /// <summary>
+    /// Satırdan iki noktaya yapışık simge izleri ve eyleme yapışık simge harfi atılmış hali ("A:Rest at site of grace" →
+    /// "Rest at site of grace", "ATouch grace" → "Touch grace"); öğrenilen ipucunun simgesiz okunuşu bununla tanınır
+    /// (<see cref="LearnedPrompts"/>). İz yoksa satır aynen döner (Mac: withoutColonGlyphs).
+    /// </summary>
+    internal static string WithoutColonGlyphs(string line)
+    {
+        var trimmed = line.Trim();
+        var text = ColonMark.Replace(trimmed, " ");
+        if (text == trimmed) text = GluedGlyph.Replace(trimmed, "");
+        return string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ColonGlyph =
+        new(@"^[^\s:]\s*:\s*\p{Lu}[\p{Lu}'’\-]+(?:\s+\p{Lu}[\p{Lu}'’\-]*){0,5}$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// Mortal Shell II (#1576, beta.121): "◯ : SPEAK WITH DAISY" ipucunda tuş simgesi tek karakter okunuyor ("O :SPEAK WITH
+    /// DAISY", "e: SPEAK WITH BASIL", "e: LISTEN") ve satır altyazı gibi çevriliyordu. Tek karakterlik simge, iki nokta ve
+    /// en çok altı BÜYÜK HARFLİ sözcük (cümle sonu noktalaması yok) tuş ipucudur. Konuşan adı en az iki harflidir, dokunulmaz
+    /// (Mac: ButtonPrompts.isColonGlyphPrompt, Android: isColonGlyphPrompt).
+    /// </summary>
+    internal static bool IsColonGlyphPrompt(string line) => ColonGlyph.IsMatch(line.Trim());
+
+    /// <summary>
+    /// Lies of P (#1576, beta.117): tuş çubuğunda simgeler satırın ortasında da durur; yazı tanıma onları ayraçlı harf/rakam
+    /// ("(U) Equip (O Unequip Rotate (e) Charactc", "Unequip IP] R2) Rotate RQ) Characte"), tuş adı ("Rotate R3 Character")
+    /// ya da tek harf ("Back D U Next") okuyordu; <see cref="IsGlyphPrompt"/> yalnız baştaki/sondaki kalıntıyı tanıdığı için
+    /// çubuk altyazı gibi çevriliyordu. Simge sayılan parça: tuş adı, ayraçlı tek karakter ya da ayraçlı iki büyük harf/rakam
+    /// ("(U)", "IP]", "R2)"), "A"/"I" dışındaki tek büyük harf ve "•" (bu ikisinden en az iki tane gerekir); tek rakam ve
+    /// yalnız noktalama yok sayılır. Öbür bütün sözcükler büyük harfle başlıyor, simgeler arasındaki parça en çok üç, toplam
+    /// en çok sekiz sözcükse ve satırda cümle sonu, konuşmacı adı, tırnak yoksa satır tuş çubuğudur. Ayraçlı simgeyle başlayıp
+    /// fiille süren en çok beş sözcüklük satır da ipucudur ("(8) Press the button") (Mac: ButtonPrompts.isGlyphBar, Android:
+    /// isGlyphBar).
+    /// </summary>
+    internal static bool IsGlyphBar(string line)
+    {
+        if (SubtitleStabilizer.EndsSentence(line)) return false;
+        var raw = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (raw.Length < 2) return false;
+        int strong = 0, weak = 0, words = 0, run = 0;
+        var instruction = false;
+        foreach (var token in raw)
+        {
+            var core = new string(token.Where(char.IsLetterOrDigit).ToArray());
+            if (core.Length == 0)
+            {
+                if (token.Contains('•')) weak++;
+                continue;
+            }
+            var bracketed = token.IndexOfAny(Brackets) >= 0;
+            if (Buttons.Contains(core) || bracketed && (core.Length == 1 || core.Length == 2 && !core.Any(char.IsLower)))
+            {
+                strong++;
+                run = 0;
+                continue;
+            }
+            if (core.Length == 1 && !bracketed)
+            {
+                if (char.IsDigit(core[0])) continue;
+                if (char.IsUpper(core[0]) && core is not ("A" or "I"))
+                {
+                    weak++;
+                    run = 0;
+                    continue;
+                }
+            }
+            if (token.Any(c => "!?\"“”:".Contains(c))) return false;
+            if (words == 0 && strong > 0 && weak == 0 && Verbs.Contains(core)) instruction = true;
+            if (!instruction && !char.IsUpper(token[0])) return false;
+            words++;
+            run++;
+            if (instruction ? words > 5 : run > 3 || words > 8) return false;
+        }
+        return words > 0 && (strong > 0 || weak >= 2);
+    }
+
+    private static readonly char[] GlyphTrim = ['(', ')', '[', ']', '{', '}', '<', '>', '「', '」', '\'', '’', '‘', '`', '.', ',', ';'];
+
+    /// <summary>
+    /// Tuş simgesinin yazı tanımada kalan tek karakterlik okunuşu: ayraçlı tek karakter ("(8)", "(8", "x)", "(A)"),
+    /// ✕/○ benzeri ("X'", "8", "0", "o") ya da çubuk/yön tuşu harfi ("R Scroll", "L"). Artikel "A", "I" ve öteki tek
+    /// rakamlar ("1 can do that": I okunuşu) kalıntı sayılmaz (Mac: ButtonPrompts.isGlyphRemnant).
+    /// </summary>
+    /// <summary>Sözcük kumanda düğmesinin adı ya da simgesi mi ("R2", "✕", "(L1)").</summary>
+    internal static bool IsButtonName(string token) => Buttons.Contains(token.Trim(Brackets));
+
+    internal static bool IsGlyphRemnant(string token)
+    {
+        var bracketed = token.IndexOfAny(Brackets) >= 0;
+        var core = token.Trim(GlyphTrim);
+        if (core.Length == 0) return bracketed;
+        if (core.Length != 1) return false;
+        var c = core[0];
+        return bracketed || "08xXoORL".Contains(c) || (c == 'i' && token.Length == 1);
+    }
+
+    /// <summary>
+    /// Lies of P (#1576): "✕ Investigate" ipucundaki tuş "(8) Investigate", "X' Investigate", "i x) Investigate" diye
+    /// okunuyor, satır altyazı gibi çevriliyor, TV'de tuşun yerinde rakam görünüyordu. Başında en çok iki ya da sonunda
+    /// bir ayraçlı (<see cref="IsGlyphRemnant"/>) kalıntı, ardından büyük harfle başlayan, fiille başlamayan en çok üç
+    /// sözcük (ya da hepsi büyük harfle başlayan en çok altı sözcük: "0 Disagree Language Settings R Scroll") olan, cümle
+    /// sonu noktalaması, konuşmacı adı ve tırnak taşımayan satır tuş ipucudur: çevrilmez, üstü örtülmez (Mac:
+    /// ButtonPrompts.isGlyphPrompt, Android: isGlyphPrompt).
+    /// </summary>
+    internal static bool IsGlyphPrompt(string line)
+    {
+        if (line.Any(c => "!?\"“”:".Contains(c)) || SubtitleStabilizer.EndsSentence(line)) return false;
+        var raw = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (raw.Length < 2) return false;
+        var lead = 0;
+        while (lead < Math.Min(2, raw.Length - 1) && IsGlyphRemnant(raw[lead])) lead++;
+        var trail = lead == 0 && raw[^1].IndexOfAny(['(', ')', '[', ']']) >= 0 && IsGlyphRemnant(raw[^1]) ? 1 : 0;
+        if (lead + trail == 0) return false;
+        var words = raw[lead..(raw.Length - trail)].Where(token => token.Any(char.IsLetter)).ToList();
+        if (words.Count == 0 || !raw[lead].Any(char.IsLetter) || !char.IsUpper(words[0][0]) || Verbs.Contains(words[0]))
+            return false;
+        return words.Count <= 3 || (words.Count <= 6 && words.All(word => char.IsUpper(word[0])));
     }
 
     private static readonly HashSet<string> Connectors = new(StringComparer.OrdinalIgnoreCase) { "and", "or" };

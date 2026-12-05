@@ -59,13 +59,45 @@ public sealed class StickyRows
         /// atıyor, görevi altyazı olarak gönderiyordu.
         /// </summary>
         public bool Joined { get; set; }
+        /// <summary>Daha önce sabit sayılmış HUD etiketinin yeniden okunuşu (<see cref="RememberedHud"/>).</summary>
+        public bool Hud { get; set; }
     }
+
+    /// <summary>
+    /// Sabit sayılan kırıntı satırlar (<see cref="OcrNoise.IsCrumb"/>: kenardan kesilmiş HUD etiketi) oturum boyunca
+    /// hatırlanır. Lies of P (#1576, beta.117): sol alttaki "Arm of Steel" HUD yazısı alanın kenarından kesilip "rm of
+    /// Steel" okunuyor; yanında konuşma varken sabit sayılıyor ama konuşma bitip tek başına kalınca (ya da HUD solup
+    /// yeniden belirince) altyazı gibi çevriliyor, Türkçesi ("Çelik Oda") TV'de yarım dakika asılı kalıyordu (12 dakikada
+    /// 30'dan fazla kez). Hatırlanan etikete benzeyen (<see cref="HudSimilarity"/>), en çok dört sözcüklü, cümle sonu ve
+    /// konuşan adı taşımayan satır tek başına da altyazı sayılmaz. Kırıntı görev satırı olamadığı (MissionLine.IsCandidate)
+    /// için görev satırları bundan etkilenmez; konuşma (büyük harfle başlayan cümle) kırıntı olmadığı için hatırlanmaz.
+    /// </summary>
+    private readonly List<string> rememberedHud = [];
+    /// <summary>Kenardan kesilen etiketin okunuşları çok oynar ("rm of Stccl", "Irm of Steel", "of Steel").</summary>
+    public const double HudSimilarity = 0.7;
+    /// <summary>En çok bu kadar HUD etiketi hatırlanır (en eskisi düşer).</summary>
+    public const int RememberedHud = 12;
+
+    /// <summary>Son <see cref="Filter"/> çağrısında hatırlanan HUD etiketi diye yeni çıkarılan satırlar (günlük için).</summary>
+    public IReadOnlyList<string> NewlyHud { get; private set; } = [];
+
+    private static bool IsLabel(string line) =>
+        line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Count(word => word.Any(char.IsLetter)) <= 4
+        && !SubtitleStabilizer.EndsSentence(line) && SpeakerPrefix.Parse(line) is null;
+
+    private bool IsRememberedHud(string text, string line) =>
+        IsLabel(line) && rememberedHud.Any(label => TextMatch.IsSimilar(text, label, HudSimilarity));
 
     /// <summary>
     /// Eklenen satır görev sayılmak için ekrandaki en uzun satırın en çok bu kadarı olmalı (görev kısa: "Follow John");
     /// boyları yakınsa hangisinin görev olduğu bilinmez, eski kural uygulanır.
     /// </summary>
     public const double JoinedShare = 0.8;
+
+    /// <summary>Büyük harfli HUD satırının (görev başlığı) her karede başka okunuşu aynı satır sayılır (<see cref="IsHudVariant"/>).</summary>
+    public const double HudVariantSimilarity = 0.6;
+    /// <summary>HUD okunuşu sayılacak satırın en az bu kadar harfi olmalı.</summary>
+    public const int HudMinLetters = 8;
 
     private readonly List<Row> rows = [];
     /// <summary>Önceki <see cref="Filter"/> çağrısında okunan satırlar.</summary>
@@ -81,14 +113,26 @@ public sealed class StickyRows
     public Reading Filter(Reading reading, long time)
     {
         var newly = new List<string>();
+        var newlyHud = new List<string>();
+        var hud = new bool[reading.Lines.Count];
         var matched = new List<Row?>();
         var used = new HashSet<Row>();
         var created = new List<int>();
+        // Okumanın bir satırının tam eşleştiği satırlar başka satırın gevşek (HUD) eşi olamaz.
+        var exact = new HashSet<Row>();
+        foreach (var line in reading.Lines)
+        {
+            var text = TextMatch.Normalize(line.Text);
+            if (text.Length < 3) continue;
+            var hit = rows.FirstOrDefault(r => TextMatch.IsSimilar(text, r.Text));
+            if (hit is not null) exact.Add(hit);
+        }
         foreach (var line in reading.Lines)
         {
             var text = TextMatch.Normalize(line.Text);
             if (text.Length < 3) { matched.Add(null); continue; }
-            var row = rows.FirstOrDefault(r => !used.Contains(r) && TextMatch.IsSimilar(text, r.Text));
+            var row = rows.FirstOrDefault(r => !used.Contains(r) && TextMatch.IsSimilar(text, r.Text))
+                ?? rows.FirstOrDefault(r => !used.Contains(r) && !exact.Contains(r) && IsHudVariant(line.Text, r));
             if (row is null) { row = new Row(text, line.Text, time); rows.Add(row); created.Add(matched.Count); }
             else if (text.Length >= row.Text.Length + 3)
             {
@@ -99,10 +143,19 @@ public sealed class StickyRows
             row.LastSeen = time;
             row.Raw = line.Text;
             used.Add(row);
+            if (row.Hud || !row.Sticky && IsRememberedHud(text, line.Text))
+            {
+                if (!row.Hud) newlyHud.Add(line.Text);
+                row.Hud = true;
+                hud[matched.Count] = true;
+                matched.Add(null);
+                continue;
+            }
             matched.Add(row);
         }
         var present = matched.OfType<Row>().ToList();
-        foreach (var i in created) matched[i]!.Joined = Joins(reading, matched, i, present, time);
+        foreach (var i in created)
+            if (matched[i] is { } fresh) fresh.Joined = Joins(reading, matched, i, present, time);
         previous = present;
         for (var i = 0; i < matched.Count; i++)
         {
@@ -113,19 +166,45 @@ public sealed class StickyRows
             {
                 row.Sticky = true;
                 newly.Add(reading.Lines[i].Text);
+                var label = reading.Lines[i].Text;
+                if (row.Crumb && IsLabel(label) && TextMatch.Normalize(label).Length >= 6 &&
+                    !rememberedHud.Any(known => TextMatch.IsSimilar(row.Text, known)))
+                {
+                    rememberedHud.Add(row.Text);
+                    if (rememberedHud.Count > RememberedHud) rememberedHud.RemoveAt(0);
+                }
             }
         }
         // Konuşan adıyla başlayan satır ("JASON: …") her zaman altyazıdır: görev/HUD sayılıp atılmaz (Mac/iPhone, Android
         // ile aynı).
         newly.RemoveAll(text => SpeakerPrefix.Parse(text) is not null);
         NewlySticky = newly;
+        NewlyHud = newlyHud;
         var lingering = Lingering(reading, matched);
         var spoken = reading.Lines.Select(line => SpeakerPrefix.Parse(line.Text) is not null).ToList();
-        var kept = reading.Lines.Where((_, i) => spoken[i] || matched[i] is not { Sticky: true } && !lingering[i]).ToList();
+        var kept = reading.Lines.Where((_, i) => !hud[i] && (spoken[i] || matched[i] is not { Sticky: true } && !lingering[i])).ToList();
         Removed = [.. reading.Lines.Where((_, i) => !spoken[i] && (matched[i] is { Sticky: true } || lingering[i]))];
         rows.RemoveAll(r => time - r.LastSeen > ForgetAfterMs);
         return kept.Count == reading.Lines.Count ? reading : new Reading(kept);
     }
+
+    /// <summary>
+    /// Büyük harfli HUD satırının (görev başlığı, yer adı) başka okunuşu mu. Süslü yazı tipindeki "• GOODTIME STATE «"
+    /// her karede başka okunuyor ("GOGUTINE STATE", "SOSTIME STATE"); her okunuşu yeni satır sayılınca eski satır kuralı
+    /// (<see cref="LingerMs"/>) onu tanımıyor, satır altyazının başına yapışıp çevriliyordu (GTA 6 Mac günlüğü). Yalnız
+    /// küçük harfsiz, en az <see cref="HudMinLetters"/> harfli satırlar gevşek eşlenir. Mac ve Android aynı.
+    /// </summary>
+    private static bool IsHudVariant(string raw, Row row)
+    {
+        if (!IsHud(raw) || !IsHud(row.Raw)) return false;
+        var text = TextMatch.Normalize(raw);
+        return TextMatch.IsSimilar(text, row.Text, HudVariantSimilarity)
+            || TextMatch.IsSimilar(text, TextMatch.Normalize(row.Raw), HudVariantSimilarity);
+    }
+
+    /// <summary>Etiket biçimi de gerekir (<see cref="IsLabel"/>): tümü büyük harfli altyazıda benzer konuşma cümleleri tek satır sayılmasın.</summary>
+    private static bool IsHud(string raw) =>
+        raw.Count(char.IsLetter) >= HudMinLetters && !raw.Any(char.IsLower) && IsLabel(raw);
 
     /// <summary>
     /// Yeni satır (<paramref name="index"/>) ekrandaki konuşmanın altına eklenen görev yazısı mı (bkz.
@@ -216,6 +295,8 @@ public sealed class StickyRows
         rows.Clear();
         previous = [];
         NewlySticky = [];
+        NewlyHud = [];
         Removed = [];
+        rememberedHud.Clear();
     }
 }

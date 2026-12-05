@@ -146,6 +146,35 @@
     return out;
   }
 
+  // getAllInputStatus'u sorar; callback(sıralı liste) ya da yanıt gelmez/bozuksa callback(null). En çok 3 sn.
+  function readInputs(callback) {
+    var done = false;
+    var bridge = null;
+    function finish(ranked) {
+      if (done) return;
+      done = true;
+      var kept = window.__eimBridges || [];
+      for (var i = kept.length - 1; i >= 0; i--) if (kept[i] === bridge) kept.splice(i, 1);
+      callback(ranked);
+    }
+    try {
+      bridge = new PalmServiceBridge();
+      bridge.onservicecallback = function (msg) {
+        var devices;
+        try { devices = JSON.parse(msg).devices || []; } catch (e) { return finish(null); }
+        var ranked = rankInputs(devices);
+        knownInputs = ranked;
+        finish(ranked);
+      };
+      // Köprü nesnesi çöpe gitmesin diye geri çağrı gelene kadar tutulur (aynı anda iki soru olabilir).
+      (window.__eimBridges = window.__eimBridges || []).push(bridge);
+      bridge.call('luna://com.webos.service.eim/getAllInputStatus', '{}');
+      setTimeout(function () { finish(null); }, 3000);
+    } catch (e) {
+      finish(null);
+    }
+  }
+
   // --- HDMI görüntüsünün gözcüsü ---
   // HDMI girişi <video> ile (ext://hdmi) gösterilir. Görüntü oyunun ortasında kesilirse (ekran siyah, altyazı geliyor,
   // oyun arkada sürüyor) ya da uygulama arka plandan dönünce <video> kendiliğinden toparlanmıyordu; görüntü oynamayınca TV
@@ -698,6 +727,60 @@
   function readSoundAtLaunch() {
     if (soundEnabled()) return;
     try { readSoundSettings(); } catch (e) {}
+  }
+
+  // --- TV'nin görüntü ayarı (yalnız tanı) ---
+  // X, 28 Kas (webOS 10.3.2-33, iki kullanıcı): "çeviri/altyazı başlayınca ekran kararıyor"; bir başka kullanıcı:
+  // "uygulama açılınca TV'nin oyun modu kapanıyor, HGiG kayboluyor". beta-106'dan (TV uygulaması 0.9.123) bu yana
+  // HDMI yoluna (<video> ext://hdmi, kurma/yeniden kurma), görünüme ve Luna çağrılarına giren tek değişiklik 0.9.126'nın
+  // (#1427) 1920 ve daha geniş ekranda görünüme DOKUNMAMASI ve günlük satırları; görüntü ayarına, tam ekrana, ekran
+  // koruyucuya ya da uygulamanın öne gelmesine dokunan bir şey yok. Uygulama içindeki HDMI görüntüsü TV'nin kendi HDMI
+  // girişinin değil, uygulamanın oynatıcısının görüntü ayarıyla çizilir: TV'nin girişe bağlı Oyun Optimize Edici, HGiG,
+  // ALLM ve VRR ayarları orada yok; görüntü modu, enerji tasarrufu ve HDR ton eşlemesi uygulamanın kendi ayarıdır
+  // (webOS davranışı; sayfa bunu değiştiremez). Günlükte TV'nin hangi görüntü modunda ve enerji tasarrufunda olduğu
+  // yoktu. Artık açılışta (HDMI <video>'su yokken) settingsservice'e bir kez abone olunur; görüntü başlayınca TV modu
+  // değiştirirse (ör. standard → hdrStandard) değişiklik TV'nin kendisinden gelir, sayfa görüntü oynarken yeni istek
+  // yapmaz (#643). Günlükte "tv picture pictureMode eco", "tv picture energySaving auto"; izin yoksa "denied". Anahtarlar
+  // ayrı sorulur (tanınmayan anahtar ötekini bozmasın), anahtar başına en çok PICTURE_LOG_MAX satır.
+  var PICTURE_KEYS = ['pictureMode', 'energySaving'];
+  var PICTURE_LOG_MAX = 8;
+  var tvPicture = { values: {}, logged: {} };
+
+  function notePictureSetting(key, value) {
+    if (tvPicture.values[key] === value) return;
+    tvPicture.values[key] = value;
+    tvPicture.logged[key] = (tvPicture.logged[key] || 0) + 1;
+    if (tvPicture.logged[key] <= PICTURE_LOG_MAX) tvLog('tv picture ' + key + ' ' + value);
+  }
+
+  function watchPictureKey(key) {
+    try {
+      var bridge = new PalmServiceBridge();
+      bridge.onservicecallback = function (msg) {
+        try {
+          var reply = JSON.parse(msg) || {};
+          var value = reply.settings && reply.settings[key];
+          if (value !== undefined && value !== null && value !== '') notePictureSetting(key, String(value).slice(0, 24));
+          else if (reply.returnValue === false) {
+            notePictureSetting(key, 'denied' + (reply.errorCode ? ' ' + reply.errorCode : ''));
+          }
+        } catch (e) {}
+      };
+      bridge.call('luna://com.webos.settingsservice/getSystemSettings',
+        JSON.stringify({ category: 'picture', keys: [key], subscribe: true }));
+      window['__picture_' + key] = bridge;
+    } catch (e) {}
+  }
+
+  function watchPictureSettings() {
+    for (var i = 0; i < PICTURE_KEYS.length; i++) watchPictureKey(PICTURE_KEYS[i]);
+  }
+
+  function pictureText() {
+    var mode = tvPicture.values.pictureMode;
+    var energy = tvPicture.values.energySaving;
+    if (!mode && !energy) return '';
+    return ' · pic ' + (mode || '?') + ' es ' + (energy || '?');
   }
 
   function buildVideo() {
@@ -1290,6 +1373,8 @@
       try { register(); } catch (e) {}
       // Ses durumu açılışta, HDMI <video>'su kurulmadan önce bir kez okunur (yalnız tanı; bkz. readSoundAtLaunch).
       readSoundAtLaunch();
+      // TV'nin görüntü modu ve enerji tasarrufu (yalnız tanı; bkz. watchPictureSettings).
+      watchPictureSettings();
     },
 
     launchParams: function () {
@@ -1359,7 +1444,7 @@
     // Bilgi panelindeki ikinci tanı satırı: HDMI görüntüsünün durumu, yeniden kurma sayısı, son hata, webOS sürümü,
     // ekran ve görüntü modu (LG'de hep "in-app": PS5 uygulamanın içinde, ext://hdmi <video> ile).
     diagnostics: function () {
-      return hdmiText() + ' · ' + systemText() + ' · ' + screenText() + ' · mode ' + DISPLAY_MODE;
+      return hdmiText() + ' · ' + systemText() + ' · ' + screenText() + ' · mode ' + DISPLAY_MODE + pictureText();
     },
 
     // Birim testi için (scripts/tv-webos-hdmi.test.js).
@@ -1377,31 +1462,24 @@
     // callback(port, label, connected, candidates): candidates görüntü gelmezse sırayla denenecek girişlerdir
     // (app.js). Bulamazsa callback'i null ile çağırır.
     findConsolePort: function (callback) {
-      var done = false;
-      function finish(port, label, candidates) {
-        if (done) return;
-        done = true;
-        callback(port, label, undefined, candidates || []);
-      }
-      try {
-        var bridge = new PalmServiceBridge();
-        bridge.onservicecallback = function (msg) {
-          var devices;
-          try { devices = JSON.parse(msg).devices || []; } catch (e) { return finish(null); }
-          var ranked = rankInputs(devices);
-          knownInputs = ranked;
-          var pick = ranked[0] && ranked[0].rank < RANK_NONE ? ranked[0] : null;
-          var candidates = ranked.filter(function (d) { return d.rank < RANK_NONE; })
-            .map(function (d) { return d.port; });
-          finish(pick ? pick.port : null, pick ? pick.label : null, candidates);
-        };
-        bridge.call('luna://com.webos.service.eim/getAllInputStatus', '{}');
-        // Köprü nesnesi çöpe gitmesin diye geri çağrı gelene kadar tutulur.
-        window.__eimBridge = bridge;
-        setTimeout(function () { finish(null); }, 3000);
-      } catch (e) {
-        finish(null);
-      }
+      readInputs(function (ranked) {
+        if (!ranked) return callback(null, null, undefined, []);
+        var pick = ranked[0] && ranked[0].rank < RANK_NONE ? ranked[0] : null;
+        var candidates = ranked.filter(function (d) { return d.rank < RANK_NONE; })
+          .map(function (d) { return d.port; });
+        callback(pick ? pick.port : null, pick ? pick.label : null, undefined, candidates);
+      });
+    },
+
+    // Girişlerin anlık durumu (#1598): [{port, label, signal, console}] rankInputs sırasıyla; okunamazsa null.
+    // app.js kayıtlı girişte sinyal yoksa ya da konsol başka girişte görünüyorsa oraya geçer.
+    inputStatus: function (callback) {
+      readInputs(function (ranked) {
+        if (!ranked) return callback(null);
+        callback(ranked.map(function (d) {
+          return { port: d.port, label: d.label, signal: d.rank === 0 || d.rank === 2 || d.rank === 3, console: d.rank <= 1 };
+        }));
+      });
     },
 
     // TV'nin yerel ağdaki IPv4 adresi (kablolu öncelikli); bilinemezse null. Uygulama altyazı kaynağını bu ağda arar.

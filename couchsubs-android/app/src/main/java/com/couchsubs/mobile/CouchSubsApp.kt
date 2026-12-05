@@ -48,6 +48,8 @@ object Services {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     /** Paket listesi değişince (indirme) artar; ekranlar yeniden okur. */
     val packsVersion = MutableStateFlow(0)
+    /** Kurulu paketlerin listesi; dosyalar değişmedikçe ekranlar paketleri yeniden çözmez (#1465). */
+    private val packInfos = com.couchsubs.mobile.packs.PackInfoCache { listOf(packStore.directory, importedPacksDirectory) }
 
     /** Paket güncellemesinin durumu (iPhone'daki AppModel.PackStatus): Oyun paketleri ekranı gösterir. */
     enum class PackStatus { IDLE, DOWNLOADING, READY, OFFLINE, FAILED }
@@ -112,6 +114,8 @@ object Services {
         }
         settings = AppSettings(app)
         Backend.init(app)
+        // Yakalanmamış Java hatasının yığını files/cokme'ye ("Günlüğü gönder"in çökme bölümü); Crashlytics'e de gider.
+        com.couchsubs.mobile.core.CrashSummaries.installJavaCrashLog(crashFolder(app))
         Meta.init(app)
         applyMeasurement()
         packStore = PackStore(File(app.filesDir, "packs-remote"), packServer, bundledHashes = { bundledPackHashes(app) })
@@ -125,6 +129,9 @@ object Services {
             }
         }
         reportPreviousExits(app)
+        // Kalıcı günlük (ceviri.log) açılıştan itibaren: bağlantı ve sağlık satırları (Backend.breadcrumb) çeviri başlamadan
+        // önce de (PSN girişi, konsol araması, TV kurulumu) kalsın.
+        com.couchsubs.mobile.translation.TranslationLog.file = File(app.filesDir, com.couchsubs.mobile.translation.TranslationLog.FILE_NAME)
     }
 
     /**
@@ -135,11 +142,28 @@ object Services {
     private fun reportPreviousExits(app: Application) {
         val duringTranslation = settings.translating
         val lastHealth = settings.lastHealth
+        val since = settings.translatingSince
         settings.translating = false
+        // Bu açılışın satırları (ceviri.log artık açılıştan yazılıyor) "son satır" sayılmasın: süreç başlamadan önceki an.
+        val opened = java.util.Date(System.currentTimeMillis() - 1000)
         scope.launch(Dispatchers.IO) {
+            // Dört platformda aynı satır: "önceki oturum beklenmedik bitti: başlangıç …, süre …, son satır …" (ceviri.log'a;
+            // logcat süreçle birlikte silinir).
+            if (duringTranslation && since > 0) runCatching {
+                val log = File(app.filesDir, com.couchsubs.mobile.translation.TranslationLog.FILE_NAME)
+                val lines = com.couchsubs.mobile.core.LogShare.tail(log)?.split("\n").orEmpty()
+                val last = com.couchsubs.mobile.core.CrashSummaries.lastLogLine(lines, opened)
+                val line = com.couchsubs.mobile.core.CrashSummaries.unexpectedEndLine(java.util.Date(since), last?.first, last?.second)
+                Log.w(TAG, line)
+                if (com.couchsubs.mobile.translation.TranslationLog.file == null) com.couchsubs.mobile.translation.TranslationLog.file = log
+                com.couchsubs.mobile.translation.TranslationLog.write(line)
+            }
             settings.lastExitReportAt = Backend.reportPreviousExits(app, settings.lastExitReportAt, duringTranslation, lastHealth)
         }
     }
+
+    /** Uygulamanın kendi çökme özetleri (yakalanmamış Java hatası). */
+    fun crashFolder(context: Context): File = File(context.filesDir, "cokme")
 
     @Volatile private var bundledHashes: Map<String, String>? = null
 
@@ -193,7 +217,12 @@ object Services {
     /** Yenilemeyi şimdi yapar (bloklar); durumu ve ekranın sürümünü günceller. Sonuç ya da hata döner. */
     private fun runRefresh(force: Boolean, maxAgeMs: Long, onChanged: (() -> Unit)?): Pair<PackStore.Refresh?, Throwable?> =
         try {
+            val started = android.os.SystemClock.elapsedRealtime()
             val result = packStore.refresh(force, maxAgeMs)
+            // Paket indirme ve doğrulamanın sonucu günlükte (Mac ve Windows'taki gibi): neden indiği, değişmeyenler, inemeyenler.
+            if (!result.skipped) result.logLines().forEach {
+                Log.i(TAG, "$it (${android.os.SystemClock.elapsedRealtime() - started} ms)")
+            }
             if (result.downloaded.isNotEmpty() || result.removed.isNotEmpty()) onChanged?.invoke()
             // "Yeni bir paket geldiğinde" (Profil; iPhone ile aynı): yeni ya da güncellenen paket bildirilir.
             if (com.couchsubs.mobile.packs.PackNotice.shouldNotify(settings.notifyNewPacks, result.firstCheck, result.downloadedPacks.size,
@@ -201,14 +230,13 @@ object Services {
                 application.let { app -> com.couchsubs.mobile.packs.PackNotice.post(app, result.downloadedPacks.map { it.title }) }
             if (!result.skipped) {
                 packStatus.value = packStatus(result)
-                if (result.failed.isNotEmpty()) Log.w(TAG, "paketler inemedi: ${result.failed}")
                 packsVersion.value++
             }
             result to null
         } catch (error: Throwable) {
             // Exception değil Throwable: bellek yetmezse (OutOfMemoryError) durum "güncelleniyor"da kalıyor, düğme bir
             // daha basılamıyordu.
-            Log.w(TAG, "paketler", error)
+            Log.w(TAG, "Paketlere bakılamadı", error)
             packStatus.value = packStatus(error)
             // Ekran yeniden okusun: sunucudaki liste alınamadıysa yalnız bu telefondakiler görünür.
             packsVersion.value++
@@ -218,10 +246,30 @@ object Services {
     /** Paket ekranında gösterilen oyun; [installed] false ise sunucuda var ama henüz inmedi. */
     data class CatalogEntry(val id: String, val title: String, val entries: Int, val installed: Boolean)
 
-    /** Bu telefondaki paketler ve sunucuda olup henüz inmemiş olanlar (bloklar). Sunucu listesi alınamazsa durum yazılır. */
-    fun catalog(context: Context): List<CatalogEntry> {
-        val local = packLibrary(context).infos
-        val remote = if (BuildConfig.PACKS_URL.isBlank() || !packDownloadsEnabled) emptyList()
+    /**
+     * Bu telefondaki paketler (bloklar). Paket dosyaları son okumadan beri değişmediyse önbellekten hemen döner; eskiden
+     * ekran her açılışta bütün paketleri baştan çözüyordu (#1465). Okunamazsa (bellek yetmezse) boş liste: ekran çökmez.
+     */
+    fun installedPacks(context: Context): List<GamePackLibrary.Info> = try {
+        packInfos.get {
+            val started = android.os.SystemClock.elapsedRealtime()
+            packLibrary(context).infos.also { infos ->
+                Log.i(TAG, "Paket listesi okundu: ${infos.size} paket, ${infos.sumOf { it.entries }} satır " +
+                    "(${android.os.SystemClock.elapsedRealtime() - started} ms)")
+            }
+        }
+    } catch (error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException) throw error
+        Log.w(TAG, "Paket listesi okunamadı", error)
+        emptyList()
+    }
+
+    /** Bu telefondaki paketler, ekran için (hepsi kurulu). */
+    fun localCatalog(context: Context): List<CatalogEntry> = merge(installedPacks(context), emptyList())
+
+    /** Sunucuda olan paketler (bloklar, ağ). Alınamazsa durum yazılır ve boş liste döner. */
+    fun remotePacks(): List<com.couchsubs.mobile.packs.RemotePack> =
+        if (BuildConfig.PACKS_URL.isBlank() || !packDownloadsEnabled) emptyList()
         else try {
             packServer.list()
         } catch (error: Exception) {
@@ -229,8 +277,6 @@ object Services {
             if (packStatus.value != PackStatus.DOWNLOADING) packStatus.value = packStatus(error)
             emptyList()
         }
-        return merge(local, remote)
-    }
 
     /** Kurulu paketler, ardından sunucuda olup henüz inmemiş olanlar (aynı kimlik bir kez). */
     fun merge(local: List<GamePackLibrary.Info>, remote: List<com.couchsubs.mobile.packs.RemotePack>): List<CatalogEntry> =
@@ -264,6 +310,7 @@ object Services {
 
     /** Paket içe aktarıldı ya da silindi: ekranlar ve çalışan çeviri yeniden okur. */
     fun localPacksChanged() {
+        packInfos.invalidate()
         packsVersion.value++
         onLocalPacksChanged?.invoke()
     }

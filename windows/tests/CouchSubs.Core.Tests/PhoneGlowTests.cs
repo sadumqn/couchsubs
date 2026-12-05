@@ -38,6 +38,36 @@ public class PhoneGlowTests
         }
     }
 
+    /// <summary>
+    /// Uygulama değişince ekranın tonu kayıtlıdan çok sapar; iz kısmen tutuyorsa ışıklı ekran telefonu yine tutar (#1443,
+    /// beta.113 Windows günlüğü).
+    /// </summary>
+    [Fact]
+    public void LitScreenWithPartialPrintHoldsThePhone()
+    {
+        foreach (var item in Vectors().GetProperty("holdsWithPrint").EnumerateArray())
+        {
+            var name = item.GetProperty("name").GetString();
+            var recorded = Glow(item.GetProperty("recorded"));
+            var current = Glow(item.GetProperty("current"));
+            var similarity = item.GetProperty("similarity").GetDouble();
+            Assert.True(PhoneGlow.Holds(recorded, current, similarity) == item.GetProperty("holds").GetBoolean(), name);
+        }
+    }
+
+    /// <summary>Işık kaydının yenilenmesi: ışıklı ölçülmeyen yenileme önceki ışıklı kaydı silmez (#1443, beta.111).</summary>
+    [Fact]
+    public void GlowRefreshKeepsTheLastLitRecord()
+    {
+        static PhoneGlow.Glow? Optional(JsonElement value) => value.ValueKind == JsonValueKind.Null ? null : Glow(value);
+        foreach (var item in Vectors().GetProperty("refreshed").EnumerateArray())
+        {
+            var name = item.GetProperty("name").GetString();
+            Assert.True(PhoneGlow.Refreshed(Optional(item.GetProperty("recorded")), Optional(item.GetProperty("measured")))
+                        == Optional(item.GetProperty("result")), name);
+        }
+    }
+
     /// <summary>Sentetik kare: her yer <paramref name="background"/>, ekran kutusu <paramref name="screen"/> tonunda (null: ekran yok).</summary>
     private static Frame Scene(int width, int height, int background, int? screen, double[] box)
     {
@@ -68,7 +98,9 @@ public class PhoneGlowTests
             var name = sequence.GetProperty("name").GetString();
             int background = sequence.GetProperty("background").GetInt32(), screen = sequence.GetProperty("screen").GetInt32();
             var opener = Scene(width, height, background, screen, screenBox);
-            var tracker = new GamePhoneTracker(frame => ReferenceEquals(frame, opener) ? (pose, true) : null, glows: true);
+            // Gözlem sayılan kareler: açılış karesi ve 'seen' parçalarının kareleri.
+            var sighted = new List<Frame> { opener };
+            var tracker = new GamePhoneTracker(frame => sighted.Any(seen => ReferenceEquals(seen, frame)) ? (pose, true) : null, glows: true);
             var log = new List<string>();
             tracker.Log = log.Add;
             long t = 0;
@@ -82,6 +114,7 @@ public class PhoneGlowTests
                 var image = Scene(width, height,
                     part.TryGetProperty("background", out var b) ? b.GetInt32() : background,
                     lit ? part.TryGetProperty("screen", out var s) ? s.GetInt32() : screen : null, screenBox);
+                if (part.TryGetProperty("seen", out var seenPart) && seenPart.GetBoolean()) sighted.Add(image);
                 var openAll = part.TryGetProperty("openAll", out var all) && all.GetBoolean();
                 for (var i = 0; i < part.GetProperty("samples").GetInt32(); i++, t += GamePhoneTracker.IntervalMs)
                 {
@@ -125,6 +158,41 @@ public class PhoneGlowTests
                 var current = GamePhoneGeometry.Glow(frame, pose);
                 Assert.True(current is not null, name);
                 Assert.False(PhoneGlow.Holds(recorded!.Value, current!.Value), $"{name} ({transform}): {current}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Altyazı hattının kendi telefon takibi de karanlıkta ekran ışığıyla tutulur (izleyiciyle aynı eşikler ve süre): tutulan
+    /// telefonun satırları altyazı sayılmaz; telefon indirilince her zamanki gibi kalkar.
+    /// </summary>
+    [Fact]
+    public void SubtitlePipelineHoldsTheDarkPhoneByItsScreen()
+    {
+        var vectors = Vectors();
+        var p = Doubles(vectors.GetProperty("scene").GetProperty("pose"));
+        var pose = new GamePhoneGeometry.Pose(p[0], p[1], p[2], p[3]);
+        var handset = new ScreenPhoneCard.Handset(pose, 16.0 / 9);
+        foreach (var sequence in vectors.GetProperty("subtitle").EnumerateArray())
+        {
+            var name = sequence.GetProperty("name").GetString();
+            var keeper = new PhoneGlowKeeper();
+            ScreenPhoneCard.Handset? shown = null;
+            var misses = 0;
+            long t = 0;
+            var step = 0;
+            foreach (var item in sequence.GetProperty("steps").EnumerateArray())
+            {
+                var found = item.GetProperty("found").GetBoolean();
+                PhoneGlow.Glow? glow = item.GetProperty("glow").ValueKind == JsonValueKind.Null ? null : Glow(item.GetProperty("glow"));
+                var repeat = item.TryGetProperty("repeat", out var r) ? r.GetInt32() : 1;
+                for (var i = 0; i < repeat; i++, t += GamePhoneTracker.IntervalMs)
+                {
+                    var result = keeper.Observe(found ? pose : null, shown?.Pose, t, _ => glow);
+                    shown = SubtitlePipeline.HeldPhone(found ? handset : null, shown, ref misses, result.Holds);
+                    step++;
+                    Assert.True((shown is not null) == item.GetProperty("open").GetBoolean(), $"{name}: {step}. arama");
+                }
             }
         }
     }

@@ -212,7 +212,77 @@ class GameSenseTest {
         sense.startSession()
         sense.choose("GTA 6")
         assertFalse(sense.shouldLogPhoneIdle(130_000, readsPhone = true))
-        assertTrue(GameSense.PHONE_IDLE_LOG.startsWith("telefon aranmıyor: oynanan oyun bilinmiyor"))
+        assertTrue(sense.phoneIdleLine.startsWith(GameSense.PHONE_IDLE_PREFIX))
+    }
+
+    /**
+     * #1443 beta-109 günlüğü (paketler kapalı, PS5 oyunu bildirmedi): dört dakikada altyazı hattından 11 satır geçti, yalnız
+     * üçü ("Locals: Why you trippin'?…", iki kez "That's so sweet. / Thank you!") yalnız GTA 6 paketindeydi; tanımaya beş
+     * gerekir. Tanı satırı bunu yazar; tanıma vazgeçmez, sonra gelen satırlarla oyun tanınır (Windows, Mac, iPhone ile aynı).
+     */
+    @Test
+    fun phoneIdleLineCountsVotesAndRecognitionKeepsTryingAfterwards() {
+        val sense = GameSense()
+        sense.startSession()
+        assertEquals(
+            "telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi; okunan satır: 0, hiçbiri tek bir oyun paketinde değil; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin",
+            sense.phoneIdleLine,
+        )
+        // Extra, menü satırları, Update, Active (birkaç pakette ortak), bozuk okuma: oy yok.
+        repeat(7) { assertFalse(sense.noteLine(null, null)) }
+        assertFalse(sense.noteLine("gta-6", "Grand Theft Auto VI")) // Locals: Why you trippin'?
+        assertFalse(sense.noteLine(null, null)) // Yo Dimez performing at
+        assertFalse(sense.noteLine("gta-6", "Grand Theft Auto VI")) // That's so sweet. / Thank you!
+        assertFalse(sense.noteLine("gta-6", "Grand Theft Auto VI"))
+        assertTrue(sense.shouldLogPhoneIdle(130_000, readsPhone = true))
+        assertEquals(
+            "telefon aranmıyor: oynanan oyun bilinmiyor (PS5 bildirmedi; okunan satır: 11, yalnız Grand Theft Auto VI paketinde olan: 3, tanımak için son 20 satırda 5 gerekir; satır geldikçe yeniden deneniyor); GTA 6 telefonu için ana ekrandan oyunu seçin",
+            sense.phoneIdleLine,
+        )
+        assertNull(sense.current)
+        // Tanı satırından sonra gelen satırlar da sayılır: iki GTA 6 satırı daha gelince oyun tanınır.
+        assertFalse(sense.noteLine("gta-6", "Grand Theft Auto VI"))
+        assertTrue(sense.noteLine("gta-6", "Grand Theft Auto VI"))
+        assertEquals(GameSense.Source.PACK, sense.source)
+        assertEquals("gta 6", GameName.key(sense.current?.name ?: ""))
+    }
+
+    /**
+     * #1576 (Windows beta.116 günlüğü): GTA 6'dan PS5 ana ekranına dönüp Lies of P'ye geçilince paketten tanınan GTA 6
+     * kalıyor, GTA 6'nın alanları ve telefon araması Lies of P'de de çalışıyordu. Ortak deneme dosyası game-change.json
+     * (Windows GameSenseTests.cs ve Mac GameSenseTests.swift aynı dosyayı okur).
+     */
+    @Test
+    fun gameChangesFollowTheConsoleHomeAndOtherGamesLines() {
+        val vectors = org.json.JSONObject(Fixtures.text("game-change.json"))
+        val homes = vectors.getJSONArray("homes")
+        for (i in 0 until homes.length()) assertTrue(homes.getString(i), GameSense.isConsoleHome(homes.getString(i)))
+        val others = vectors.getJSONArray("notHomes")
+        for (i in 0 until others.length()) assertFalse(others.getString(i), GameSense.isConsoleHome(others.getString(i)))
+        val scenarios = vectors.getJSONArray("scenarios")
+        for (s in 0 until scenarios.length()) {
+            val scenario = scenarios.getJSONObject(s)
+            val sense = GameSense()
+            sense.startSession()
+            val steps = scenario.getJSONArray("steps")
+            for (n in 0 until steps.length()) {
+                val item = steps.getJSONObject(n)
+                val where = "${scenario.getString("name")} / adım ${n + 1}"
+                val at = item.optLong("at", 0L)
+                val changed = when {
+                    item.has("choose") -> {
+                        sense.choose(item.getString("choose"))
+                        false
+                    }
+                    item.has("screen") -> sense.noteScreenText(item.getString("screen"))
+                    item.isNull("line") -> sense.noteLine(null, null, at)
+                    else -> item.getJSONArray("line").let { sense.noteLine(it.getString(0), it.getString(1), at) }
+                }
+                assertEquals(where, item.getBoolean("changed"), changed)
+                assertEquals(where, if (item.isNull("game")) null else item.getString("game"), sense.current?.name)
+                if (item.has("log")) assertEquals(where, item.getString("log"), sense.changeLine)
+            }
+        }
     }
 }
 

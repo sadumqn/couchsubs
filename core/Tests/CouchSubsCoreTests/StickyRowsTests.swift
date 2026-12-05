@@ -20,6 +20,55 @@ final class StickyRowsTests: XCTestCase {
         XCTAssertEqual(rows.filter(Reading(text: "Get in the sea plane"), at: 9500).text, "Get in the sea plane")
     }
 
+    /// Lies of P (#1576, beta.117 günlüğü): kenardan kesilen HUD yazısı ("rm of Steel") konuşmanın yanında sabit sayıldıktan
+    /// sonra tek başına yeniden belirince (başka okunuşlarla da) altyazı gibi çevrilip TV'de asılı kalmaz. Görev satırı
+    /// (kırıntı değil) ve konuşma hatırlanmaz; oturum sıfırlanınca hatırlanan yazı unutulur.
+    func testRememberedHudLabelIsDroppedWhenAlone() {
+        var rows = StickyRows()
+        XCTAssertEqual(rows.filter(Reading(text: "rm of Steel"), at: 0).text, "rm of Steel")
+        XCTAssertEqual(rows.filter(Reading(text: "Gemini will restart soon.\nrm of Steel"), at: 3000).text, "Gemini will restart soon.")
+        XCTAssertEqual(rows.filter(Reading(text: "Gemini will restart soon.\nrm of Steel"), at: 6000).text, "Gemini will restart soon.")
+        XCTAssertEqual(rows.newlySticky, ["rm of Steel"])
+        XCTAssertEqual(rows.filter(Reading(text: ""), at: 9000).text, "")
+        XCTAssertEqual(rows.filter(Reading(text: "rm of Stccl"), at: 20_000).text, "")
+        XCTAssertEqual(rows.newlyHud, ["rm of Stccl"])
+        XCTAssertEqual(rows.filter(Reading(text: "Arm of Steel"), at: 20_500).text, "")
+        XCTAssertEqual(rows.filter(Reading(text: "of Steel"), at: 21_000).text, "")
+        let line = "Arm yourself with one of the weapons over there."
+        XCTAssertEqual(rows.filter(Reading(text: line), at: 22_000).text, line)
+        rows.reset()
+        XCTAssertEqual(rows.filter(Reading(text: "rm of Steel"), at: 30_000).text, "rm of Steel")
+
+        var mission = StickyRows()
+        _ = mission.filter(Reading(text: objective), at: 0)
+        _ = mission.filter(Reading(text: "Yeah!\n" + objective), at: 3000)
+        _ = mission.filter(Reading(text: "Yeah!\n" + objective), at: 6000)
+        XCTAssertEqual(mission.newlySticky, [objective])
+        _ = mission.filter(Reading(text: ""), at: 9000)
+        XCTAssertEqual(mission.filter(Reading(text: objective), at: 20_000).text, objective)
+    }
+
+    /// Büyük harfli görev başlığı her karede başka okunsa da (süslü yazı tipi) aynı satırdır: altyazının başına yapışmaz.
+    /// GTA 6 Mac günlüğü (günlükteki gerçek okunuşlar): "GOGUTINE STATE / Guess what? …" çevriliyordu.
+    func testHudVariantsStayOneRow() {
+        var rows = StickyRows()
+        let guess = "Guess what? They're never gonna tell you that, you gotta take it."
+        let hud = ["• GOODTIME STATE «", "• SOSTIME STATE", "GOOSTIME STATE", "• BOUTIME STATTO", "• DOSTIME STATE"]
+        for (k, line) in hud.enumerated() { _ = rows.filter(Reading(text: line), at: k * 400) }
+        XCTAssertEqual(rows.filter(Reading(text: "• ECODTIME STATE\n" + guess), at: 2000).text, guess)
+        XCTAssertEqual(rows.filter(Reading(text: "GOGUTINE STATE\n" + guess), at: 2200).text, guess)
+        XCTAssertEqual(rows.filter(Reading(text: guess + "\nOh my God."), at: 2400).text, guess + "\nOh my God.")
+        // Büyük/küçük harfli konuşma satırları gevşek eşlenmez.
+        var talk = StickyRows()
+        _ = talk.filter(Reading(text: "Get in the car now."), at: 0)
+        XCTAssertEqual(talk.filter(Reading(text: "Get in the boat now.\nOkay."), at: 2000).text, "Get in the boat now.\nOkay.")
+        // Tümü büyük harfli altyazının benzer cümlesi (Mortal Shell II) HUD okunuşu sayılıp eski satır diye atılmaz.
+        var caps = StickyRows()
+        _ = caps.filter(Reading(text: "WHERE IS THE KEY TO THE GATE?"), at: 0)
+        XCTAssertEqual(caps.filter(Reading(text: "WHERE IS THE KING OF THE DEAD?\nFIND HIM."), at: 2000).text,
+                       "WHERE IS THE KING OF THE DEAD?\nFIND HIM.")
+    }
+
     /// Konuşan adıyla başlayan satır uzun süre ekranda kalsa da görev/HUD sayılmaz (Windows, Android ile aynı).
     func testSpeakerLineIsNeverSticky() {
         var rows = StickyRows()

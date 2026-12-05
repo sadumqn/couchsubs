@@ -30,6 +30,10 @@ class StickyRows {
          * sözcük çevriliyordu (GitHub #715).
          */
         const val LINGER_MS = 1200L
+        /** Büyük harfli HUD satırının (görev başlığı) her karede başka okunuşu aynı satır sayılır (isHudVariant). */
+        const val HUD_VARIANT_SIMILARITY = 0.6
+        /** HUD okunuşu sayılacak satırın en az bu kadar harfi olmalı. */
+        const val HUD_MIN_LETTERS = 8
         /**
          * Eklenen satır görev sayılmak için ekrandaki en uzun satırın en çok bu kadarı olmalı (görev kısa: "Follow
          * John"); boyları yakınsa hangisinin görev olduğu bilinmez, eski kural uygulanır.
@@ -42,6 +46,10 @@ class StickyRows {
          * geç beliren ikinci satırı olabileceği için [LINGER_MS] ve devam kuralıyla sınanır.
          */
         const val CRUMB_ABOVE_MS = 500L
+        /** Kenardan kesilen HUD etiketinin okunuşları çok oynar ("rm of Stccl", "Irm of Steel", "of Steel"). */
+        const val HUD_SIMILARITY = 0.7
+        /** En çok bu kadar HUD etiketi hatırlanır (en eskisi düşer). */
+        const val REMEMBERED_HUD = 12
     }
 
     /** [raw]: satırın son okunuşu (ham); kırıntı denetimi için ([OcrNoise.isCrumb]). */
@@ -60,7 +68,32 @@ class StickyRows {
          * olarak gönderiyordu.
          */
         var joined = false
+        /** Daha önce sabit sayılmış HUD etiketinin yeniden okunuşu ([rememberedHud]). */
+        var hud = false
     }
+
+    /**
+     * Sabit sayılan kırıntı satırlar ([OcrNoise.isCrumb]: kenardan kesilmiş HUD etiketi) oturum boyunca hatırlanır. Lies
+     * of P (#1576, beta.117): sol alttaki "Arm of Steel" HUD yazısı alanın kenarından kesilip "rm of Steel" okunuyor;
+     * yanında konuşma varken sabit sayılıyor ama konuşma bitip tek başına kalınca (ya da HUD solup yeniden belirince)
+     * altyazı gibi çevriliyor, Türkçesi ("Çelik Oda") TV'de yarım dakika asılı kalıyordu (12 dakikada 30'dan fazla kez).
+     * Hatırlanan etikete benzeyen ([HUD_SIMILARITY]), en çok dört sözcüklü, cümle sonu ve konuşan adı taşımayan satır tek
+     * başına da altyazı sayılmaz. Kırıntı görev satırı olamadığı ([MissionLine.isCandidate]) için görev satırları bundan
+     * etkilenmez; konuşma (büyük harfle başlayan cümle) kırıntı olmadığı için hatırlanmaz (Mac: StickyRows.swift, Windows:
+     * StickyRows.cs).
+     */
+    private val rememberedHud = mutableListOf<String>()
+
+    /** Son [filter] çağrısında hatırlanan HUD etiketi diye yeni çıkarılan satırlar (günlük için). */
+    var newlyHud: List<String> = emptyList()
+        private set
+
+    private fun isLabel(line: String) =
+        line.split(Regex("\\s+")).count { word -> word.any { it.isLetter() } } <= 4 &&
+            !SubtitleStabilizer.endsSentence(line) && SpeakerPrefix.split(line) == null
+
+    private fun isRememberedHud(text: String, line: String) =
+        isLabel(line) && rememberedHud.any { TextMatch.isSimilar(text, it, HUD_SIMILARITY) }
 
     private val rows = mutableListOf<Row>()
     /** Önceki [filter] çağrısında okunan satırlar. */
@@ -77,13 +110,21 @@ class StickyRows {
     /** Okumanın sabit (HUD) satırları çıkarılmış hali. [time]: milisaniye saati. */
     fun filter(reading: Reading, time: Long): Reading {
         val newly = mutableListOf<String>()
+        val newlyHud = mutableListOf<String>()
+        val hud = BooleanArray(reading.lines.size)
         val matched = mutableListOf<Row?>()
         val used = mutableSetOf<Row>()
         val created = mutableListOf<Int>()
+        // Okumanın bir satırının tam eşleştiği satırlar başka satırın gevşek (HUD) eşi olamaz.
+        val exact = reading.lines.mapNotNull { line ->
+            val text = TextMatch.normalize(line.text)
+            if (text.length < 3) null else rows.firstOrNull { TextMatch.isSimilar(text, it.text) }
+        }.toSet()
         for (line in reading.lines) {
             val text = TextMatch.normalize(line.text)
             if (text.length < 3) { matched.add(null); continue }
             val row = rows.firstOrNull { it !in used && TextMatch.isSimilar(text, it.text) }
+                ?: rows.firstOrNull { it !in used && it !in exact && isHudVariant(line.text, it) }
                 ?: Row(text, line.text, time).also { rows.add(it); created.add(matched.size) }
             if (text.length >= row.text.length + 3) {
                 // Satır büyüdü (yazı yazılır gibi): yaşı yeniden başlar; okuma sapmaları (kısalıp uzama) saymaz.
@@ -93,10 +134,17 @@ class StickyRows {
             row.lastSeen = time
             row.raw = line.text
             used.add(row)
+            if (row.hud || !row.sticky && isRememberedHud(text, line.text)) {
+                if (!row.hud) newlyHud.add(line.text)
+                row.hud = true
+                hud[matched.size] = true
+                matched.add(null)
+                continue
+            }
             matched.add(row)
         }
         val present = matched.filterNotNull()
-        for (i in created) matched[i]!!.joined = joins(reading, matched, i, present, time)
+        for (i in created) matched[i]?.let { it.joined = joins(reading, matched, i, present, time) }
         previous = present
         matched.forEachIndexed { i, row ->
             if (row == null || row.sticky || time - row.since < STICKY_MS) return@forEachIndexed
@@ -104,20 +152,44 @@ class StickyRows {
             // da HUD kırıntısı yüzünden görev/HUD sayılmasın (GitHub #854).
             if (present.any { it.since - row.since >= YOUNGER_BY_MS && !it.crumb }) {
                 row.sticky = true
-                newly.add(reading.lines[i].text)
+                val label = reading.lines[i].text
+                newly.add(label)
+                if (row.crumb && isLabel(label) && TextMatch.normalize(label).length >= 6 &&
+                    rememberedHud.none { TextMatch.isSimilar(row.text, it) }) {
+                    rememberedHud.add(row.text)
+                    if (rememberedHud.size > REMEMBERED_HUD) rememberedHud.removeAt(0)
+                }
             }
         }
         // Konuşan adıyla başlayan satır ("JASON: …") her zaman altyazıdır: görev/HUD sayılıp atılmaz (Mac/iPhone, Windows
         // ile aynı).
         newly.removeAll { SpeakerPrefix.split(it) != null }
         newlySticky = newly
+        this.newlyHud = newlyHud
         val lingering = lingering(reading, matched)
         val spoken = reading.lines.map { SpeakerPrefix.split(it.text) != null }
-        val kept = reading.lines.filterIndexed { i, _ -> spoken[i] || matched[i]?.sticky != true && !lingering[i] }
+        val kept = reading.lines.filterIndexed { i, _ -> !hud[i] && (spoken[i] || matched[i]?.sticky != true && !lingering[i]) }
         removed = reading.lines.filterIndexed { i, _ -> !spoken[i] && (matched[i]?.sticky == true || lingering[i]) }
         rows.removeAll { time - it.lastSeen > FORGET_AFTER_MS }
         return if (kept.size == reading.lines.size) reading else Reading(kept)
     }
+
+    /**
+     * Büyük harfli HUD satırının (görev başlığı, yer adı) başka okunuşu mu. Süslü yazı tipindeki "• GOODTIME STATE «"
+     * her karede başka okunuyor ("GOGUTINE STATE", "SOSTIME STATE"); her okunuşu yeni satır sayılınca eski satır kuralı
+     * ([LINGER_MS]) onu tanımıyor, satır altyazının başına yapışıp çevriliyordu (GTA 6 Mac günlüğü). Yalnız küçük
+     * harfsiz, en az [HUD_MIN_LETTERS] harfli satırlar gevşek eşlenir. Mac ve Windows aynı.
+     */
+    private fun isHudVariant(raw: String, row: Row): Boolean {
+        if (!isHud(raw) || !isHud(row.raw)) return false
+        val text = TextMatch.normalize(raw)
+        return TextMatch.isSimilar(text, row.text, HUD_VARIANT_SIMILARITY) ||
+            TextMatch.isSimilar(text, TextMatch.normalize(row.raw), HUD_VARIANT_SIMILARITY)
+    }
+
+    /** Etiket biçimi de gerekir ([isLabel]): tümü büyük harfli altyazıda benzer konuşma cümleleri tek satır sayılmasın. */
+    private fun isHud(raw: String): Boolean =
+        raw.count { it.isLetter() } >= HUD_MIN_LETTERS && raw.none { it.isLowerCase() } && isLabel(raw)
 
     /**
      * Yeni satır ([index]) ekrandaki konuşmanın altına eklenen görev yazısı mı (bkz. [Row.joined]). Yazı yazılır gibi
@@ -202,6 +274,8 @@ class StickyRows {
         rows.clear()
         previous = emptyList()
         newlySticky = emptyList()
+        newlyHud = emptyList()
         removed = emptyList()
+        rememberedHud.clear()
     }
 }

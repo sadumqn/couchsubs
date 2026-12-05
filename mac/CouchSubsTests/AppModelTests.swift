@@ -112,8 +112,10 @@ final class FakeServices: AppServices {
         return Data(repeating: 1, count: 8)
     }
     var registeredPin: UInt32?
-    func register(host: String, accountId: Data, pin: UInt32) async throws -> RegisteredConsole {
+    var registeredTarget: Int??
+    func register(host: String, accountId: Data, pin: UInt32, target: Int?) async throws -> RegisteredConsole {
         registeredPin = pin
+        registeredTarget = .some(target)
         if let registerError { throw registerError }
         let console = RegisteredConsole(host: host, name: "PS5-789", registKey: Data(repeating: 0x31, count: 16), morning: Data(repeating: 2, count: 16))
         registered = console
@@ -221,6 +223,22 @@ final class FakeServices: AppServices {
     }
     func isAndroidDebugOn(host: String) async -> Bool { androidHosts.contains(host) }
     func scanAndroidTVs() async -> [String] { androidHosts }
+    /// Kablosuz hata ayıklama (#1433): mDNS'in bulacağı portlar (sırayla; nil: bulunamaz), yalnız eşleme istekleri ve
+    /// kurulumların kablosuz istekleri.
+    var wirelessPorts: [Int?] = []
+    var androidPairings: [(host: String, pairPort: Int, code: String)] = []
+    var pairingFails = false
+    var wirelessRequests: [AndroidWireless?] = []
+    func findAndroidWirelessPort(host: String) async -> Int? { wirelessPorts.isEmpty ? nil : wirelessPorts.removeFirst() }
+    func pairAndroidTV(host: String, pairPort: Int, code: String) async throws {
+        androidPairings.append((host, pairPort, code))
+        if pairingFails { throw DevModeFailure(.pairingFailed, detail: "kod yanlış") }
+    }
+    func installAndroidApp(host: String, app: BundledTVApp, open: Bool, replaceForeign: Bool, wireless: AndroidWireless?,
+                           onEvent: @escaping @Sendable (TVInstallEvent) -> Void) async throws -> String {
+        wirelessRequests.append(wireless)
+        return try await installAndroidApp(host: host, app: app, open: open, onEvent: onEvent)
+    }
     /// Her Android kurulumunda "güncelse de aç" istendi mi.
     var androidOpenRequests: [Bool] = []
     func installAndroidApp(host: String, app: BundledTVApp, open: Bool, onEvent: @escaping @Sendable (TVInstallEvent) -> Void) async throws -> String {
@@ -377,7 +395,7 @@ final class AppModelTests: XCTestCase {
         model.advance()
         model.useRemotePlayWindow()
         XCTAssertTrue(model.remotePlayMissing)
-        XCTAssertEqual(model.ps5StatusText, String(localized: "The Remote Play app isn't installed on this Mac. Download it in Settings › Picture source."))
+        XCTAssertEqual(model.ps5StatusText, String(localized: "The Remote Play app isn't installed on this Mac. Download it in Settings › Devices › Picture Source."))
         services.remotePlayInstalledResult = true
         XCTAssertFalse(model.remotePlayMissing)
         XCTAssertEqual(model.ps5StatusText, String(localized: "Reads the Remote Play window on this Mac when you start translating."))
@@ -914,11 +932,11 @@ final class AppModelRunTests: XCTestCase {
         super.tearDown()
     }
 
-    private func readyModel(_ services: FakeServices) -> AppModel {
+    private func readyModel(_ services: FakeServices, tv: LGTV = LGTV(name: "LG TV", host: "127.0.0.1")) -> AppModel {
         let store = MemoryStore()
         store.save(Data(repeating: 1, count: 8), for: StoreKey.accountId)
         store.save(RegisteredConsole(host: "192.168.1.253", name: "PS5", registKey: Data(repeating: 0x31, count: 16), morning: Data(repeating: 2, count: 16)), for: StoreKey.console)
-        store.save(LGTV(name: "LG TV", host: "127.0.0.1"), for: StoreKey.tv)
+        store.save(tv, for: StoreKey.tv)
         store.save("tv-key", for: StoreKey.tvKey)
         return AppModel(services: services, store: store, defaults: .isolated())
     }
@@ -939,6 +957,24 @@ final class AppModelRunTests: XCTestCase {
         XCTAssertEqual(keeper.reconnects, 1)
         model.stop()
         XCTAssertNil(model.tvOpenProblem)
+    }
+
+    /// X (Samsung QN70F, beta.122; 3 kişi): bu Mac'in adresi modemde değişince TV sdb'yi reddediyor, Tizen 9.0 8002'deki
+    /// açmayı yok sayıyor; ana ekran genel neden yerine iki adresi söyler.
+    func testSamsungOpenFailureFindsTheChangedHostPcIp() async throws {
+        let services = FakeServices()
+        services.samsungCheck = SamsungPreflight(info: SamsungDeveloperInfo(developerMode: true, developerIp: "192.168.1.50"),
+                                                 computerAddress: "192.168.1.34")
+        let model = readyModel(services, tv: LGTV(name: "Samsung", host: "127.0.0.1", brand: .samsung))
+        model.settings.output = .tv
+        await model.start()
+        services.onOpenResult?(.notOpened)
+        for _ in 0..<100 where model.hostPcDrift == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.tvOpenProblem, .notOpened)
+        XCTAssertEqual(model.hostPcDrift, SamsungHostPcDrift(device: "192.168.1.34", hostPcIp: "192.168.1.50"))
+        model.retryTVOpen()
+        XCTAssertNil(model.hostPcDrift)
+        model.stop()
     }
 
     /// Bekçi TV'yi yeni adreste bulunca (onMoved) açma sonucu yine ana ekrana gelir; yalnız yerine yenisi kurulan
@@ -1227,6 +1263,9 @@ final class AppModelRunTests: XCTestCase {
                        String(localized: "The PS5 ended Remote Play. While playing, choose your own main account on the PS5; don't play with the second account CouchSubs uses."))
         XCTAssertEqual(AppModel.statusText(.disconnected(.reconnectGaveUp), running: true),
                        String(localized: "The connection to the PS5 kept dropping, so reconnecting stopped. Make sure the PS5 is on and on the same network, then press Reconnect."))
+        // GitHub #1590, #1592: hızlı denemeler tutmayınca PS5 ağa dönene kadar beklenir; sakin bir not.
+        XCTAssertEqual(AppModel.statusText(.disconnected(.unreachable), running: true),
+                       String(localized: "Can't reach the PS5. It will reconnect on its own when the PS5 is back on the network."))
     }
 
     /// GitHub #519: İngilizce "Remote Play on Console has crashed" yerine yerelleştirilmiş yönlendirme.

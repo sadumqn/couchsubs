@@ -152,6 +152,12 @@ public static class ScreenPhoneCard
     /// <summary>Çevirmene gitmez, aslıyla gösterilir (ad).</summary>
     internal static bool KeepsText(this Role role) => role is Role.Header or Role.Contact;
 
+    /// <summary>Sohbet balonu ya da oyuncunun cevap seçeneği.</summary>
+    internal static bool IsBubble(this Role role) => role is Role.Incoming or Role.Outgoing or Role.Message or Role.Option;
+
+    /// <summary>Balon sınırı ölçülemiyorsa köşe yarıçapı, satır yüksekliğine oranla.</summary>
+    internal const double BubbleRadius = 0.6;
+
     /// <summary>
     /// Telefonun yanındaki panelde dizilir. Sinan Bey (beta.100, 3422): ana ekran ve hava yazıları da artık telefonun üstüne
     /// çizilmez, panelde kart olur (Mac/iPhone ve Android ile aynı).
@@ -284,6 +290,31 @@ public static class ScreenPhoneCard
     /// <summary>Öğe kartın zemini mi (masaüstü listesi ve düz metin bunu atlar).</summary>
     public static bool IsBackdrop(ScreenTranslation.Item item) => string.IsNullOrWhiteSpace(item.Translation);
 
+    /// <summary>Kişi adının (<see cref="Role.Contact"/>) hemen ardından önizleme gelmedi: ad ve araya giren satır ayrı kart olur.</summary>
+    internal sealed record Split(string Contact, Role? Next, string? NextText);
+
+    /// <summary>
+    /// <see cref="Layout"/>'un liste kartı eşlemesindeki bölünmeler (#1654 tanısı, CS-X8XTQS): kişi adının hemen ardından
+    /// önizleme gelmiyorsa ad ve araya giren satır ayrı kart olur; günlükte hangi satırın araya girdiği görünmüyordu.
+    /// <see cref="Arrange"/> ile aynı sıra ve süzgeç (<see cref="PhoneCardLog"/> yazar). Mac/iPhone (contactSplits) ve Android
+    /// (contactSplits) aynı.
+    /// </summary>
+    internal static IReadOnlyList<Split> ContactSplits(IReadOnlyList<ScreenTranslation.Item> items)
+    {
+        var onPhone = items.Where(item => item.Phone?.Role.InCard() == true).OrderBy(item => item.Phone!.Spot.Top).ToList();
+        if (!onPhone.Any(item => !item.Unchanged)) return [];
+        var body = onPhone.Where(item => item.Phone!.Role != Role.Header && !(IsCard(item.Phone.Role) && item.Unchanged)).ToList();
+        var splits = new List<Split>();
+        for (var index = 0; index < body.Count; index++)
+        {
+            if (body[index].Phone!.Role != Role.Contact) continue;
+            var next = index + 1 < body.Count ? body[index + 1] : null;
+            if (next?.Phone?.Role == Role.Preview) continue;
+            splits.Add(new Split(body[index].Source, next?.Phone?.Role, next?.Source));
+        }
+        return splits;
+    }
+
     /// <summary>
     /// Okunan karede telefon varsa yeri ve eğikliği; akla yatkın olmayan aday yok sayılır. <paramref name="near"/>: açık
     /// telefonun son yeri (bulunmuşsa); sıkı arama ıskalarsa orada gevşek doğrulama yapılır.
@@ -401,8 +432,7 @@ public static class ScreenPhoneCard
         // Sohbet dışı ekranın kartları tek renkte (telefonda en çok görünen satır kartı rengi): her kart kendi örneğiyle ayrı
         // renkte çiziliyordu (Sinan Bey, 3423: "stilleri tutarsız").
         var cardStyle = CommonStyle([.. body.Where(item => IsCard(item.Phone!.Role)).Select(item => item.Style)]);
-        // Cevap seçenekleri tek renkte (okunabilen örneklerin en çok görüneni): seçili seçeneğin çerçevesi ya da renk geçişi
-        // örneği bozunca biri telefonun renginde, öbürü yedek renkte çiziliyordu (X, 26 Kas; Mac ile aynı).
+        // Örneği eksik seçenekte komşusunun rengi kullanılır. Okunan seçeneğin kendi seçim rengi korunur.
         var optionStyle = CommonStyle([.. body.Where(item => item.Phone!.Role == Role.Option).Select(item => item.Style)]);
 
         // Her satırın panelde kaplayacağı yer: genişliği rolünden, yüksekliği Türkçenin o genişlikte kaç satır tuttuğundan.
@@ -459,7 +489,7 @@ public static class ScreenPhoneCard
                 Style = kind switch
                 {
                     // Bölüm başlığı ("Önerilen", "Mesajlar") soluk ve kalın küçük başlık, sola yaslı; not ortalı (Mac ile aynı).
-                    Role.Outgoing => BubbleColor(role == Role.Option ? optionStyle : item.Style, OutgoingColor),
+                    Role.Outgoing => BubbleColor(item.Style, role == Role.Option ? optionStyle ?? OutgoingColor : OutgoingColor),
                     Role.Incoming => BubbleColor(item.Style, IncomingColor),
                     _ => NoteColor,
                 },
@@ -783,7 +813,7 @@ public static class ScreenPhoneCard
     /// <see cref="StackedGapMax"/> satır) dizilir; gelen sola, giden sağa yaslı, kişi adı üstte küçük başlık. Yazı boyu
     /// <paramref name="font"/> (piksel, en az <see cref="StackedMinFont"/>). Mesajların hepsi alana sığmazsa önce sütun
     /// genişler (alanın en çok <see cref="StackedWideShare"/>'i), yine sığmazsa yazı <see cref="StackedMinFont"/>'a dek
-    /// küçülür; yalnız hiçbiri yetmezse yazı verilen boyda kalır ve en eski mesajlar düşer. X (26 Kas, beta.104): saydam
+    /// küçülür; hiçbiri yetmezse en çok mesajı gösteren düzen seçilir ve en eski mesajlar düşer. X (26 Kas, beta.104): saydam
     /// pencerede uzun ilk mesaj (dar sütunda 10+ satır) sığmadığı için hiç çizilmiyordu, "en üstteki mesaj çevrilmiyor"
     /// sanılıyordu. Kutular alana oranla (0–1); <see cref="PhonePanelView"/> hizalı paneli çizer gibi çizer. Aynı girdi her
     /// zaman birebir aynı çıktı (#1279). Mac: ScreenPhoneCard.stacked, Android: ScreenPhoneCard.stacked.
@@ -794,7 +824,9 @@ public static class ScreenPhoneCard
         var given = Math.Max(StackedMinFont, font);
         var narrow = Math.Min(width * StackedShare, given * StackedChars) / width;
         var wide = Math.Max(narrow, StackedWideShare);
-        // Sığan ilk düzen: verilen boy dar sütunda, geniş sütunda, sonra küçülen yazıyla; hiçbiri sığmazsa ilk düzen.
+        // Sığan ilk düzen: verilen boy dar sütunda, geniş sütunda, sonra küçülen yazıyla; hiçbiri sığmazsa en çok mesajı
+        // gösteren düzen (eşitlikte öndeki). #1616 (Windows, beta.119, 1200x242 alan): 7–11 mesajlık sohbette dar sütun
+        // seçilip 2–3 mesaj çiziliyordu; aynı sohbetin başlıklı/başlıksız okunuşları dar ve geniş sütun arasında gidip geliyordu.
         var tries = new List<(double Column, double Font)> { (narrow, given) };
         if (wide > narrow + 1e-9) tries.Add((wide, given));
         var smaller = given;
@@ -803,15 +835,34 @@ public static class ScreenPhoneCard
             smaller = Math.Max(StackedMinFont, smaller * 0.9);
             tries.Add((wide, smaller));
         }
+        ChatPanel? best = null;
         foreach (var attempt in tries)
         {
             var result = StackedPanel(panel, width, height, attempt.Font, attempt.Column);
             if (result.Messages.Count == panel.Messages.Count) return result;
+            if (best is null || result.Messages.Count > best.Messages.Count) best = result;
         }
-        return StackedPanel(panel, width, height, given, narrow);
+        return best!;
     }
 
-    private static ChatPanel StackedPanel(ChatPanel panel, double width, double height, double font, double column)
+    /// <summary>
+    /// Saydam pencerede dizilen sohbet panelinin günlük satırı: alanın boyu (piksel), çizilen ve istenen yazı boyu, sütunun
+    /// alana oranı ve kaç mesajın sığdığı. #1479 (Windows, beta.109, Chiaki-ng penceresi): telefon çevirileri telefonun
+    /// yanında küçücük çıkıyordu; günlükte saydam pencerenin telefona ayırdığı alan ve yazının neden küçüldüğü yoktu.
+    /// <paramref name="stacked"/> <see cref="Stacked"/>'in sonucu; alan boşsa null. Mac/iPhone: ScreenPhoneCard.stackedLog,
+    /// Android: ScreenPhoneCard.stackedLog (aynı metin).
+    /// </summary>
+    public static string? StackedLog(ChatPanel panel, ChatPanel stacked, double width, double height, double font)
+    {
+        if (!(width > 0) || !(height > 0)) return null;
+        static long Round(double value) => (long)Math.Round(value, MidpointRounding.AwayFromZero);
+        var drawn = stacked.Card.LineHeight * 0.85 * height;
+        var column = (stacked.Card.Box.Right - stacked.Card.Box.Left) * 100;
+        return $"telefon saydam pencerede: alan {Round(width)}x{Round(height)}, yazı {Round(drawn)} (istenen {Round(Math.Max(StackedMinFont, font))}), "
+               + $"sütun %{Round(column)}, {stacked.Messages.Count}/{panel.Messages.Count} mesaj";
+    }
+
+    internal static ChatPanel StackedPanel(ChatPanel panel, double width, double height, double font, double column)
     {
         // Çiziciler yazı boyunu satır yüksekliğinin 0,85'i alır (PhonePanelView.Aligned).
         var line = font / 0.85 / height;

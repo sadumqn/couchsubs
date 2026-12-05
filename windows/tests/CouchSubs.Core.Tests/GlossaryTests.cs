@@ -38,6 +38,38 @@ public class GlossaryTests
         Assert.Same(gow, gow.KeepingNames(names.Protected, "Nothing here."));
     }
 
+    /// <summary>
+    /// #1677 (beta.122, GTA 6): renkli ad "It:" okununca "It" ad sanılıp her cümlede DeepL'e çevrilmeden gidiyordu
+    /// ("It's fine." → "It iyi."). Zamir ve sık sözcük ad olmaz; önbellekte kalan o çeviriler yeniden çevrilir.
+    /// Mac: SubtitleTextTests, Android: SpeakerNameGuardTest.
+    /// </summary>
+    [Fact]
+    public void PronounLabelIsNotKeptAndItsCachedTranslationIsRetranslated()
+    {
+        var names = new SpeakerNameGuard();
+        names.Learn("It");
+        names.Learn("This");
+        names.Learn("Raul");
+        Assert.Equal(["Raul"], names.Protected);
+        var gow = Gow;
+        Assert.Same(gow, gow.KeepingNames(names.Protected, "It's fine, flesh wound. This is it."));
+
+        Assert.True(SpeakerNameGuard.LeaksKeptWord("It's fine, flesh wound.", "It iyi, sadece sıyrık."));
+        Assert.True(SpeakerNameGuard.LeaksKeptWord("abc\u001FIt takes a little getting used to, I know.", "It biraz alışmak gerektiriyor, biliyorum."));
+        Assert.False(SpeakerNameGuard.LeaksKeptWord("It's fine, flesh wound.", "İyiyim, sadece sıyrık."));
+        // Etiket ve aslıyla aynı kalan çeviri sayılmaz; "Her" Türkçede sözcüktür.
+        Assert.False(SpeakerNameGuard.LeaksKeptWord("It: Oh, fuck.", "It: Siktir."));
+        Assert.False(SpeakerNameGuard.LeaksKeptWord("It", "It"));
+        Assert.False(SpeakerNameGuard.LeaksKeptWord("Her car is here.", "Her şey yolunda."));
+
+        var cache = new TranslationCache();
+        cache.Store("It's fine, flesh wound.", "It iyi, sadece sıyrık.");
+        cache.Store("Raul: Go!", "Raul: Git!");
+        Assert.False(cache.TryGet("It's fine, flesh wound.", out _));
+        Assert.True(cache.TryGet("Raul: Go!", out var kept));
+        Assert.Equal("Raul: Git!", kept);
+    }
+
     [Fact]
     public void ParsesTermsAndKeepNames()
     {
@@ -80,6 +112,15 @@ public class GlossaryTests
         Assert.Equal(0, found[0].Start);
         Assert.DoesNotContain("soul", Glossary.BuiltIn.CapitalWords);
         Assert.NotEqual(Glossary.Parse("""{ "keep": ["Soul"] }""").Fingerprint, Glossary.Parse("""{ "keepExact": ["Soul"] }""").Fingerprint);
+    }
+
+    // RDR2 (#1406, Samsung TV + DeepL): ad cümleye karışınca "Dutch" "Hollandaca" diye çevriliyordu; baş harfi büyük ad korunur.
+    [Fact]
+    public void RedDeadNamesAreKeptOnlyAsWritten()
+    {
+        Assert.Equal(["Dutch"], Glossary.BuiltIn.Find("Dutch You sound suspicious.").Select(m => m.English));
+        Assert.Equal(["Hosea", "Arthur"], Glossary.BuiltIn.Find("Hosea, Arthur is back.").Select(m => m.English));
+        Assert.Empty(Glossary.BuiltIn.Find("The bill is in dutch."));
     }
 
     [Fact]
@@ -138,6 +179,24 @@ public class GlossaryTests
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    private const string EmptyMatch = """
+        { "game": "Probe",
+          "phrases": { "x*": "y", "take point": "lead the way" } }
+        """;
+
+    /// <summary>
+    /// <c>phrases</c> anahtarı düzenli ifade; boş eşleşebilen bir anahtar ("x*") her sözcük sınırında eşleşir ve
+    /// yazacak sözcüğü yoktur: metne dokunulmaz, çökmez. Diğer anahtarların yazımı sürer (Mac: GlossaryTests).
+    /// </summary>
+    [Fact]
+    public void EmptyMatchingPhraseIsIgnored()
+    {
+        var glossary = Glossary.Parse(EmptyMatch);
+        Assert.Equal("Need assistance? Please let a member of staff know.",
+            glossary.Plain("Need assistance? Please let a member of staff know."));
+        Assert.Equal("You Lead the way now.", glossary.Plain("You Take point now."));
     }
 }
 
