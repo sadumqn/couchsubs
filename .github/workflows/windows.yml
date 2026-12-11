@@ -314,6 +314,7 @@ jobs:
       # Türkçe dublajın ses motoru (Kyutai pocket-tts, MIT): sabit sürüm, özeti denetlenir.
       - name: Dublaj ses motoru
         shell: bash
+        continue-on-error: true
         run: ./scripts/fetch-pocket-tts.sh windows publish/CouchSubs/tts
 
       # Kurulum dosyası ve zip bu klasörden çıkar: CTranslate2 ve her yerel DLL/exe'nin istediği Visual C++
