@@ -114,7 +114,7 @@ class ButtonBarSwitchTest {
     }
 
     /** RegionWatcher'ın okuma yolu: kapalı türün alanı okunmaz, tuş çubuğu atılır, aday kurulur, türü kapalıysa çizilmez. */
-    private fun drawn(buttonPrompts: Boolean): Map<String, List<String>> {
+    private fun drawn(buttonPrompts: Boolean, map: Boolean = false, untitled: Boolean = false): Map<String, List<String>> {
         val allows: (ScreenTextKind) -> Boolean = { kind ->
             when (kind) {
                 ScreenTextKind.HELP -> buttonPrompts
@@ -124,14 +124,18 @@ class ButtonBarSwitchTest {
         }
         val image = load(File(directory, "gta6-harita-kart.jpg"))
         val drawn = mutableMapOf<String, List<String>>()
-        for ((area, original) in mapAreas()) {
+        for ((area, read) in mapAreas()) {
             if (!ScreenTextKind.reads(area, allows)) continue
-            val reading = if (ScreenTextKind.dropsButtonBar(area, allows)) ScreenTextKind.withoutButtonBar(original) else original
+            // Kartın başlığı okumaya girmedi (CS-8H8GWC): yalnız açıklama ve ayrıntı satırları.
+            val original = if (untitled && area.id == "auto-1") Reading(read.lines.filter { it.text != "LEROY'S" }) else read
+            // Harita açıkken hazır mesaj alanı tuş çubuğunu okumaz (#1717, CS-YE6CTV); RegionWatcher ile aynı.
+            val source = if (ScreenTextKind.dropsMapBar(area, original.lines.map { it.text })) Reading(emptyList()) else original
+            val reading = if (ScreenTextKind.dropsButtonBar(area, allows)) ScreenTextKind.withoutButtonBar(source) else source
             val part = crop(image, area.region)
             val made = RegionWatcher.candidate(reading, area.region, part.gray, keepPrompts = area.menu, auto = area.auto, styled = true,
                 color = part.color, menu = area.menu, kind = ScreenTextKind.of(area))
             if (made.paragraphs.isEmpty()) continue
-            if (area.auto && RegionWatcher.kind(area, made)?.let { !allows(it) } == true) continue
+            if (area.auto && RegionWatcher.kind(area, made, map)?.let { !allows(it) } == true) continue
             drawn[area.id] = made.paragraphs
         }
         return drawn
@@ -158,5 +162,51 @@ class ButtonBarSwitchTest {
         assertNotNull(drawn.keys.toString(), bar)
         assertTrue(bar.toString(), bar!!.any { it.contains("MARKER") })
         assertTrue(drawn.keys.toString(), "auto-2" in drawn)
+        // Gerçek karede mesaj alanı tuş çubuğunu ("RECENTER L3", "2D VIEW") ve kartın kesik satırlarını okuyor; çizilmez,
+        // tuş çubuğu yalnız otomatik alandan (#1717, CS-YE6CTV).
+        assertFalse(drawn.keys.toString(), GameAreaPresets.PHONE_ID in drawn)
+    }
+
+    /**
+     * CS-8H8GWC (Android beta.126, GTA 6, "Tuş ipuçlarını da çevir" kapalı): kartın başlığı okumaya girmeyince kart
+     * tanınmıyor, açıklama uzunluğu yüzünden yardım sayılıp "kapalı tür (HELP)" ile atılıyordu. Harita açıkken kart
+     * sütunundaki düz yazı görevdir, çevrilir; sekmeler ve tuş çubuğu yine çevrilmez. Harita kapalıyken davranış aynı.
+     */
+    @Test
+    fun untitledCardDescriptionIsTranslatedWhileTheMapIsShown() {
+        val shown = drawn(buttonPrompts = false, map = true, untitled = true)
+        val card = shown["auto-1"]
+        assertNotNull(shown.keys.toString(), card)
+        assertTrue(card.toString(), card!!.any { it.contains("summer wear.") })
+        assertFalse(shown.keys.toString(), "auto-bar" in shown)
+        assertFalse(shown.keys.toString(), "auto-2" in shown)
+        for ((id, paragraphs) in shown) assertFalse("$id: $paragraphs", paragraphs.any { p -> barWords.any { p.contains(it) } })
+        assertFalse(drawn(buttonPrompts = false, map = false, untitled = true).keys.toString(),
+            "auto-1" in drawn(buttonPrompts = false, map = false, untitled = true))
+    }
+
+    /**
+     * #1717 (CS-YE6CTV, Windows beta.125, Xbox): harita açıkken hazır mesaj alanı tuş çubuğunu okuyunca yer adları
+     * ("STREETWEAR", "Bayside", kartın "DONKS" etiketi) satıra katılıyor, örtüler 5,6-6,3 boyda çiziliyordu. Günlükteki 5
+     * okuma mesaj alanında çizilmez; otomatik alanda ve gerçek mesaj kartında okuma sürer. Ortak veri
+     * (testdata/frames/ocr/map-bar-messages.json): Mac/iPhone ve Windows aynı dosyayı okur.
+     */
+    @Test
+    fun messagesAreaLeavesTheMapButtonBarToTheAutoArea() {
+        val data = JSONObject(File(directory, "ocr/map-bar-messages.json").readText())
+        val messages = GameAreaPresets.areas("GTA 6").single { it.id == GameAreaPresets.PHONE_ID }
+        val auto = ExtraArea(id = "auto-2", name = "Auto", region = CropRegion(0.69, 1.0, 0.84, 1.0), auto = true)
+        fun lines(item: JSONArray) = (0 until item.length()).map { item.getString(it) }
+        val dropped = data.getJSONArray("dropped")
+        for (i in 0 until dropped.length()) {
+            val lines = lines(dropped.getJSONArray(i))
+            assertTrue(lines.toString(), ScreenTextKind.dropsMapBar(messages, lines))
+            assertFalse(lines.toString(), ScreenTextKind.dropsMapBar(auto, lines))
+        }
+        val kept = data.getJSONArray("kept")
+        for (i in 0 until kept.length()) {
+            val lines = lines(kept.getJSONArray(i))
+            assertFalse(lines.toString(), ScreenTextKind.dropsMapBar(messages, lines))
+        }
     }
 }

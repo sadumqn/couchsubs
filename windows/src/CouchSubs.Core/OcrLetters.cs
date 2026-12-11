@@ -16,7 +16,7 @@ namespace CouchSubs.Core;
 /// - Büyük harfli yazıda "T" "-r " okunur ("UNTIL -r HE UNDERMETHER ARRIVED", "YET -r HAT WAS"): ardındaki büyük harfli
 ///   sözcüğe "T" olarak yapışır.
 /// - Renkli konuşan adının yanındaki "Yo", "Yup", "Y'know" bölünür ("Y o! Put that…", "Y up, he says…", "Y 'know"): satır
-///   başında birleşir.
+///   başında ya da konuşan adının hemen ardında ("Freddie: Y o... listen up.", #1735) birleşir.
 /// - Büyük harfli yazıda "IT'S" "I-r's" okunur ("I-r's TIME CHILD."), "NEW" "NFW" okunur ("NFW WEAPON ACQUIRED"; çeviri
 ///   "Silah elde edilmedi" çıkıyordu) ve kısaltmanın kesmesi boşluk okunur ("YOU RE NOT.", "DON T", "LET S", "I M"):
 ///   büyük harfli bilinen kısaltma kalıpları birleşir. Bu kurallar (<see cref="RepairCaps"/>) ekran yazısında da uygulanır.
@@ -44,8 +44,19 @@ public static partial class OcrLetters
     [GeneratedRegex(@"(?<![\p{L}'’])(?:(YOU|WE|THEY|WHO) (RE|VE|LL)|(DON|CAN|WON|ISN|AREN|DIDN|DOESN|WASN|WEREN|HAVEN|HASN|HADN|SHOULDN|WOULDN|COULDN|AIN) (T)|(IT|THAT|THERE|WHAT|LET|HE|SHE|WHO) (S)|(I) (M|LL|VE))(?![\p{L}'’])")]
     private static partial Regex SpacedContraction();
 
-    [GeneratedRegex(@"^Y (?=(?:o|up|ep|eah|['’]know|['’]all)(?!\p{L}))")]
+    [GeneratedRegex(@"^((?:\p{Lu}\p{Ll}+: )?)Y (?=(?:o|up|ep|eah|['’]know|['’]all)(?!\p{L}))")]
     private static partial Regex SplitYo();
+
+    /// <summary>
+    /// "I'm" satır başında, konuşan adının ardında ya da cümle başında "Pm" okunur ("Pm going home.", "César: Pm here.";
+    /// #1735 g1033; İngilizcede "Pm" diye başlayan cümle yok, "PM" saat dokunulmaz).
+    /// </summary>
+    [GeneratedRegex(@"(^(?:\p{Lu}\p{Ll}+: )?|[.!?] )Pm (?=\p{L})")]
+    private static partial Regex PmIm();
+
+    /// <summary>"Hey" "I-ley" okunur (H'nin iki dikmesi "I-l"; #1735 g1033).</summary>
+    [GeneratedRegex(@"(?<![\p{L}'’])I-ley(?!\p{L})")]
+    private static partial Regex DashedHey();
 
     /// <summary>Kesmeli sözcük sonu ve ardından satır sonu ya da büyük harfle başlayan sözcük ("hands'", "honking' You").</summary>
     [GeneratedRegex(@"(?<=[\p{L}.!?])['’](?=$|\s+[""“]?\p{Lu})")]
@@ -67,11 +78,39 @@ public static partial class OcrLetters
     /// <summary>Satırın harf hataları düzeltilmiş hali.</summary>
     public static string Repair(string line)
     {
-        var text = RepairCaps(line);
-        if (text.StartsWith("Y ", StringComparison.Ordinal)) text = SplitYo().Replace(text, "Y");
+        var text = RepairWords(RepairCaps(line));
+        if (text.StartsWith("Y ", StringComparison.Ordinal) || text.Contains(": Y ", StringComparison.Ordinal))
+            text = SplitYo().Replace(text, "${1}Y");
+        if (text.Contains("Pm ", StringComparison.Ordinal)) text = PmIm().Replace(text, m => m.Groups[1].Value + "I'm ");
+        if (text.Contains("I-ley", StringComparison.Ordinal)) text = DashedHey().Replace(text, "Hey");
         if (text.Contains('\'') || text.Contains('’')) text = Exclamations(text);
+        if (text.Contains(';')) text = SemicolonName().Replace(text, m =>
+            NotSpeakers.Contains(m.Groups[1].Value.ToLowerInvariant()) ? m.Value : m.Groups[1].Value + ": ");
+        if (text.Contains(",..", StringComparison.Ordinal) || text.Contains(".-.", StringComparison.Ordinal))
+            text = MixedDots().Replace(text, "...");
+        if (text.Contains("..", StringComparison.Ordinal)) text = TwoDots().Replace(text, "...");
         return text;
     }
+
+    /// <summary>
+    /// Konuşan adının iki noktası noktalı virgül okunur ("Jason; Here go.", "Tyrone; Y'all…", GitHub #1735 GTA 6): satırın başındaki tek büyük harfli sözcükten sonraki "; " iki nokta olur (sık sözcükler "Okay;", "Well;" dokunulmaz). Üç noktanın arasına virgül ya da tire karışır ("Hey,.. you", "Shit.-. who"): üç nokta olur. Mac ve Android aynı.
+    /// </summary>
+    [GeneratedRegex(@"^(\p{Lu}\p{Ll}+); (?=\p{L})")]
+    private static partial Regex SemicolonName();
+
+    [GeneratedRegex(@"(?<=\p{L}),\.\.(?!\.)|(?<=\p{L})\.-\.(?!\.)")]
+    private static partial Regex MixedDots();
+
+    /// <summary>Noktalı virgülle biten ama konuşan adı olmayan sık sözcükler.</summary>
+    private static readonly HashSet<string> NotSpeakers = ["okay", "ok", "well", "yes", "no", "now", "then", "and", "but", "so", "fine", "sure", "right", "look", "listen", "wait", "oh", "hey", "yeah", "however", "anyway", "first", "also", "note"];
+
+    /// <summary>
+    /// İki nokta: yazı tanıma üç noktanın birini kaçırıyor ("..Now I must bid farewell..", "So, go now.."). Aynı replik bir
+    /// okunuşta "..." bir okunuşta ".." olunca çeviri belleği tutmuyor, tekrar eden replik yeniden ve başka türlü
+    /// çevriliyordu (GitHub #1713, Dark Souls Remastered). Üç nokta olur; dört ve daha çok nokta dokunulmaz.
+    /// </summary>
+    [GeneratedRegex(@"(?<!\.)\.\.(?!\.)")]
+    private static partial Regex TwoDots();
 
     /// <summary>
     /// Yalnız harf karışmaları ("VV", "-r HE", "I-r's", "NFW", "YOU RE", "site ot grace"): ekran yazısında da güvenli (ünlem ve "Y o"
@@ -92,6 +131,81 @@ public static partial class OcrLetters
             return m.Value;
         });
         return text;
+    }
+
+    /// <summary>
+    /// İnce kenarlıklı yazı tipinde (GTA 5, Android ML Kit, CS-5EVH2Y) harfler bölünüp birleşir: "m" "rn"/"ri"/"rri"/"rm",
+    /// "n" "rn"/"ri", "d" "cl", "h" "li" okunur ("He's dead to rie", "waste of tirne", "Corme on", "This is rriy rissiori,
+    /// clog. We're goirng.", "deacl"). Aynı replik her karede başka bozuk okunup ayrı satır olarak çevriliyordu. Bilinen
+    /// sözcük listesinde (core/Sources/CouchSubsCore/Resources/ocr/ocr-words.txt) olmayan küçük harfli sözcük, bu değişimlerle
+    /// (en çok üç yerde) listeden tek bir sözcüğe dönüşüyorsa onarılır; listedeki sözcüklere ("corn", "burn", "clear", "lie",
+    /// "clay") ve büyük harfli sözcüklere dokunulmaz, birden çok sözcüğe dönüşebilen okuma olduğu gibi kalır. Mac ve Android aynı.
+    /// </summary>
+    public static string RepairWords(string line)
+    {
+        if (KnownWords.Count == 0 || line.IndexOfAny(['r', 'c', 'l']) < 0) return line;
+        var result = new System.Text.StringBuilder(line.Length);
+        var word = new System.Text.StringBuilder();
+        void Flush()
+        {
+            if (word.Length == 0) return;
+            var text = word.ToString();
+            result.Append(RepairedWord(text) ?? text);
+            word.Clear();
+        }
+        foreach (var c in line)
+        {
+            if (char.IsAsciiLetter(c)) word.Append(c);
+            else { Flush(); result.Append(c); }
+        }
+        Flush();
+        return result.ToString();
+    }
+
+    /// <summary>Harf karışması değişimleri (okunan → asıl).</summary>
+    private static readonly (string Read, string Real)[] LetterSwaps =
+        [("rri", "m"), ("rn", "m"), ("rn", "n"), ("rm", "m"), ("ri", "m"), ("ri", "n"), ("cl", "d"), ("li", "h")];
+
+    /// <summary>Bilinen İngilizce sözcükler (ocr-words.txt; Mac ve Android aynı dosya).</summary>
+    public static readonly HashSet<string> KnownWords = LoadKnownWords();
+
+    private static HashSet<string> LoadKnownWords()
+    {
+        using var stream = typeof(OcrLetters).Assembly.GetManifestResourceStream("ocr-words.txt");
+        if (stream is null) return [];
+        using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+        return reader.ReadToEnd().Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith('#')).ToHashSet(StringComparer.Ordinal);
+    }
+
+    private static string? RepairedWord(string word)
+    {
+        if (word.Length < 2) return null;
+        for (var i = 1; i < word.Length; i++) if (char.IsUpper(word[i])) return null;
+        var lower = word.ToLowerInvariant();
+        if (KnownWords.Contains(lower)) return null;
+        if (!lower.Contains("rn") && !lower.Contains("ri") && !lower.Contains("rm") && !lower.Contains("cl") && !lower.Contains("li")) return null;
+        var hits = new HashSet<string>(StringComparer.Ordinal);
+        SwapVariants(lower, 0, 0, hits);
+        if (hits.Count != 1) return null;
+        var fix = hits.First();
+        return char.IsUpper(word[0]) ? char.ToUpperInvariant(fix[0]) + fix[1..] : fix;
+    }
+
+    private static void SwapVariants(string word, int start, int depth, HashSet<string> hits)
+    {
+        if (depth >= 3) return;
+        for (var i = start; i < word.Length; i++)
+        {
+            // Sözcük başında "m" yalnız "r" okunup ardındaki "i" kalır ("rissiori" → "mission").
+            (string Read, string Real)[] swaps = i == 0 ? [.. LetterSwaps, ("ri", "mi")] : LetterSwaps;
+            foreach (var (read, real) in swaps)
+            {
+                if (string.CompareOrdinal(word, i, read, 0, read.Length) != 0 || i + read.Length > word.Length) continue;
+                var changed = word[..i] + real + word[(i + read.Length)..];
+                if (KnownWords.Contains(changed)) hits.Add(changed);
+                SwapVariants(changed, i + real.Length, depth + 1, hits);
+            }
+        }
     }
 
     private static string Exclamations(string line)

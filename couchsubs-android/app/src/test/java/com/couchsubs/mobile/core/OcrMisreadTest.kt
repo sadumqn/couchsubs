@@ -18,6 +18,36 @@ class OcrMisreadTest {
 
     private fun objects(name: String) = root.getJSONArray(name).let { array -> (0 until array.length()).map { array.getJSONObject(it) } }
 
+    /**
+     * Küçük harfli İspanyolca sözcükteki aksan ("espérate") OCR izi değil; okunur İspanyolca karışık ya da kısa ünlemli
+     * replik ("Cabrön! What's your deal?", "Furrité!") bekletilse de atılmaz; çöp atılır (#1735 g1118).
+     */
+    @Test fun foreignAndExclaimedRepliesAreKept() {
+        val foreign = root.getJSONObject("foreign")
+        fun lines(name: String) = foreign.getJSONArray(name).let { array -> (0 until array.length()).map { array.getString(it) } }
+        for (line in lines("clean")) org.junit.Assert.assertFalse(line, Rereads.looksMisread(line))
+        org.junit.Assert.assertTrue(Rereads.looksMisread("Cabrön! What's your deal?"))
+        for (line in lines("kept")) org.junit.Assert.assertFalse(line, Rereads.discards(line))
+        for (line in lines("dropped")) org.junit.Assert.assertTrue(line, Rereads.discards(line))
+        org.junit.Assert.assertTrue(Rereads.exclaimed("Gimme a boop!"))
+        org.junit.Assert.assertTrue(Rereads.exclaimed("Furrité!"))
+        org.junit.Assert.assertFalse(Rereads.exclaimed("fir nivi"))
+        org.junit.Assert.assertFalse(Rereads.exclaimed("Defend inve ears!"))
+    }
+
+    /** Adlardaki aksan ("César:", "But César, like…") bozuk okuma sayılmaz; gerçek çöp ("Yasmåfii?") bozuk (#1735 g1033). */
+    @Test fun accentedNamesAreNotMisreads() {
+        val accents = root.getJSONObject("accents")
+        val clean = accents.getJSONArray("clean")
+        for (i in 0 until clean.length()) {
+            val line = clean.getString(i)
+            org.junit.Assert.assertFalse(line, Rereads.looksMisread(line))
+            org.junit.Assert.assertFalse(line, Rereads.discards(line))
+        }
+        val damaged = accents.getJSONArray("damaged")
+        for (i in 0 until damaged.length()) org.junit.Assert.assertTrue(damaged.getString(i), Rereads.looksMisread(damaged.getString(i)))
+    }
+
     @Test fun strayLookalikeLettersBecomeLatin() {
         for (vector in objects("latin")) {
             assertEquals(vector.getString("in"), vector.getString("out"), LatinLookalikes.fold(vector.getString("in")))
@@ -39,6 +69,20 @@ class OcrMisreadTest {
         assertEquals("Watch your hands'", OcrLetters.repairCaps("Watch your hands'"))
     }
 
+    /**
+     * Eşya alma bildirimi altyazının başına yapışınca atılır (#1713 Dark Souls Remastered); tek başına bildirim, üç noktasız
+     * ya da küçük harfli sayı satırı dokunulmaz.
+     */
+    @Test fun pickupNoticeIsCutFromSpeech() {
+        assertEquals("...I would hate to harm you after death...So, go now...",
+            OcrNoise.withoutLeadingMark("5 Estus Flask...I would hate to harm you after death...So, go now..."))
+        assertEquals("...Oh, and take this, too.", OcrNoise.withoutLeadingMark("1 Undead Asylum F2 East Key ...Oh, and take this, too."))
+        assertEquals("5 Estus Flask", OcrNoise.withoutLeadingMark("5 Estus Flask"))
+        assertEquals("3 men came...They took it all.", OcrNoise.withoutLeadingMark("3 men came...They took it all."))
+        assertEquals("2 Days Later. We found him.", OcrNoise.withoutLeadingMark("2 Days Later. We found him."))
+        assertEquals("5 Estus Flask...OK", OcrNoise.withoutLeadingMark("5 Estus Flask...OK"))
+    }
+
     @Test fun repeatedSpeakerNameIsCollapsed() {
         for (vector in objects("repeatedName")) {
             assertEquals(vector.getString("in"), vector.getString("out"), SpeakerPrefix.collapsingRepeatedName(vector.getString("in")))
@@ -50,6 +94,15 @@ class OcrMisreadTest {
         for (vector in objects("pipeline")) {
             val read = vector.getString("read")
             assertEquals(read, listOf(vector.getString("requested")), translate(List(6) { read }))
+        }
+    }
+
+    /** Aynı yerde art arda gelen bozuk okunuş az önce çevrilen satırın yerine yeniden çevrilmez (GTA 5, CS-5EVH2Y). */
+    @Test fun misreadVariantIsNotTranslatedAgain() {
+        for (vector in objects("variants")) {
+            val reads = vector.getJSONArray("reads").let { array -> (0 until array.length()).map { array.getString(it) } }
+            val requested = vector.getJSONArray("requested").let { array -> (0 until array.length()).map { array.getString(it) } }
+            assertEquals(reads.joinToString(" | "), requested, translate(reads.flatMap { read -> List(4) { read } }))
         }
     }
 

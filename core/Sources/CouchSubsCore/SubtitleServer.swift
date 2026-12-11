@@ -64,6 +64,19 @@ public enum TVDisplayMode: String, Codable, CaseIterable, Sendable {
     case overlay
 }
 
+/// Android TV katmanında TV'nin HDMI resmini büyütüp büyütmediği (Ayarlar › "TV görüntüyü büyütüyor mu"; Windows
+/// TvOverlayZoom, Android TvOverlayZoom ile aynı). TV'ye `overlayZoom`. Katmanda HDMI'yı TV'nin kendi ekranı çizer; çoğu
+/// TV resmi %5'e kadar büyütür (#473), bazısı büyütmez. Bilinmezken örtü satırın iki olası yerini birlikte kapatır, en
+/// küçük puntoda İngilizce satırın ~2,5 katı boyda kalıyordu. Kullanıcı "TV'de test et" ile (`sendZoomTest`) görüp seçer.
+public enum TVOverlayZoom: String, Codable, CaseIterable, Sendable {
+    /// Bilinmiyor: iki yer birlikte örtülür (eski davranış; eski TV uygulaması alanı tanımaz, böyle davranır).
+    case auto
+    /// TV resmi büyütmüyor: örtü karedeki yerde.
+    case none
+    /// TV resmi büyütüyor: örtü büyütülmüş yerde.
+    case zoomed
+}
+
 /// TV'de altyazının görünümü.
 public struct SubtitleStyle: Codable, Equatable, Sendable {
     /// 36 (küçük), 46 (orta), 58 (büyük), 72 (çok büyük)
@@ -100,6 +113,8 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
     /// Kurulumda seçilen TV girişi (HDMI 1–4); TV uygulaması değer değişince o girişi açar (TV'de elle seçilen giriş,
     /// aynı değer yeniden gelince ezilmez). nil: seçilmedi. TV'ye `hdmiInput`.
     public var hdmiInput: Int?
+    /// Katmanda TV resmi büyütüyor mu; yalnız Android TV uygulaması kullanır. TV'ye `overlayZoom`.
+    public var overlayZoom: TVOverlayZoom
 
     public static let defaultBackgroundColor = "#101014"
 
@@ -107,7 +122,8 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
                 corners: SubtitleCorners = .round, bold: Bool = false,
                 textColor: SubtitleTextColor = .white, displayMode: TVDisplayMode = .auto, stackPrevious: Bool = true,
                 backgroundColor: String = SubtitleStyle.defaultBackgroundColor, textHex: String? = nil, nameColorMode: NameColorMode = .speaker,
-                nameHex: String? = nil, characterColors: [String: String] = [:], nameOnly: Bool = false, hdmiInput: Int? = nil) {
+                nameHex: String? = nil, characterColors: [String: String] = [:], nameOnly: Bool = false, hdmiInput: Int? = nil,
+                overlayZoom: TVOverlayZoom = .auto) {
         self.fontSize = fontSize
         self.bottomPercent = bottomPercent
         self.placement = placement
@@ -125,11 +141,12 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
         self.characterColors = characterColors
         self.nameOnly = nameOnly
         self.hdmiInput = hdmiInput
+        self.overlayZoom = overlayZoom
     }
 
     private enum CodingKeys: String, CodingKey {
         case fontSize, bottomPercent, placement, background, backgroundShape, corners, bold, textColor, displayMode, stackPrevious
-        case backgroundColor, textHex, nameColorMode, nameHex, characterColors, nameOnly, hdmiInput
+        case backgroundColor, textHex, nameColorMode, nameHex, characterColors, nameOnly, hdmiInput, overlayZoom
     }
 
     /// Eski sürümün kaydettiği ayarlarda yeni alanlar yoktur; eksikler varsayılanla dolar.
@@ -155,6 +172,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
             .compactMapValues { Self.hex($0) } ?? [:]
         nameOnly = (try? values.decodeIfPresent(Bool.self, forKey: .nameOnly)) ?? defaults.nameOnly
         hdmiInput = ((try? values.decodeIfPresent(Int.self, forKey: .hdmiInput)) ?? nil).flatMap { (1...4).contains($0) ? $0 : nil }
+        overlayZoom = (try? values.decodeIfPresent(TVOverlayZoom.self, forKey: .overlayZoom)) ?? defaults.overlayZoom
     }
 
     /// Bizim çizdiğimiz kutunun köşe yarıçapı: "Köşeli"de 0, yoksa `radius`.
@@ -171,7 +189,8 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
         ["fontSize": fontSize, "bottomPercent": bottomPercent, "placement": placement.rawValue,
          "background": max(0, min(100, background)), "backgroundShape": backgroundShape.rawValue, "corners": corners.rawValue, "bold": bold, "textColor": textColor.rawValue,
          "displayMode": displayMode.rawValue, "stackPrevious": stackPrevious,
-         "backgroundColor": backgroundColor, "nameOnly": nameOnly, "wholeLine": nameColorMode == .line]
+         "backgroundColor": backgroundColor, "nameOnly": nameOnly, "wholeLine": nameColorMode == .line,
+         "overlayZoom": overlayZoom.rawValue]
             .merging(textHex.map { ["textHex": $0] } ?? [:]) { $1 }
             .merging(hdmiInput.map { ["hdmiInput": $0] } ?? [:]) { $1 }
     }
@@ -205,6 +224,8 @@ public final class SubtitleServer: @unchecked Sendable {
     public enum ServerError: Error { case failedToStart(String) }
 
     private let requestedPort: UInt16
+    /// İstenen port doluysa sırayla denenen portlar (8787 için `AppIdentity.serverFallbackPorts`, #1709).
+    private let fallbackPorts: [UInt16]
     private let queue = DispatchQueue(label: "couchsubs.subtitle-server")
     private var listener: NWListener?
     private var clients: [ObjectIdentifier: NWConnection] = [:]
@@ -351,6 +372,10 @@ public final class SubtitleServer: @unchecked Sendable {
     /// bekçisini yeniler (uygulama arka plandaysa öne getirilir).
     public var onTVStale: (@Sendable () -> Void)?
 
+    /// "Ekranı çevir"in bütün çevirileri özgün yazı ekrandan kalktığı için kalktı (`ScreenPresence`; çağıranın iş
+    /// parçacığında). Uygulama ekran çevirisini bitmiş sayar, düğme yeniden "Ekranı çevir" olur (Windows/Android aynı).
+    public var onScreenGone: (@Sendable () -> Void)?
+
     /// TV bağlantısı kopunca uygulamanın "Yeniden bağlanılıyor…" dediği en uzun süre; sonra "TV uygulaması bekleniyor"a
     /// döner (Windows ve Android ile aynı).
     public static let reconnectingFor: Duration = .seconds(60)
@@ -359,10 +384,11 @@ public final class SubtitleServer: @unchecked Sendable {
     /// ya da telefonunu adres değişse de bununla tanır; eskiden ağda ilk bulduğuna bağlanıyordu (GitHub #425).
     public let instanceId: String
 
-    public init(port: UInt16 = 8787, pingInterval: TimeInterval = 15, key: String? = nil,
+    public init(port: UInt16 = AppIdentity.serverPort, pingInterval: TimeInterval = 15, key: String? = nil,
                 allowLegacy: Bool = SubtitleAccess.allowLegacyClients, instanceId: String = SubtitleServer.installationId,
-                pairing: SubtitlePairing = SubtitlePairing()) {
+                pairing: SubtitlePairing = SubtitlePairing(), fallbackPorts: [UInt16]? = nil) {
         requestedPort = port
+        self.fallbackPorts = fallbackPorts ?? (port == AppIdentity.serverPort ? AppIdentity.serverFallbackPorts : [])
         self.pairing = pairing
         self.pingInterval = pingInterval
         self.ackTimeout = Self.ackTimeout(pingInterval: pingInterval)
@@ -393,6 +419,13 @@ public final class SubtitleServer: @unchecked Sendable {
 
     public var connectedClients: Int {
         queue.sync { clients.count - viewers.count }
+    }
+
+    /// TV uygulaması bağlı ya da eşleştirme onayını bekliyor (bir TV eşleştirme istedi, onay ya da süre dolması bekleniyor). Samsung bekçisi buna bakar: eşleşme sürerken uygulama kapatılıp açılmasın (#1709).
+    /// Kapatılıp açılan uygulama yeni bir eşleştirme isteği gönderiyor, ekrandaki kod geçersiz kalıyordu. Windows ve
+    /// Android ile aynı.
+    public var tvConnectedOrPairing: Bool {
+        connectedClients > 0 || pairing.pending != nil
     }
 
     private var reportedPort: Int?
@@ -485,14 +518,45 @@ public final class SubtitleServer: @unchecked Sendable {
     /// Sabit portta "Address already in use" gelirse kısa aralıklarla yeniden denenir: az önce kapatılan dinleyici portu
     /// birkaç milisaniye sonra bırakır. Eskiden `stop()` ardından `start()` hep bu hatayı veriyor, çağıran rastgele bir
     /// porta düşüyordu; ağı yalnız 8787'de tarayan TV uygulaması (Android TV) telefonu bir daha bulamıyordu.
+    ///
+    /// İstenen port gerçekten başka bir uygulamadaysa (#1709: Mac'te `python3 -m http.server 8787`) sabit yedek portlar
+    /// (`AppIdentity.serverFallbackPorts`) sırayla denenir; TV uygulaması adres verilmeden ararken onları da sorar. Hepsi
+    /// doluysa hata verilir (çağıran rastgele porta geçer).
     public func start() async throws -> UInt16 {
+        var lastReason = ""
+        for (index, port) in ([requestedPort] + fallbackPorts).enumerated() {
+            do {
+                let started = try await startRetrying(port)
+                queue.sync { busyRequestedPort = index == 0 ? nil : requestedPort }
+                return started
+            } catch PortBusy.busy(let reason) {
+                lastReason = reason
+            }
+        }
+        queue.sync { busyRequestedPort = requestedPort }
+        throw ServerError.failedToStart(lastReason)
+    }
+
+    /// İstenen port başka bir uygulamada olduğu için yedek porta geçildiyse (ya da hiç açılamadıysa) istenen port; ana ekran
+    /// uyarısı ve günlük için (#1709).
+    public var busyPort: UInt16? { queue.sync { busyRequestedPort } }
+    private var busyRequestedPort: UInt16?
+
+    /// Her oturumda günlüğe yazılan port satırı (#1709: günlükte port yoktu, 8787'nin başka uygulamada olduğu görünmüyordu).
+    /// Windows ve Android'deki satırla aynı.
+    public static func portLogLine(listening port: Int, busy: Int?) -> String {
+        guard let busy else { return "Altyazı sunucusu \(port) portunda dinliyor" }
+        return "Altyazı sunucusu \(port) portunda dinliyor; \(busy) başka bir uygulamada (TV adres verilmeden bulamayabilir)"
+    }
+
+    private func startRetrying(_ port: UInt16) async throws -> UInt16 {
         var attempt = 0
         while true {
             do {
-                return try await startOnce()
+                return try await startOnce(port)
             } catch PortBusy.busy(let reason) {
                 attempt += 1
-                guard requestedPort != 0, attempt < Self.busyRetries else { throw ServerError.failedToStart(reason) }
+                guard port != 0, attempt < Self.busyRetries else { throw PortBusy.busy(reason) }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
         }
@@ -501,8 +565,8 @@ public final class SubtitleServer: @unchecked Sendable {
     private enum PortBusy: Error { case busy(String) }
     static let busyRetries = 10
 
-    private func startOnce() async throws -> UInt16 {
-        let port: NWEndpoint.Port = requestedPort == 0 ? .any : NWEndpoint.Port(rawValue: requestedPort)!
+    private func startOnce(_ requested: UInt16) async throws -> UInt16 {
+        let port: NWEndpoint.Port = requested == 0 ? .any : NWEndpoint.Port(rawValue: requested)!
         // Sessizce kaybolan TV'ler (fişten çekme, Wi-Fi kopması) TCP canlılık denetimiyle fark edilir.
         let tcp = NWProtocolTCP.Options()
         tcp.enableKeepalive = true
@@ -726,6 +790,19 @@ public final class SubtitleServer: @unchecked Sendable {
         broadcast(event: "objective", json: box.map { ["box": Self.json($0)] } ?? [:])
     }
 
+    /// Çevirisi beklenen yeni altyazı satırının karedeki yeri (`SubtitlePipeline.announceBox`). TV "Üstünü örtsün"de
+    /// gösterdiği Türkçenin örtüsünü hemen bu satıra büyütür; çeviri gelince her zamanki gibi yerleşir. Eski TV uygulaması
+    /// olayı yok sayar. Windows ve Android aynı olayı gönderir.
+    public func sendSubtitleBox(_ box: TextBox) {
+        broadcast(event: "subtitle-box", json: ["box": Self.json(box)])
+    }
+
+    /// "TV'de test et" (Ayarlar › TV görüntüyü büyütüyor mu): TV örtüyü `durationMs` boyunca saydam yapar, İngilizce satırın
+    /// iki olası yerini çerçeveler (kırmızı: büyütme yok, yeşil: %5 büyütülmüş). Eski TV uygulaması olayı yok sayar.
+    public func sendZoomTest(durationMs: Int = 60000) {
+        broadcast(event: "zoom-test", json: ["duration": durationMs])
+    }
+
     /// TV uygulamasını kapatır; çeviri durduğunda TV kendi girişine (HDMI) döner (#268, Windows ile aynı). Yalnız
     /// TV'lere gider, OBS gibi izleyicilere gitmez. `completion`, mesaj bütün TV'lere yazılınca (ya da yazılamayınca)
     /// sunucunun kuyruğunda çağrılır; kapanışta sunucu durdurulmadan önce kısa süre beklenebilir.
@@ -837,7 +914,7 @@ public final class SubtitleServer: @unchecked Sendable {
     /// Ekrandaki çeviriler ve özgün yazılarının takibi (`ScreenPresence`): yazı kalkınca çevirisi de aynı karede kalkar.
     private var presence = ScreenPresence()
     /// `ScreenPresence`'ın kaldırma ve geri getirme kararları altyazı günlüğüne (`DropLog`; sınırlı, tekrarsız).
-    private let presenceDrops = DropLog()
+    var presenceDrops = DropLog()
     private var screenShown: (items: [ScreenTranslation.Item], until: Int)?
     /// Her `sendScreen` ve `clearScreen` bir üst numara verir. `observe` değişikliği kilidin dışında gönderir; arada çeviri
     /// kaldırıldıysa eski öğeler yeniden gönderilmez (kaldırılan çeviri TV'de geri çiziliyordu, #1182).
@@ -851,13 +928,15 @@ public final class SubtitleServer: @unchecked Sendable {
 
     /// Her karede çağrılır: çevirisi gösterilen yazılar hâlâ yerinde mi (`ScreenPresence`). Özgün yazısı kalkan öğe TV'den
     /// ve masaüstünden aynı karede kalkar; geri gelirse yeniden gösterilir. Windows: SubtitleServer.Observe, Android:
-    /// SubtitleServer.observe.
-    public func observe(_ frame: CGImage) {
-        observe { box in ScreenPresence.patch(frame, box: box) }
+    /// SubtitleServer.observe. `capturedAt`: karenin zamanı (`uptimeMs` saati); `ScreenPresence` bekleme sürelerini kare
+    /// sayısıyla değil bununla ölçer (kare hızından bağımsız; CS-5NXRMB).
+    public func observe(_ frame: CGImage, capturedAt: Int? = nil) {
+        observe(at: capturedAt) { box in ScreenPresence.patch(frame, box: box) }
     }
 
-    func observe(patch: (TextBox) -> [Int]?) {
+    func observe(at frameTime: Int? = nil, patch: (TextBox) -> [Int]?) {
         let now = Self.uptimeMs()
+        let frameTime = frameTime ?? now
         screenStyleGuard.lock()
         let epoch = screenEpoch
         if let shown = screenShown, shown.until <= now { screenShown = nil }
@@ -868,19 +947,29 @@ public final class SubtitleServer: @unchecked Sendable {
             screenStyleGuard.unlock()
             return
         }
-        let visible = presence.visible(all, patch: patch)
+        let visible = presence.visible(all, oneShot: screen.count, at: frameTime, patch: patch)
+        let reasons = presence.reasons
         var screenChange: [ScreenTranslation.Item]?
         let screenFlags = Array(visible.prefix(screen.count))
         let screenBefore = screenVisible.isEmpty ? screen.map { _ in true } : screenVisible
         if screenFlags != screenBefore, !screen.isEmpty {
             screenChange = zip(screen, screenFlags).filter(\.1).map(\.0)
         }
-        // Kaldırma ya da geri getirme kararı günlüğe (`DropLog`): periyodik kopmalarda hangi yazının izinin kaçtığı görünsün.
-        var flips: [(source: String, visible: Bool)] = []
+        // Kaldırma ya da geri getirme kararı günlüğe (`DropLog`) nedeniyle (anlık/yerleşik/çoğunluk, ilinti, iz sapması):
+        // periyodik kopmalarda hangi yazının izinin kaçtığı görünsün.
+        var flips: [(source: String, visible: Bool, why: String)] = []
         for (index, item) in screen.enumerated() where index < screenBefore.count && screenBefore[index] != screenFlags[index] {
-            flips.append((item.source, screenFlags[index]))
+            flips.append((item.source, screenFlags[index], reasons[index] ?? ""))
         }
-        screenVisible = screen.isEmpty ? [] : screenFlags
+        // "Ekranı çevir"in bütün öğeleri kalktı (sayfa değişti): çeviri biter, düğme yeniden "Ekranı çevir" olur
+        // (`onScreenGone`); yazı geri gelse de eski çeviri dönmez. Önceden düğme "Çevirileri kaldır"da kalıyor, kullanıcı
+        // iki kez basmak zorunda kalıyordu (CS-K8SY6V).
+        let screenGone = screenChange?.isEmpty == true
+        if screenGone {
+            screenEpoch += 1
+            screenShown = nil
+        }
+        screenVisible = screen.isEmpty || screenGone ? [] : screenFlags
         var regionChanges: [(String, String, TextBox?, Double?, [IconPlacement]?, [ScreenTranslation.Item])] = []
         var offset = screen.count
         var flagsById: [String: [Bool]] = [:]
@@ -891,7 +980,7 @@ public final class SubtitleServer: @unchecked Sendable {
             flagsById[id] = flags
             let before = regionVisible[id] ?? blocks.map { _ in true }
             for (index, block) in blocks.enumerated() where index < before.count && before[index] != flags[index] {
-                flips.append((block.source, flags[index]))
+                flips.append((block.source, flags[index], reasons[offset - blocks.count + index] ?? ""))
             }
             if flags != before {
                 let kept = zip(blocks, flags).filter(\.1).map(\.0)
@@ -902,16 +991,28 @@ public final class SubtitleServer: @unchecked Sendable {
         let until = screenShown?.until ?? now
         screenStyleGuard.unlock()
         for flip in flips {
-            presenceDrops.note("ScreenPresence", flip.visible ? "özgün yazı geri geldi, çeviri yeniden gösterildi"
-                               : "özgün yazının izi kaçtı, çeviri kaldırıldı", flip.source)
+            presenceDrops.note("ScreenPresence", Self.presenceReason(visible: flip.visible, why: flip.why), flip.source)
         }
-        if let screenChange, screenStyleGuard.withLock({ screenEpoch == epoch }) {
+        if screenGone {
+            // Sunucu kuşağı kilit altında ilerletildi; arada yeni `sendScreen` gelmediyse kalkış gönderilir.
+            if screenStyleGuard.withLock({ screenEpoch == epoch + 1 }) {
+                emitScreen([], durationMs: 1)
+                onScreenGone?()
+            }
+        } else if let screenChange, screenStyleGuard.withLock({ screenEpoch == epoch }) {
             emitScreen(screenChange, durationMs: max(1, until - now))
         }
         for change in regionChanges {
             emitRegion(id: change.0, text: change.1, box: change.2, lineHeight: change.3, icons: change.4,
                        blocks: change.5.isEmpty ? nil : change.5)
         }
+    }
+
+    /// `ScreenPresence` günlük satırının nedeni: "özgün yazının izi kaçtı, çeviri kaldırıldı (çoğunluk 3/3, 5 kare; ilinti
+    /// 0,12, iz sapması 3,4)" (Windows/Android aynı).
+    static func presenceReason(visible: Bool, why: String) -> String {
+        let base = visible ? "özgün yazı geri geldi, çeviri yeniden gösterildi" : "özgün yazının izi kaçtı, çeviri kaldırıldı"
+        return why.isEmpty ? base : "\(base) (\(why))"
     }
 
     func steadied(_ items: [ScreenTranslation.Item]) -> [ScreenTranslation.Item] {
@@ -1312,7 +1413,7 @@ public final class SubtitleServer: @unchecked Sendable {
     }
 
     static let subtitleEvents: Set<String> = ["subtitle", "clear", "screen", "screen-clear", "style", "region", "region-clear",
-                                              "anchor", "objective"]
+                                              "anchor", "objective", "subtitle-box"]
 
     /// Gönderim hatası alan bağlantı kopmuş sayılır ve listeden çıkarılır. `includingTVs` false ise yalnız izleyiciler
     /// (OBS) alır.

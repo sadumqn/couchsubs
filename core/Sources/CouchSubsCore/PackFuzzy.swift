@@ -407,13 +407,78 @@ public enum PackFuzzy {
     /// OCR izi: İngilizce satırda ASCII dışı harf ya da işaret, sözcük içinde harf olmayan işaret ya da rakam, tek harfli
     /// garip sözcük, çok uzun (birleşmiş) sözcük. İzi olmayan satırın neredeyse aynı olması gerekir: temiz ama pakette
     /// olmayan satır büyük olasılıkla başka bir satırdır.
-    static func damaged(_ text: String) -> Bool {
-        if text.unicodeScalars.contains(where: { $0.value > 127 && !typographic.contains($0) }) { return true }
+    static func damaged(_ text: String) -> Bool { damaged(text, strays: 0) }
+
+    /// Bozuk sayılan (bekletilen) okuma yine de okunur bir cümle mi: konuşan adları dışında OCR izi yok, en çok bir tek
+    /// harfli garip sözcük var ("Y 'know, officer"). Adlardaki ASCII dışı harf ("Andrés:") iz sayılmaz. Bekleyen okuma
+    /// yerine başka satır gelince ya da bölge boşalınca atılmaz, çevrilir (#1735 g1335; Windows: PackFuzzy.Readable,
+    /// Android: PackFuzzy.readable).
+    static func readable(_ text: String) -> Bool { !damaged(withoutNames(text), strays: 1) }
+
+    /// Satır başlarındaki konuşan adları atılmış metin (Windows: SpeakerPrefix.WithoutNames).
+    static func withoutNames(_ text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            let line = String(line)
+            if let split = SpeakerPrefix.split(line) { return split.body }
+            return SpeakerPrefix.nameOnly(line) == nil ? line : ""
+        }.joined(separator: "\n")
+    }
+
+    /// İspanyolca/Fransızca adlardaki aksanlı küçük harfler ("César", "Andrés", "José"; `nameAccent`).
+    private static let accents = Set("éáíóúñüàèç".unicodeScalars)
+
+    /// Aksanlı harf ad içinde mi: büyük harfle başlayan, geri kalanı küçük harf olan en az dört harfli sözcük ("César",
+    /// "Andrés's"). Böyle bir addaki aksan OCR izi sayılmaz; "Gét", "Yasmåfii", "I(öä" yine iz (#1735 g1033; Windows:
+    /// PackFuzzy.NameAccent, Android: PackFuzzy.nameAccent).
+    static func nameAccent(_ core: [Unicode.Scalar]) -> Bool {
+        guard core.count >= 4, let first = core.first, ("A"..."Z").contains(first) else { return false }
+        return core.dropFirst().allSatisfy { ("a"..."z").contains($0) || accents.contains($0) || "'’".unicodeScalars.contains($0) }
+    }
+
+    /// Latin ünlülerinin işaretli biçimleri (`accents` dahil). İspanyolca sözcüğün işaretli harfi yanlış okununca ("Cabrón"
+    /// → "Cabrön") okuma bekletilir ama okunur sayılır (`readable`; #1735 g1118). "å", "ø", "æ" bunda yok: "Yasmåfii" çöptür.
+    private static let looseAccents = Set("àáâäèéêëìíîïòóôöùúûüñç".unicodeScalars)
+
+    /// Aksanlı harf küçük harfli sözcük içinde mi: altyazıya karışan İspanyolca sözcük ("espérate", "mamá", "sí"). Tümü
+    /// küçük harf, en az iki harf. Büyük harfle başlayan kısa sözcük ("Gét") yine iz (#1735 g1118; Windows:
+    /// PackFuzzy.LowerAccent, Android: PackFuzzy.lowerAccent).
+    static func lowerAccent(_ core: [Unicode.Scalar]) -> Bool {
+        core.filter { ("a"..."z").contains($0) || accents.contains($0) }.count >= 2
+            && core.allSatisfy { ("a"..."z").contains($0) || accents.contains($0) || "'’".unicodeScalars.contains($0) }
+    }
+
+    /// Okunur sayılan (`readable`) tek işaretli harfli ad biçimli sözcük ("Cabrön"): büyük harfle başlar, en az dört harf,
+    /// geri kalanı küçük harf, ASCII dışı tek harfi `looseAccents`'tan.
+    private static func looseName(_ core: [Unicode.Scalar]) -> Bool {
+        guard core.count >= 4, let first = core.first, ("A"..."Z").contains(first),
+              core.filter({ $0.value > 127 }).count == 1 else { return false }
+        return core.dropFirst().allSatisfy { ("a"..."z").contains($0) || looseAccents.contains($0) || "'’".unicodeScalars.contains($0) }
+    }
+
+    /// Okumada işaretli Latin harfli (yabancı) sözcük var mı ("espérate", "Cabrön"; `looseAccents`).
+    static func hasForeignWord(_ text: String) -> Bool { text.unicodeScalars.contains { looseAccents.contains($0) } }
+
+    private static func damaged(_ text: String, strays: Int) -> Bool {
+        var stray = 0
+        if text.unicodeScalars.contains(where: {
+            $0.value > 127 && !typographic.contains($0) && !accents.contains($0) && !(strays > 0 && looseAccents.contains($0))
+        }) { return true }
         for word in text.split(whereSeparator: \.isWhitespace) {
             var core = Array(word.unicodeScalars)
             while let first = core.first, edge.contains(first) { core.removeFirst() }
             while let last = core.last, edge.contains(last) { core.removeLast() }
             guard !core.isEmpty else { continue }
+            if core.contains(where: { looseAccents.contains($0) }) {
+                // Ad ("César") ya da küçük harfli yabancı sözcük ("espérate") iz değil; okunurlukta tek işaretli ad biçimli
+                // sözcük ("Cabrön") başıboş harf gibi sayılır.
+                let plain = core.filter { looseAccents.contains($0) }.allSatisfy { accents.contains($0) }
+                    && (nameAccent(core) || lowerAccent(core))
+                if !plain {
+                    guard strays > 0, looseName(core) else { return true }
+                    stray += 1
+                    if stray > strays { return true }
+                }
+            }
             if core.count >= 3 {
                 for index in 1..<(core.count - 1)
                     where isLetter(core[index - 1]) && isLetter(core[index + 1]) && !isLetter(core[index])
@@ -425,7 +490,10 @@ public enum PackFuzzy {
                 let previous = core[index - 1], current = core[index]
                 if (isLetter(previous) && isDigit(current)) || (isDigit(previous) && isLetter(current)) { return true }
             }
-            if core.count == 1, isLetter(core[0]), !"aAIoO".unicodeScalars.contains(core[0]) { return true }
+            if core.count == 1, isLetter(core[0]), !"aAIoO".unicodeScalars.contains(core[0]) {
+                stray += 1
+                if stray > strays { return true }
+            }
             if core.count > 14 { return true }
         }
         return false

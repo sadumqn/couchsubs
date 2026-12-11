@@ -35,7 +35,7 @@ enum UiCommands {
         "INSPECT": "İncele", "SEARCH": "Ara", "HIDE": "Saklan",
         "JOIN": "Katıl", "TERMS": "Koşullar", "MARKERS": "İşaretler",
         "DROP": "Bırak", "EQUIP": "Kuşan", "UNEQUIP": "Çıkar",
-        "STORE": "Dükkân", "HELP": "Yardım", "OPTIONS": "Seçenekler",
+        "STORE": "Mağaza", "SWITCH DISPLAY": "Görünümü değiştir", "HELP": "Yardım", "OPTIONS": "Seçenekler",
         "CAMERA": "Kamera", "TOGGLE": "Aç / kapat", "GRAB": "Tut",
         "SIT": "Otur", "STAND UP": "Kalk", "SLEEP": "Uyu",
         "SHOWER": "Duş al", "TURN OFF": "Kapat", "TURN ON": "Aç",
@@ -88,16 +88,72 @@ enum UiCommands {
             }
             if let last = raw.last, ".!?…".contains(last) { return nil }
             // Simgenin okunuşu ("©", "(O)", "@") harf ve rakam dışında kalır: sözcük ayırıcı sayılır.
-            var words = String(raw.map { $0.isLetter || $0.isNumber ? $0 : " " }).split(separator: " ").map(String.init)
-            if words.count >= 2, words[words.count - 1].count == 1 { words.removeLast() }
-            if words.count >= 2, words[0].count == 1 { words.removeFirst() }
+            // "R|" (R1'in okunuşu) için R/L'den sonraki "|" kalır.
+            let chars = Array(raw)
+            var words = String(chars.indices.map { i in
+                chars[i].isLetter || chars[i].isNumber || (chars[i] == "|" && i > 0 && "RLrl".contains(chars[i - 1])) ? chars[i] : " "
+            }).split(separator: " ").map(String.init)
+            // Baştaki/sondaki tuş adı ("R2", yanlış okunuşu "Ri" de, #1809) düzgün adıyla kalır; başka tek karakter simge
+            // kırıntısıdır, atılır.
+            var head: String?, tail: String?
+            if words.count >= 2, words[words.count - 1].count <= 2, let name = ButtonIcons.buttonName(words[words.count - 1]) {
+                tail = name
+                words.removeLast()
+            } else if words.count >= 2, words[words.count - 1].count == 1 { words.removeLast() }
+            if words.count >= 2, words[0].count <= 2, let name = ButtonIcons.buttonName(words[0]) {
+                head = name
+                words.removeFirst()
+            } else if words.count >= 2, words[0].count == 1 { words.removeFirst() }
             let key = LatinLookalikes.latin(words.joined(separator: " ")).uppercased(with: Locale(identifier: "en_US_POSIX"))
-            guard key.contains(where: { $0.isLetter }), let command = commands[key] else { return nil }
-            translated.append(command)
+            guard key.contains(where: { $0.isLetter }),
+                  let command = commands[key] ?? nearCommand(key).flatMap({ commands[$0] }) else { return nil }
+            translated.append([head, command, tail].compactMap { $0 }.joined(separator: " "))
             found = true
         }
         guard found else { return nil }
         return translated.joined(separator: " \(marker) ").split(separator: " ").joined(separator: " ")
+    }
+
+    /// Menünün tuş çubuğundaki eylemler (#1774, Lies of P): altyazı alanında simgesi okunmadan tek başına okunan "Equip",
+    /// "Unequip", "Next", "Close", "O Select" altyazı gibi çeviriye gidiyordu. Yalnız menüde düğme olan, konuşmada çıplak
+    /// (noktalamasız) söylenmeyecek sözcükler: "Yes", "No", "Help", "Listen", "Run", "Leave" gibi replik olabilenler yok.
+    /// Hepsi `commands` ya da `labels` anahtarıdır. Windows ve Android (BarActions / barActions) aynı.
+    static let barActions: Set<String> = [
+        "EQUIP", "UNEQUIP", "NEXT", "PREVIOUS", "CLOSE", "CLOSE MENU", "BACK", "CONFIRM", "CANCEL", "SELECT", "ROTATE",
+        "SWITCH DISPLAY", "EXIT", "ZOOM", "RECENTER", "NEXT PAGE", "PREVIOUS PAGE", "SHOW TEXT", "OPTIONS", "MENU",
+        "APPLY", "RESET", "RESTORE DEFAULT", "RESTORE ALL", "DEFAULT", "PREVIEW", "ADJUST", "SCROLL", "INSPECT",
+        "INTERACT", "TOGGLE", "SKIP", "DELETE", "ADD MARKER", "ADD WAYPOINT", "SET DESTINATION", "2D VIEW", "3D VIEW",
+    ]
+
+    /// Sözcüklerin hepsi (soldan, önce iki sözcüklü eylem) tuş çubuğu eylemi mi: "Equip", "Switch Display Select".
+    static func isBarActions(_ words: [String]) -> Bool {
+        let keys = words.map { LatinLookalikes.latin($0).uppercased(with: Locale(identifier: "en_US_POSIX")) }
+        guard !keys.isEmpty else { return false }
+        var i = 0
+        while i < keys.count {
+            if i + 1 < keys.count, barActions.contains(keys[i] + " " + keys[i + 1]) {
+                i += 2
+            } else if barActions.contains(keys[i]) {
+                i += 1
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Eylem sözlükte mi (ortak deneme: her `barActions` anahtarının Türkçesi olmalı).
+    static func hasEntry(_ key: String) -> Bool { commands[key] != nil || labels[key] != nil }
+
+    /// Tuş çubuğu komutunun bir harfi yanlış okunmuşsa (#1809: "HOVE HANDS" ← "MOVE HANDS") sözlükteki komut: en az beş
+    /// harfli okumada tek düzenleme farkıyla (ilk harf de) eşleşen tek komut; iki komut eşit yakınsa nil. Tek sözcüklü okuma
+    /// gerçek bir sözcük olabilir ("STEEL" / "STEAL"): en az yedi harf ister. Etiket sözlüğündeki okuma komut sayılmaz.
+    /// Windows ve Android (NearCommand / nearCommand) aynı.
+    static func nearCommand(_ key: String) -> String? {
+        let letters = key.filter(\.isLetter).count
+        guard letters >= 5, labels[key] == nil, key.contains(" ") || letters >= 7 else { return nil }
+        let found = commands.keys.filter { abs($0.count - key.count) <= 1 && oneEdit($0, key) }
+        return found.count == 1 ? found.first : nil
     }
 
     /// Menülerin kısa etiketleri (ayar değerleri, sekme ve düğme adları). `commands`'ta olan bir etiketin orada kayıtlı
@@ -107,8 +163,13 @@ enum UiCommands {
         "RESUME": "Sürdür", "QUIT": "Çık", "NEXT": "İleri", "PREVIOUS": "Önceki", "ALL": "Tümü",
         "NONE": "Hiçbiri", "DEFAULT": "Varsayılan", "APPLY": "Uygula", "RESET": "Sıfırla",
         "INVENTORY": "Envanter", "OUTFITS": "Kıyafetler", "OUTFIT": "Kıyafet", "WEAPONS": "Silahlar",
-        "STATS": "İstatistikler", "GAME": "Oyun", "BRIEF": "Özet", "PROGRESS": "İlerleme", "VEHICLES": "Araçlar",
+        "STATS": "İstatistikler", "GAME": "Oyun", "GAME STORE": "Oyun mağazası", "BRIEF": "Özet", "PROGRESS": "İlerleme", "VEHICLES": "Araçlar",
         "ANIMALS": "Hayvanlar",
+        // Aksiyon RPG envanter ve seviye ekranının tek sözcüklü başlıkları (#1774, Lies of P): menü durumu dışında
+        // okunan alanda kısa yazı süzgeci (en az 8 harf, iki sözcük) bunları gürültü sayıp atıyordu; sözlükteki etiket
+        // kısa da olsa çevrilir.
+        "EQUIPMENT": "Ekipman", "CAPACITY": "Kapasite", "TECHNIQUE": "Teknik", "ACCESSORY": "Aksesuar",
+        "ACCESSORIES": "Aksesuarlar", "LEVEL UP": "Seviye atla", "WEAPON": "Silah", "ARM": "Kol",
         // Menü şeridinin sekmeleri (#1372): her sekme ayrı etiket olarak çevrilir.
         "GALLERY": "Galeri", "STATISTICS": "İstatistikler", "JOURNAL": "Günlük",
         // Ayarlar › Kumanda şeması önizlemesi (#1362): kısa arayüz komutları diyalog gibi çevriliyordu ("RUN" → "KAÇ!",
@@ -202,8 +263,8 @@ enum UiCommands {
     ]
 
     /// `translateLabel`, yazı tanımanın etikete kattığı kırıntıyla da: simge imleriyle ayrılan her parça ayrı aranır;
-    /// baştaki ya da sondaki en çok iki harflik kırıntı (simgenin yanlış okunuşu: "pi Settings", "EXIT OR") olduğu gibi
-    /// kalır (baştaki tuş adı değilse atılır). Bir parça bulunmazsa nil (Windows/Android ile aynı).
+    /// baştaki ya da sondaki en çok iki harflik kırıntı (simgenin yanlış okunuşu: "pi Settings", "EXIT OR") tuş adıysa
+    /// düzgün adıyla kalır, değilse atılır. Bir parça bulunmazsa nil (Windows/Android ile aynı).
     static func translateLabelLoosely(_ label: String) -> String? {
         let marker = ButtonIcons.marker
         if label.contains(marker) {
@@ -222,12 +283,13 @@ enum UiCommands {
         if let tabs = translateTabs(label) { return tabs }
         let words = label.split(separator: " ").map(String.init)
         guard words.count >= 2 else { return nil }
-        // Baştaki kırıntı tuş adıysa ("R3 LOOK BEHIND") kalır; değilse ("1 Map", "pi Settings") atılır.
+        // Baştaki ya da sondaki kırıntı tuş adıysa ("R3 LOOK BEHIND", "SCRUB Ri") düzgün adıyla kalır ("R1"; #1809: "Ri"
+        // Türkçe büyük harfle "Rİ" çiziliyordu); değilse ("1 Map", "pi Settings", "EXIT OR") atılır.
         if words[0].count <= 2, let rest = translateLabel(words.dropFirst().joined(separator: " ")) {
-            return ButtonIcons.isButtonName(words[0]) ? words[0] + " " + rest : rest
+            return ButtonIcons.buttonName(words[0]).map { $0 + " " + rest } ?? rest
         }
         if words[words.count - 1].count <= 2, let head = translateLabel(words.dropLast().joined(separator: " ")) {
-            return head + " " + words[words.count - 1]
+            return ButtonIcons.buttonName(words[words.count - 1]).map { head + " " + $0 } ?? head
         }
         return nil
     }
@@ -341,5 +403,22 @@ enum UiCommands {
             }
         }
         return sections.count >= 2
+    }
+
+    /// Satırlardan biri haritanın tuş çubuğu komutunu ("RECENTER", "2D VIEW", "ADD MARKER", "SET DESTINATION") sözcük olarak
+    /// içeriyor mu: yazı tanıma tuş çubuğunu yanındaki yer adıyla tek satır okusa da ("STREETWEAR Bayside RECENTER 2D VIEW";
+    /// `isMapScreen` yalnız parçanın tamamına bakar). Hazır mesaj alanının harita okuması için (`ScreenTextKind.dropsMapBar`,
+    /// #1717). Windows ve Android aynı.
+    static func mentionsMapBar(_ lines: [String]) -> Bool {
+        let posix = Locale(identifier: "en_US_POSIX")
+        for line in lines {
+            let words = line.uppercased(with: posix)
+                .split(whereSeparator: { $0 == " " || $0 == ButtonIcons.marker || $0 == "/" })
+                .map { word in String(word.filter { $0.isLetter || $0.isNumber }) }
+                .filter { !$0.isEmpty }
+            let joined = " " + words.joined(separator: " ") + " "
+            if mapHints.contains(where: { joined.contains(" " + $0 + " ") }) { return true }
+        }
+        return false
     }
 }

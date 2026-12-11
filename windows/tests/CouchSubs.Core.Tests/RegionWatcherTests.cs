@@ -147,6 +147,35 @@ public partial class RegionWatcherTests
         Assert.False(watcher.MapText(["DOWN TOWN PAWN"], "auto-2"));
     }
 
+    /// <summary>
+    /// #1735 (Windows beta.123, 7 Ara günlüğü): harita yan liste paneli olmadan açıkken dedektör menü saymıyordu; altyazı
+    /// alanına düşen yer adları ("Tequesta Retreat", "Gambit Bay") altyazı sanılıp çevriliyordu. Hazır alan haritanın tuş
+    /// çubuğunu ("Starfish Island RECENTER") okuyunca altyazı hattı satırları bekletir (MapRecentlyRead). Hazır alan sonra boş
+    /// okunup harita alanlarında kalsa da süre dolunca harita biter; araç sürerken konuşma uzun süre bekletilmez.
+    /// Mac/iPhone ve Android aynı.
+    /// </summary>
+    [Fact]
+    public void MapToolbarHoldsSubtitlesOnlyWhileItIsRead()
+    {
+        long clock = 1000;
+        var watcher = new RegionWatcher(new Reader(), new Translator(), new Server(), clock: () => clock);
+        Assert.False(watcher.MapRecentlyRead);
+        Assert.False(watcher.MapText(["Turn Right"], "Screen text"));
+        Assert.False(watcher.MapRecentlyRead);
+        Assert.True(watcher.MapText(["Starfish Island", "RECENTER"], "Messages"));
+        Assert.True(watcher.MapRecentlyRead);
+        clock += 2100;
+        Assert.True(watcher.MapRecentlyRead);
+        Assert.True(watcher.MapText(["Catalan Bay", "RECENTER"], "Messages"));
+        clock += RegionWatcher.MapTextHoldMs;
+        Assert.True(watcher.MapRecentlyRead);
+        clock += 1;
+        Assert.False(watcher.MapRecentlyRead);
+        // Haritanın yazısını okumuş alan hâlâ harita alanı (ikiz kutu yok) ama altyazı artık bekletilmez.
+        Assert.False(watcher.MapText(["Catalan Bay"], "Messages"));
+        Assert.False(watcher.MapRecentlyRead);
+    }
+
     private static readonly WatchedArea Phone = new("p", "Phone", ExtraAreaPreset.Phone.Region());
 
     private static TextLine Line(string text, double top = 0.2, double height = 0.1) => new(text, new TextBox(0.1, top, 0.9, top + height));
@@ -459,6 +488,31 @@ public partial class RegionWatcherTests
         var phoneCrop = RegionCropper.Crop(Shade(10), open.Region);
         Assert.Equal(3, reader.Count);
         Assert.Equal(2, reader.Sizes.Count(size => size == (phoneCrop.Width, phoneCrop.Height)));
+        Assert.Equal(0, server.Clears);
+    }
+
+    /// <summary>
+    /// #1385 CS-3XU7G3, CS-J2BUG2: izleyici telefonu kapatınca panel RegionWatcher.PhoneCloseHoldMs tutulur
+    /// (WatchedArea.Parked): okunmaz, kutusu kalkmaz; telefon aynı yerde yeniden açılınca aynı çeviri yeniden gönderilmez
+    /// (Mac/iPhone ve Android ile aynı).
+    /// </summary>
+    [Fact]
+    public async Task ParkedPhonePanelIsNotReadAndReopeningInPlaceDoesNotResend()
+    {
+        var reader = new Reader { Lines = [Line("Call me.")] };
+        var server = new Server();
+        var watcher = new RegionWatcher(reader, new Translator(), server);
+        using var lifetime = new CancellationTokenSource();
+        var open = Phone with { PanelLifetime = lifetime.Token };
+        await watcher.PassAsync(Shade(10), [open]);
+        await watcher.PassAsync(Shade(10), [open]);
+        var reads = reader.Count;
+        await watcher.PassAsync(Shade(20), [open with { Parked = true }]);
+        await watcher.PassAsync(Shade(20), [open with { Parked = true }]);
+        Assert.Equal(reads, reader.Count);
+        await watcher.PassAsync(Shade(10), [open]);
+        await watcher.PassAsync(Shade(10), [open]);
+        Assert.Equal([("p", "TR: Call me.")], server.Sent.Select(s => (s.Id, s.Text)));
         Assert.Equal(0, server.Clears);
     }
 

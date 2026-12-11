@@ -26,9 +26,56 @@ internal static class PhoneSteady
     /// </summary>
     internal const int KindTurns = 2;
 
+    /// <summary>Gösterilen tam düzenin yerine tek ana ekran bileşeni okunursa düzen ancak bu kadar ardışık okumada değişir (~1,35 sn).</summary>
+    internal const int LoneWidgetTurns = 3;
+
+    /// <summary>
+    /// Okuma yalnız tek ana ekran bileşeni (<see cref="ScreenPhoneCard.Role.Widget"/>) verdi, gösterilen düzende ise bileşen
+    /// dışında en az iki öğe var: telefon sallanırken ya da indirilirken yarım okuma (CS-J2BUG2, Android beta.126: kısmi
+    /// gönderiden sonra düzen tek "widget" öğesine atlıyor, sohbet paneli siliniyordu). Mac/iPhone ve Android ile aynı.
+    /// </summary>
+    internal static bool LoneWidget(IReadOnlyList<ScreenPhoneCard.Role?> roles, IReadOnlyList<ScreenPhoneCard.Role?> shown) =>
+        roles.Count == 1 && roles[0] == ScreenPhoneCard.Role.Widget && shown.Count(role => role != ScreenPhoneCard.Role.Widget) >= 2;
+
     /// <summary>Okumanın grupları sohbet listesi mi (kişi adı, önizleme, bölüm başlığı).</summary>
     internal static bool IsList(IEnumerable<ScreenPhoneCard.Role?> roles) =>
         roles.Any(role => role is ScreenPhoneCard.Role.Contact or ScreenPhoneCard.Role.Preview or ScreenPhoneCard.Role.Heading);
+
+    /// <summary>Telefon sayfasının türü: sohbet listesi, sohbet dışı ekranın kartları (haber, makale, fitness…) ya da öbürleri.</summary>
+    internal enum PageKind { List, Cards, Other }
+
+    /// <summary>Okumanın grup rollerinden sayfa türü (<see cref="IsList"/>; bütün gruplar kartsa <see cref="PageKind.Cards"/>).</summary>
+    internal static PageKind KindOf(IReadOnlyCollection<ScreenPhoneCard.Role?> roles) =>
+        IsList(roles) ? PageKind.List
+        : roles.Count > 0 && roles.All(role => role == ScreenPhoneCard.Role.Card) ? PageKind.Cards
+        : PageKind.Other;
+
+    /// <summary>Okuma, sözcüklerinin en az bu payı gösterilen sayfada varsa aynı sayfanın yeniden okunuşudur.</summary>
+    internal const double SamePageWords = 0.6;
+    /// <summary>Aynı sayfa sayılmak için okumada en az bu kadar sözcük (üç harf ve üstü) olmalı.</summary>
+    internal const int SamePageMinWords = 4;
+
+    /// <summary><paramref name="read"/>, gösterilen <paramref name="shown"/> sayfanın yeniden okunuşu mu (sözcük örtüşmesi).</summary>
+    internal static bool SamePage(string shown, string read)
+    {
+        var known = TextMatch.Normalize(shown).Split(' ').Where(word => word.Length >= 3).ToHashSet();
+        var words = TextMatch.Normalize(read).Split(' ').Where(word => word.Length >= 3).ToList();
+        if (words.Count < SamePageMinWords || known.Count == 0) return false;
+        return words.Count(known.Contains) >= words.Count * SamePageWords;
+    }
+
+    /// <summary>
+    /// Gösterilen türden <paramref name="current"/> türüne geçmek için gereken ardışık okuma. Sohbet listesinin yalnız kart
+    /// okunuşu ve kartlı sayfanın (haber makalesi) tek balon okunuşu OCR sapmasıdır, <see cref="DegradedTurns"/> bekler: aynı
+    /// makale bir okumada üç kart, sonrakinde tek dev balon sayılıyor, TV'de çeviri kaybolup geliyor, yazı büyüyüp
+    /// küçülüyordu (#1385, CS-3XU7G3). Liste ile öbür türler arası <see cref="KindTurns"/>; liste olmayan türler arası
+    /// (makaleden hava uygulamasına) tek okumada geçilir (eski kural). Mac ve Android ile aynı.
+    /// </summary>
+    internal static int TurnsToChange(PageKind shown, PageKind current, string shownText, string currentText) =>
+        shown == PageKind.List && current == PageKind.Cards ? DegradedTurns
+        : shown == PageKind.Cards && current == PageKind.Other && SamePage(shownText, currentText) ? DegradedTurns
+        : shown == PageKind.List || current == PageKind.List ? KindTurns
+        : 1;
 
     /// <summary>Aynı mesaj sayılmak için sadeleştirilmiş iki okumanın benzerliği (Levenshtein oranı) en az bu.</summary>
     internal const double SameMessage = 0.9;

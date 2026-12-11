@@ -56,6 +56,27 @@ public class PhoneOptionTests
             PhoneChat.WithOptions([ScreenPhoneCard.Role.Incoming, ScreenPhoneCard.Role.Outgoing, ScreenPhoneCard.Role.Note]));
     }
 
+    /// <summary>
+    /// #1606 (CS-YZRMUJ, Android beta.125): "Jason has notifications turned" / "off." ikiye bölünüyor, alttaki "off." cevap
+    /// seçeneği sayılıp tek başına "Defol!" çevriliyordu. Durum satırı nottur; ortalı alt satır üsttekinin devamıdır.
+    /// </summary>
+    [Fact]
+    public void NotificationsOffIsOneNote()
+    {
+        static PhoneChat.Row Row(string text, double left, double top, double right) => new([], new TextBox(left, top, right, top + 0.024), text);
+        var first = Row("Jason has notifications turned", 0.16, 0.88, 0.84);
+        var second = Row("off.", 0.46, 0.914, 0.54);
+        Assert.True(PhoneChat.WrapsOnto(first.Text, first.Spot, second.Text, second.Spot));
+        Assert.Equal(ScreenPhoneCard.Role.Note, PhoneChat.RoleOf([first, second]));
+        Assert.Equal(ScreenPhoneCard.Role.Note, PhoneChat.RoleOf([Row("Jason has notifications turned off.", 0.12, 0.9, 0.88)]));
+        // Ayrı cevap seçenekleri birleşmez: üstteki cümleyi bitiriyor ya da alttaki büyük harfle başlıyor.
+        var option = Row("Thanks for the heads up.", 0.21, 0.8, 0.77);
+        Assert.False(PhoneChat.WrapsOnto(option.Text, option.Spot, "sure thing.", new TextBox(0.4, 0.83, 0.6, 0.854)));
+        Assert.False(PhoneChat.WrapsOnto("Yeah I don't need your", new TextBox(0.3, 0.8, 0.7, 0.824), "Opinion thanks.", new TextBox(0.4, 0.83, 0.6, 0.854)));
+        Assert.False(PhoneChat.WrapsOnto("Where are", new TextBox(0.1, 0.8, 0.3, 0.824), "you going", new TextBox(0.6, 0.83, 0.9, 0.854)));
+        Assert.Equal(ScreenPhoneCard.Role.Option, PhoneChat.RoleOf([option]));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData(".")]
@@ -190,7 +211,8 @@ public class PhoneOptionTests
         Assert.Equal("header: Linda | bubble: I saw you with… | option: Thanks for the heads… | note: New messages",
             PhoneChat.RowSummary(groups));
         var log = new PhoneRowsLog();
-        Assert.Equal("telefon satırları: " + PhoneChat.RowSummary(groups), log.Line(groups, 1_000));
+        Assert.Equal("telefon satırları: " + PhoneChat.RowSummary(groups) + " || en alttaki: note \"New messages\" (alt 0.10)",
+            log.Line(groups, 1_000));
         Assert.Null(log.Line(groups, 20_000));
         Assert.Null(log.Line(groups.Take(2).ToList(), 2_000));
         Assert.NotNull(log.Line(groups.Take(2).ToList(), 7_000));

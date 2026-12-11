@@ -30,7 +30,16 @@ object OcrLetters {
 
     /** Kesmesi boşluk okunmuş büyük harfli kısaltma ("YOU RE", "DON T", "LET S", "I M"). */
     private val spacedContraction = Regex("""(?<![\p{L}'’])(?:(YOU|WE|THEY|WHO) (RE|VE|LL)|(DON|CAN|WON|ISN|AREN|DIDN|DOESN|WASN|WEREN|HAVEN|HASN|HADN|SHOULDN|WOULDN|COULDN|AIN) (T)|(IT|THAT|THERE|WHAT|LET|HE|SHE|WHO) (S)|(I) (M|LL|VE))(?![\p{L}'’])""")
-    private val splitYo = Regex("""^Y (?=(?:o|up|ep|eah|['’]know|['’]all)(?!\p{L}))""")
+    /** "Y o", "Y up": satır başında ya da konuşan adının hemen ardında ("Freddie: Y o... listen up.", #1735). */
+    private val splitYo = Regex("""^((?:\p{Lu}\p{Ll}+: )?)Y (?=(?:o|up|ep|eah|['’]know|['’]all)(?!\p{L}))""")
+
+    /**
+     * "I'm" satır başında, konuşan adının ardında ya da cümle başında "Pm" okunur ("Pm going home.", "César: Pm here.";
+     * #1735 g1033; İngilizcede "Pm" diye başlayan cümle yok, "PM" saat dokunulmaz).
+     */
+    private val pmIm = Regex("""(^(?:\p{Lu}\p{Ll}+: )?|[.!?] )Pm (?=\p{L})""")
+    /** "Hey" "I-ley" okunur (H'nin iki dikmesi "I-l"; #1735 g1033). */
+    private val dashedHey = Regex("""(?<![\p{L}'’])I-ley(?!\p{L})""")
 
     /** Kesmeli sözcük sonu ve ardından satır sonu ya da büyük harfle başlayan sözcük ("hands'", "honking' You"). */
     private val closingMark = Regex("""(?<=[\p{L}.!?])['’](?=$|\s+["“]?\p{Lu})""")
@@ -46,16 +55,100 @@ object OcrLetters {
 
     /** Satırın harf hataları düzeltilmiş hali. */
     fun repair(line: String): String {
-        var text = repairCaps(line)
-        if (text.startsWith("Y ")) text = splitYo.replace(text, "Y")
+        var text = repairWords(repairCaps(line))
+        if (text.startsWith("Y ") || text.contains(": Y ")) text = splitYo.replace(text, "\$1Y")
+        if ("Pm " in text) text = pmIm.replace(text) { m -> m.groupValues[1] + "I'm " }
+        if ("I-ley" in text) text = dashedHey.replace(text, "Hey")
         if ('\'' in text || '’' in text) text = exclamations(text)
+        if (';' in text) text = semicolonName.replace(text) { m ->
+            if (m.groupValues[1].lowercase() in notSpeakers) m.value else m.groupValues[1] + ": "
+        }
+        if (",.." in text || ".-." in text) text = mixedDots.replace(text, "...")
+        if (".." in text) text = twoDots.replace(text, "...")
         return text
     }
+
+    /** Konuşan adının iki noktası noktalı virgül okunur ("Jason; Here go.", "Tyrone; Y'all…", GitHub #1735 GTA 6): satırın başındaki tek büyük harfli sözcükten sonraki "; " iki nokta olur (sık sözcükler "Okay;", "Well;" dokunulmaz). Üç noktanın arasına virgül ya da tire karışır ("Hey,.. you", "Shit.-. who"): üç nokta olur. Windows ve Mac aynı. */
+    private val semicolonName = Regex("""^(\p{Lu}\p{Ll}+); (?=\p{L})""")
+    private val mixedDots = Regex("""(?<=\p{L}),\.\.(?!\.)|(?<=\p{L})\.-\.(?!\.)""")
+    /** Noktalı virgülle biten ama konuşan adı olmayan sık sözcükler. */
+    private val notSpeakers = setOf("okay", "ok", "well", "yes", "no", "now", "then", "and", "but", "so", "fine", "sure", "right", "look", "listen", "wait", "oh", "hey", "yeah", "however", "anyway", "first", "also", "note")
+
+    /**
+     * İki nokta: yazı tanıma üç noktanın birini kaçırıyor ("..Now I must bid farewell..", "So, go now.."). Aynı replik bir
+     * okunuşta "..." bir okunuşta ".." olunca çeviri belleği tutmuyor, tekrar eden replik yeniden ve başka türlü
+     * çevriliyordu (GitHub #1713, Dark Souls Remastered). Üç nokta olur; dört ve daha çok nokta dokunulmaz.
+     */
+    private val twoDots = Regex("""(?<!\.)\.\.(?!\.)""")
 
     /**
      * Yalnız harf karışmaları ("VV", "-r HE", "I-r's", "NFW", "YOU RE", "site ot grace"): ekran yazısında da güvenli (ünlem ve "Y o"
      * kuralları altyazıya özgü). Mac/iPhone ve Windows aynı.
      */
+    /**
+     * İnce kenarlıklı yazı tipinde (GTA 5, Android ML Kit, CS-5EVH2Y) harfler bölünüp birleşir: "m" "rn"/"ri"/"rri"/"rm",
+     * "n" "rn"/"ri", "d" "cl", "h" "li" okunur ("He's dead to rie", "waste of tirne", "Corme on", "This is rriy rissiori,
+     * clog. We're goirng.", "deacl"). Aynı replik her karede başka bozuk okunup ayrı satır olarak çevriliyordu. Bilinen
+     * sözcük listesinde (core/Sources/CouchSubsCore/Resources/ocr/ocr-words.txt) olmayan küçük harfli sözcük, bu
+     * değişimlerle (en çok üç yerde) listeden tek bir sözcüğe dönüşüyorsa onarılır; listedeki sözcüklere ("corn", "burn",
+     * "clear", "lie", "clay") ve büyük harfli sözcüklere dokunulmaz, birden çok sözcüğe dönüşebilen okuma olduğu gibi
+     * kalır. Mac/iPhone ve Windows aynı.
+     */
+    fun repairWords(line: String): String {
+        if (knownWords.isEmpty() || line.none { it == 'r' || it == 'c' || it == 'l' }) return line
+        val result = StringBuilder(line.length)
+        val word = StringBuilder()
+        fun flush() {
+            if (word.isEmpty()) return
+            val text = word.toString()
+            result.append(repairedWord(text) ?: text)
+            word.setLength(0)
+        }
+        for (c in line) {
+            if (c in 'a'..'z' || c in 'A'..'Z') word.append(c) else { flush(); result.append(c) }
+        }
+        flush()
+        return result.toString()
+    }
+
+    /** Harf karışması değişimleri (okunan → asıl). */
+    private val letterSwaps = listOf(
+        "rri" to "m", "rn" to "m", "rn" to "n", "rm" to "m", "ri" to "m", "ri" to "n", "cl" to "d", "li" to "h",
+    )
+    private val firstLetterSwaps = letterSwaps + ("ri" to "mi")
+
+    /** Bilinen İngilizce sözcükler (ocr-words.txt; Mac/iPhone ve Windows aynı dosya; Java kaynağı olarak paketlenir). */
+    val knownWords: Set<String> by lazy {
+        val text = OcrLetters::class.java.getResourceAsStream("/ocr-words.txt")?.use { String(it.readBytes(), Charsets.UTF_8) }
+            ?: return@lazy emptySet()
+        text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toHashSet()
+    }
+
+    private fun repairedWord(word: String): String? {
+        if (word.length < 2) return null
+        if (word.drop(1).any { it.isUpperCase() }) return null
+        val lower = word.lowercase()
+        if (lower in knownWords) return null
+        if (listOf("rn", "ri", "rm", "cl", "li").none { it in lower }) return null
+        val hits = HashSet<String>()
+        swapVariants(lower, 0, 0, hits)
+        val fix = hits.singleOrNull() ?: return null
+        return if (word[0].isUpperCase()) fix.replaceFirstChar { it.uppercaseChar() } else fix
+    }
+
+    private fun swapVariants(word: String, start: Int, depth: Int, hits: MutableSet<String>) {
+        if (depth >= 3) return
+        for (i in start until word.length) {
+            // Sözcük başında "m" yalnız "r" okunup ardındaki "i" kalır ("rissiori" → "mission").
+            for ((read, real) in if (i == 0) firstLetterSwaps else letterSwaps) {
+                if (!word.startsWith(read, i)) continue
+                val changed = word.substring(0, i) + real + word.substring(i + read.length)
+                if (changed in knownWords) hits.add(changed)
+                swapVariants(changed, i + real.length, depth + 1, hits)
+            }
+        }
+    }
+
     fun repairCaps(line: String): String {
         var text = line
         if ('V' in text || 'v' in text) text = doubleV.replace(text) { if (it.groupValues[1] == "V") "W" else "w" }

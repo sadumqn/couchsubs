@@ -54,7 +54,7 @@ public enum SceneText {
         let words = wordCount(block.text)
         let middle = (box.top + box.bottom) / 2
         // Plaka ve tabela altyazının yerinde de atılır (GitHub #1052).
-        if isSign(block) { return signReason }
+        if isSign(block) || isSlogan(block) { return signReason }
         if isNumber(block.text) { return numberReason }
         if isCounter(block) { return counterReason }
         // Plaka numarası ("HV85.", "BN25 32."; #1411) altyazının yerinde de atılır.
@@ -71,11 +71,62 @@ public enum SceneText {
         if let confidence = block.confidence, confidence < lowConfidence, words <= lowConfidenceWords {
             return "düşük tanıma güveni (\(String(format: "%.2f", confidence)))"
         }
-        if block.lines.count == 1, words <= shortWords, !looksSpoken(first.text), middle > edgeBand, middle < 1 - edgeBand {
-            return "karenin ortasında kısa satır"
+        if block.lines.count == 1, words <= shortWords, middle > edgeBand, middle < 1 - edgeBand {
+            // Rozet/ad: sondaki ünlem ya da nokta konuşma izi sayılmaz (#1777); hatırlanır (`SceneTextMemory`).
+            if badgeWord(first.text) != nil { return badgeReason }
+            if !looksSpoken(first.text) { return middleReason }
         }
         return nil
     }
+
+    static let middleReason = "karenin ortasında kısa satır"
+    static let badgeReason = "karenin ortasında tek, sözlükte olmayan uzun sözcük (araç rozeti, ad)"
+    /// Rozet sözcüğünün en az harfi (`badgeWord`).
+    static let badgeLetters = 8
+    /// Rozet sözcüğünün ardından okunan kırıntının en çok karakteri ("Carbonizzare L!", "Cartonierare I!").
+    static let badgeCrumb = 2
+
+    /// Satır araç rozeti ya da ad gibi tek, sözlükte olmayan uzun sözcükse sözcüğün küçük harfli hali; değilse nil.
+    /// Kullanıcı bildirimi (#1777, iPhone 1.0.22, GTA 6): arabanın arkasındaki "Grotti Carbonizzare" rozeti 80'den fazla
+    /// farklı okunuşla ("Carbonierare!", "Cartonizzare!", "Contorierare!", "Carbonizzare L") altyazı alanına düşüyordu;
+    /// yazı tanıma harfin sonundaki kıvrımı "!" ya da "." okuyunca satır konuşma izi (`looksSpoken`) taşıdığı için
+    /// "karenin ortasında kısa satır" kuralının dışında kalıp çevriliyordu. Rozet: sondaki . ! ? … atıldıktan sonra virgül,
+    /// noktalı virgül, tırnak ve rakam yok; ilk sözcük yalnız harf, en az `badgeLetters` harfli; ardından en çok
+    /// `badgeCrumb` karakterlik kırıntılar; sözcük (uzatılmış yazımı da: "Noooooo") sık İngilizce sözcük
+    /// (`ReadPlausibility.common`, `OcrNoise.commonWords`, `spokenWords`) ya da ünlem ("Hahahaha") değil. "Hey!", "Jason!",
+    /// "What?!" kısa olduğu için, "Absolutely!", "Everybody!" sözlükte olduğu için konuşmadır. Windows (SceneText.BadgeWord)
+    /// ve Android (SceneText.badgeWord) aynı.
+    static func badgeWord(_ text: String) -> String? {
+        var body = text.trimmingCharacters(in: .whitespaces)
+        while let last = body.last, ".!?…".contains(last) { body.removeLast() }
+        guard !body.isEmpty, !looksSpoken(body), !body.contains(where: \.isNumber) else { return nil }
+        let tokens = body.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let word = tokens.first, word.count >= badgeLetters, word.allSatisfy(\.isLetter),
+              tokens.dropFirst().allSatisfy({ $0.count <= badgeCrumb }) else { return nil }
+        let lower = word.lowercased()
+        for key in [lower, Interjection.squeezed(lower)] where isSpokenWord(key) { return nil }
+        return Interjection.isOnly(word) ? nil : lower
+    }
+
+    static func isSpokenWord(_ key: String) -> Bool {
+        ReadPlausibility.isKnown(key) || OcrNoise.commonWords.contains(key) || spokenWords.contains(key)
+    }
+
+    /// Tek başına söylenebilen, en az `badgeLetters` harfli İngilizce sözcükler (`badgeWord` bunları rozet saymaz).
+    /// Windows ve Android aynı liste.
+    static let spokenWords: Set<String> = [
+        "absolutely", "seriously", "everybody", "everyone", "everything", "anything", "somebody",
+        "something", "incredible", "unbelievable", "definitely", "certainly", "obviously", "goodnight", "whatever",
+        "fantastic", "beautiful", "wonderful", "brilliant", "terrific", "congratulations", "understood", "interesting",
+        "outstanding", "excellent", "impossible", "ridiculous", "hallelujah", "honestly", "actually", "probably",
+        "possibly", "basically", "literally", "apparently", "naturally", "precisely", "affirmative", "negative",
+        "attention", "surprise", "touchdown", "checkmate", "motherfucker", "motherfuckers", "bullshit", "goddammit",
+        "goddamnit", "sweetheart", "detective", "sergeant", "lieutenant", "commander", "anywhere", "everywhere",
+        "somewhere", "tomorrow", "yesterday", "together", "upstairs", "downstairs", "backwards", "incoming",
+        "reloading", "covering", "goodmorning", "afternoon", "disgusting", "gorgeous", "hilarious", "horrible",
+        "terrible", "unacceptable", "unfortunately", "fortunately", "hopefully", "remember", "whenever", "wherever",
+        "otherwise", "meanwhile", "dangerous", "nevermind",
+    ]
 
     static let menuItemReason = "menü/mağaza satırı (tuş simgeli eylem ya da rakamlı büyük harfli ad)"
     static let signReason = "plaka/tabela (kısa büyük harfli satırlar)"
@@ -173,6 +224,25 @@ public enum SceneText {
               block.lines.dropLast().allSatisfy({ !looksSpoken($0.text) }), let last = block.lines.last else { return false }
         return !looksSpoken(last.text) || wordCount(last.text) <= 1
     }
+
+    /// Slogan: büyük harfli, her sözcüğü tek başına noktayla biten, birbirinden farklı en az `sloganWords` sözcük ("EAT.
+    /// SLEEP. TRAIN. REPEAT."). Kullanıcı bildirimi (#1606 CS-YYJAXG, Android beta.126, GTA 6): spor salonundaki otomatın
+    /// altındaki yazı ortada ve altyazının yerinde durduğu, sözcükleri noktalı okunduğu için altyazı sanılıp "EAT. UYU.
+    /// EĞİTİM. TEKRAR." diye çevriliyordu. Tekrarlı bağırma ("GO. GO. GO."), ünlem/soru taşıyan ve küçük harfli satır altyazı
+    /// kalır; konuşan adlı blok hep altyazıdır. Windows (SceneText.IsSlogan) ve Android (SceneText.isSlogan) aynı.
+    static func isSlogan(_ block: Reading) -> Bool {
+        let text = block.lines.map(\.text).joined(separator: " ")
+        guard !text.contains(where: \.isLowercase) else { return false }
+        let tokens = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard tokens.count >= sloganWords, Set(tokens).count == tokens.count else { return false }
+        return tokens.allSatisfy { token in
+            token.hasSuffix(".") && !token.hasSuffix("..") && token.dropLast().count >= 2
+                && token.dropLast().allSatisfy { $0.isLetter && $0.isUppercase }
+        }
+    }
+
+    /// Sloganın en az sözcüğü (`isSlogan`).
+    static let sloganWords = 3
 
     /// Plaka/tabela satırı: kısa (en çok `signLineLength` harf ve en çok `shortWords` sözcük), küçük harfsiz, en az bir
     /// büyük harf; soru işareti, tire ile başlayan karşılıklı konuşma ve konuşan adı yok. Büyük/küçük harfi olmayan yazıya

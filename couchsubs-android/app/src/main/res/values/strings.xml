@@ -45,6 +45,7 @@
     <string name="error_not_paired">Önce PSN girişi ve PS5 eşlemesi gerekiyor.</string>
     <string name="error_native">Bu cihazda Remote Play kütüphanesi yüklenemedi.</string>
     <string name="error_port">Altyazı sunucusu açılamadı (8787 kullanımda).</string>
+    <string name="server_port_busy">8787 bağlantı noktası başka bir uygulama tarafından kullanılıyor (TV sizi bulamayabilir); o uygulamayı kapatıp CouchSubs\'ı yeniden açın.</string>
     <string name="error_translation">Çeviri şu an yapılamıyor; yeniden deneniyor.</string>
     <string name="error_model">Ücretsiz çeviri modeli indirilemedi. Yeniden dene; sorun sürerse hata kaydını paylaş.</string>
     <string name="error_model_network">Çeviri modeli ağ hatası nedeniyle indirilemedi. Bağlantını ve DNS/VPN ayarlarını kontrol edip yeniden dene.</string>
@@ -223,6 +224,12 @@
     <string name="settings_display_mode_in_app">Uygulama içinde</string>
     <string name="settings_display_mode_overlay">Katman</string>
     <string name="settings_display_mode_note">Otomatik, TV uygulaması izin verdikçe Katman\'ı kullanır: TV, PS5\'i kendi HDMI girişinde gösterir, altyazı görüntünün üstünde çıkar. Bazı TV\'lerde CouchSubs TV uygulamasının içinde görüntü siyah kalıyor. PS5\'i CouchSubs TV uygulamasının içinde görmek isterseniz Uygulama içinde\'yi seçin; TV uygulaması o zaman kendiliğinden Katman\'a hiç geçmez: görüntü gelmezse HDMI girişini yeniden açar ve girişleri gösterir, Katman\'ı oradan siz seçebilirsiniz. Katman\'da TV\'nin görüntü modu değişmez, oyun modu ya da HDR kaybolmaz. Google Play\'den kurulan TV uygulamasında Katman yok: orada Otomatik uygulamanın içinde kalır, Katman seçilirse TV bunu ekranda söyler.</string>
+    <string name="settings_overlay_zoom">TV görüntüyü büyütüyor mu?</string>
+    <string name="settings_overlay_zoom_auto">Bilmiyorum</string>
+    <string name="settings_overlay_zoom_none">Hayır, büyütmüyor</string>
+    <string name="settings_overlay_zoom_zoomed">Evet, büyütüyor</string>
+    <string name="settings_overlay_zoom_test">TV\'de test et</string>
+    <string name="settings_overlay_zoom_note">Yalnız Katman\'da. Bazı TV\'ler kendi HDMI ekranında PS5 görüntüsünü biraz büyütür, İngilizce altyazının yeri kayar. TV\'de test et, örtüyü bir dakika saydam yapıp altyazıyı çerçeveler: İngilizce kırmızı çerçeveye oturuyorsa Hayır\'ı, yeşile oturuyorsa Evet\'i seç. Bilmiyorum\'da örtü iki yeri birden kapatır, daha yüksek olur.</string>
     <string name="settings_screen_on">Ekranı açık tut</string>
     <string name="settings_screen_on_note">Telefon kilitlense ya da ekran kapansa da TV\'deki çeviri sürer. Ancak ekran kapalıyken Wi-Fi güç tasarrufuna geçer; bazı telefonlarda bağlantı yavaşlayabilir ya da kopabilir. En sağlam yol, ekranı açık bırakıp parlaklığı kısmak.</string>
     <string name="background_limit_title">Telefon kilitlenince çeviri durabilir</string>
@@ -319,6 +326,7 @@
     <string name="game_ask_search">Oyun ara</string>
     <string name="game_ask_not_listed">Listede yok: “%1$s” olarak kaydet</string>
     <string name="game_ask_dont_ask">Sorma</string>
+    <string name="game_ask_clear">Seçimi kaldır (oyun otomatik tanınır)</string>
     <string name="game_played">Oynanan oyun</string>
     <string name="game_unknown">Bilinmiyor</string>
     <string name="game_xbox_unknown_note">Xbox oynanan oyunu bildirmiyor; oyunu seçerseniz oyuna özel çeviri ve GTA 6 telefonu açılır.</string>
@@ -519,6 +527,8 @@
     <string name="tvinstall_lg_none">LG TV bulunamadı. TV açık ve aynı Wi-Fi\'da mı? Adresini aşağıya elle de yazabilirsin (TV\'de Ayarlar › Genel › Ağ › bağlı ağ).</string>
     <string name="tvinstall_lg_passphrase">Passphrase (TV ekranında, 6 karakter)</string>
     <string name="tvinstall_lg_passphrase_saved">Passphrase (anahtar kayıtlı; gerekirse yaz)</string>
+    <string name="tvinstall_lg_block_passphrase">Kurmak için TV\'deki Developer Mode uygulamasında görünen 6 karakterli Passphrase\'i yazın.</string>
+    <string name="tvinstall_lg_block_address">TV\'yi yukarıdan seçin ya da adresini yazın.</string>
     <string name="tvinstall_lg_steps_title">TV\'de geliştirici modunu aç</string>
     <string name="tvinstall_lg_step1">1. webostv.developer.lge.com\'da ücretsiz LG geliştirici hesabı aç.</string>
     <string name="tvinstall_lg_step2">2. TV\'de LG Content Store\'dan Developer Mode uygulamasını kur, açıp hesabınla giriş yap ve Dev Mode Status\'u aç. TV yeniden başlar.</string>
@@ -614,6 +624,10 @@
     <string name="settings_key_remove">Anahtarı kaldır</string>
     <string name="settings_key_rejected">Anahtar çalışmadı. Kontrol edip yeniden deneyin.</string>
     <string name="settings_key_not_stored">API anahtarı telefonun güvenli deposuna kaydedilemedi.</string>
+    <string name="settings_key_note_quota_gemini">Google bu anahtar için kota hatası verdi. Günlük ücretsiz sınır dolmuş olabilir ya da bu projede ücretsiz kullanım açık değil; Google AI Studio\'da anahtarın projesini kontrol edin.</string>
+    <string name="settings_key_note_quota">Hesapta bakiye yok ya da sınıra ulaşıldı.</string>
+    <string name="settings_key_note_model">Seçili model bu anahtarla kullanılamıyor; diğer modeli deneyin.</string>
+    <string name="settings_key_note_busy">Hizmet şu an meşgul, birazdan yeniden denenecek.</string>
     <string name="deepl_usage">Bu ay: %2$s karakterin %1$s kadarı kullanıldı.</string>
     <string name="deepl_quota_used_up">Bu ayın DeepL sınırı doldu. Sınır yenilenene kadar bu telefondaki ücretsiz çeviri çevirir.</string>
     <string name="deepl_key_not_accepted">DeepL bu anahtarı kabul etmedi. Anahtarı DeepL hesap sayfanızdan yeniden kopyalayın.</string>
@@ -745,6 +759,7 @@
     <string name="tv_open_debug_not_approved">Otomatik açılamadı: TV bu cihazın hata ayıklama iznini onaylamadı. TV uygulamasını yeniden kurun ve TV\'de izin verin.</string>
     <string name="tv_open_not_opened">Otomatik açılamadı: TV açma komutunu aldı ama CouchSubs\'ı açmadı. Kumandayla TV\'den açın.</string>
     <string name="tv_open_host_pc_changed">Otomatik açılamadı: bu telefonun adresi artık %1$s, ama TV\'deki Host PC IP hâlâ %2$s; bu yüzden TV telefonu kabul etmiyor. TV\'de Host PC IP\'yi %1$s yapıp TV\'yi yeniden başlatın ya da adres değişmesin diye modemde bu telefona sabit IP verin (telefonda bu Wi-Fi için rastgele MAC adresini de kapatın). O zamana kadar CouchSubs\'ı kumandayla TV\'den açın.</string>
+    <string name="tv_open_lg_dev_mode_expired">Otomatik açılamadı: TV yanıt veriyor ama geliştirici modu kapalı. LG Developer Mode süresi dolmuş olabilir; süre dolunca TV, CouchSubs TV uygulamasını siler. TV\'de Developer Mode uygulamasını açıp giriş yapın (Dev Mode Status kapalıysa açın), Extend ile süreyi uzatın; sonra TV uygulamasını yeniden kurun.</string>
     <string name="tvinstall_host_pc_fixed">Bu telefonun adresi sürekli değişiyorsa modemde ona sabit IP verin (DHCP rezervasyonu); telefonda bu Wi-Fi ağı için rastgele (özel) MAC adresini de kapatın. Böylece Host PC IP\'yi bir daha değiştirmeniz gerekmez.</string>
     <string name="tv_open_not_installed">Otomatik açılamadı: TV, CouchSubs TV uygulamasının kurulu olduğunu doğrulamadı; açma komutu gönderilmedi. TV uygulamasını kurup tekrar deneyin. TV\'de “Samsung sunucusuna bağlanılamıyor” (AS400) yazıyorsa TV, Samsung sunucularına ulaşamıyor: TV\'nin internet bağlantısını kontrol edin ve TV\'yi 30 sn fişten çekin.</string>
     <string name="tv_open_try">Otomatik açmayı dene</string>

@@ -89,7 +89,7 @@ public class ButtonBarSwitchTests
     /// RegionWatcher'ın okuma yolu (ReadCandidate + CommitAsync): kapalı türün alanı okunmaz, tuş çubuğu atılır, aday kurulur,
     /// türü kapalıysa çizilmez. Çizilen alanların paragrafları.
     /// </summary>
-    private static Dictionary<string, IReadOnlyList<string>> Drawn(bool buttonPrompts)
+    private static Dictionary<string, IReadOnlyList<string>> Drawn(bool buttonPrompts, bool map = false, bool untitled = false)
     {
         bool Allows(ScreenTextKind kind) => kind switch
         {
@@ -98,20 +98,42 @@ public class ButtonBarSwitchTests
             _ => true,
         };
         var drawn = new Dictionary<string, IReadOnlyList<string>>();
-        foreach (var (area, original) in MapAreas(out var image))
+        foreach (var (area, read) in MapAreas(out var image))
         {
             if (!ScreenTextKinds.Reads(area, Allows)) continue;
-            var reading = ScreenTextKinds.DropsButtonBar(area, Allows) ? ScreenTextKinds.WithoutButtonBar(original) : original;
+            // Kartın başlığı okumaya girmedi (CS-8H8GWC): yalnız açıklama ve ayrıntı satırları.
+            var original = untitled && area.Id == "auto-1" ? new Reading([.. read.Lines.Where(line => line.Text != "LEROY'S")]) : read;
+            // Harita açıkken hazır mesaj alanı tuş çubuğunu okumaz (#1717, CS-YE6CTV); RegionWatcher.ReadCandidate ile aynı.
+            var source = ScreenTextKinds.DropsMapBar(area, original.Lines.Select(line => line.Text)) ? Reading.Empty : original;
+            var reading = ScreenTextKinds.DropsButtonBar(area, Allows) ? ScreenTextKinds.WithoutButtonBar(source) : source;
             var made = RegionWatcher.MakeCandidate(reading, area.Region, RegionCropper.Crop(image, area.Region), auto: area.Auto,
                 menu: area.Menu, styled: true, kind: ScreenTextKinds.Of(area), screen: image, beside: false);
             if (made.Paragraphs.Count == 0) continue;
-            if (area.Auto && RegionWatcher.Kind(area, made) is { } kind && !Allows(kind)) continue;
+            if (area.Auto && RegionWatcher.Kind(area, made, map) is { } kind && !Allows(kind)) continue;
             drawn[area.Id] = made.Paragraphs;
         }
         return drawn;
     }
 
     private static readonly string[] BarWords = ["RECENTER", "VIEW", "MARKER", "DESTINATION", "EXIT", "R3", "L3"];
+
+    /// <summary>
+    /// CS-8H8GWC (Android beta.126, GTA 6, "Tuş ipuçlarını da çevir" kapalı): kartın başlığı okumaya girmeyince kart
+    /// tanınmıyor, açıklama uzunluğu yüzünden yardım sayılıp "kapalı tür (Help)" ile atılıyordu. Harita açıkken kart
+    /// sütunundaki düz yazı görevdir, çevrilir; sekmeler ve tuş çubuğu yine çevrilmez. Harita kapalıyken davranış aynı.
+    /// </summary>
+    [Fact]
+    public void UntitledCardDescriptionIsTranslatedWhileTheMapIsShown()
+    {
+        var shown = Drawn(buttonPrompts: false, map: true, untitled: true);
+        Assert.True(shown.TryGetValue("auto-1", out var card), string.Join(" | ", shown.Keys));
+        Assert.Contains(card, paragraph => paragraph.Contains("summer wear."));
+        Assert.DoesNotContain("auto-bar", shown.Keys);
+        Assert.DoesNotContain("auto-2", shown.Keys);
+        foreach (var (_, paragraphs) in shown)
+            Assert.DoesNotContain(paragraphs, paragraph => BarWords.Any(word => paragraph.Contains(word, StringComparison.Ordinal)));
+        Assert.DoesNotContain("auto-1", Drawn(buttonPrompts: false, map: false, untitled: true).Keys);
+    }
 
     [Fact]
     public void SwitchOffKeepsTheMissionCardAndDropsTheButtonBar()
@@ -133,5 +155,30 @@ public class ButtonBarSwitchTests
         Assert.True(drawn.TryGetValue("auto-bar", out var bar), string.Join(" | ", drawn.Keys));
         Assert.Contains(bar, paragraph => paragraph.Contains("MARKER"));
         Assert.Contains("auto-2", drawn.Keys);
+        // Gerçek karede mesaj alanı tuş çubuğunu ("RECENTER L3", "2D VIEW") ve kartın kesik satırlarını okuyor; çizilmez,
+        // tuş çubuğu yalnız otomatik alandan (#1717, CS-YE6CTV).
+        Assert.DoesNotContain("preset-phone", drawn.Keys);
+    }
+
+    /// <summary>
+    /// #1717 (CS-YE6CTV, Windows beta.125, Xbox): harita açıkken hazır mesaj alanı tuş çubuğunu okuyunca yer adları
+    /// ("STREETWEAR", "Bayside", kartın "DONKS" etiketi) satıra katılıyor, örtüler 5,6-6,3 boyda çiziliyordu. Günlükteki 5
+    /// okuma mesaj alanında çizilmez; otomatik alanda ve gerçek mesaj kartında okuma sürer. Ortak veri
+    /// (testdata/frames/ocr/map-bar-messages.json): Mac/iPhone ve Android aynı dosyayı okur.
+    /// </summary>
+    [Fact]
+    public void MessagesAreaLeavesTheMapButtonBarToTheAutoArea()
+    {
+        using var data = JsonDocument.Parse(File.ReadAllText(Path.Combine(Directory(), "ocr", "map-bar-messages.json")));
+        var messages = GameAreaPresets.Areas("GTA 6").Single(area => area.Id == GameAreaPresets.PhoneId);
+        var auto = new WatchedArea("auto-2", ScreenTextDetector.AreaName, new CropRegion(0.69, 1.0, 0.84, 1.0)) { Auto = true };
+        static List<string> Lines(JsonElement item) => [.. item.EnumerateArray().Select(line => line.GetString()!)];
+        foreach (var item in data.RootElement.GetProperty("dropped").EnumerateArray())
+        {
+            Assert.True(ScreenTextKinds.DropsMapBar(messages, Lines(item)), string.Join(" | ", Lines(item)));
+            Assert.False(ScreenTextKinds.DropsMapBar(auto, Lines(item)), string.Join(" | ", Lines(item)));
+        }
+        foreach (var item in data.RootElement.GetProperty("kept").EnumerateArray())
+            Assert.False(ScreenTextKinds.DropsMapBar(messages, Lines(item)), string.Join(" | ", Lines(item)));
     }
 }

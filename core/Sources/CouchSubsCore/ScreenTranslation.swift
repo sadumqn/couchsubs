@@ -284,23 +284,76 @@ public enum ScreenTranslation {
     /// "@" ya da baştaki tek harf olarak okunur) satırdan atılır; kutu yalnız yazının sözcüklerini kapsar (#827). Önceden
     /// çeviri kutusu simgeyi de örtüyordu. Sözcük yerleri bilinmiyorsa harf sayısına göre kestirilir. Kumanda simgeli
     /// satıra (simge çeviride yerinde gösterilir), sayıya, noktalamaya ve geriye iki harf kalmayacaksa dokunulmaz.
+    /// Baştaki tek rakam da simgedir, ardı sözlükteki bir arayüz komutuysa (#1606: GTA 6 duraklatma menüsünde dükkân
+    /// simgesi "9" okunuyor, "9 Store"; çeviri `UiCommands.translateCommand` ile rakamsız yapılıyor ama kutu simgeyi de
+    /// örtüyordu). "5 Estus Flask" gibi sayılı satıra dokunulmaz.
     public static func withoutEdgeMarks(_ line: TextLine) -> TextLine {
         guard (line.icons ?? []).isEmpty, !line.text.contains(ButtonIcons.marker), let box = line.box else { return line }
         let measured = !(line.words ?? []).isEmpty
         let words = measured ? line.words! : ButtonIcons.estimate(line.text, box)
         var start = 0, end = words.count
         while start < end - 1, isEdgeMark(words[start].text, leading: true) { start += 1 }
+        if start == 0, isDigitMark(words) { start = 1 }
         while end - 1 > start, isEdgeMark(words[end - 1].text, leading: false) { end -= 1 }
-        guard start > 0 || end < words.count else { return line }
-        let kept = Array(words[start..<end])
+        var kept = Array(words[start..<end])
+        let gluedLead = kept.first.flatMap { withoutGluedMark($0, leading: true) }
+        if let word = gluedLead { kept[0] = word }
+        let gluedTrail = kept.last.flatMap { withoutGluedMark($0, leading: false) }
+        if let word = gluedTrail { kept[kept.count - 1] = word }
+        guard start > 0 || end < words.count || gluedLead != nil || gluedTrail != nil else { return line }
         guard kept.reduce(0, { $0 + letters($1.text) }) >= 2 else { return line }
         var trimmed = line
         trimmed.text = kept.map(\.text).joined(separator: " ")
-        trimmed.box = TextBox(left: start > 0 ? kept[0].box.left : box.left, top: box.top,
-                              right: end < words.count ? kept[kept.count - 1].box.right : box.right, bottom: box.bottom)
+        trimmed.box = TextBox(left: start > 0 || gluedLead != nil ? kept[0].box.left : box.left, top: box.top,
+                              right: end < words.count || gluedTrail != nil ? kept[kept.count - 1].box.right : box.right,
+                              bottom: box.bottom)
         trimmed.words = measured ? kept : nil
         return trimmed
     }
+
+    /// Baştaki tek rakam simgeden okunmuş ve ardındaki yazı sözlükteki bir arayüz komutu ("9 Store") mu (#1606). Simge tek
+    /// parantez ya da çizgiyle de okunuyor ("[7 Game", "[0 Game", "|9 Store"; #1735 beta.125, GTA 6 duraklatma menüsü
+    /// "Map [7 Game Store Help Photo Studio Settings": TV'de "[7 Oyun" görünüyordu); ardı bu durumda menü etiketi de
+    /// olabilir ("Game"). Yalın rakamın ardı yalnız komut olmalı ("5 Estus Flask", "2 Weapons" sayıdır). Windows
+    /// (ScreenTranslation.IsDigitMark) ve Android (ScreenTranslation.isDigitMark) aynı.
+    static func isDigitMark(_ words: [TextWord]) -> Bool {
+        guard words.count >= 2 else { return false }
+        let mark = Array(words[0].text)
+        let digits = mark.filter { $0.isASCII && $0.isNumber }
+        guard digits.count == 1, mark.count <= 2, mark.allSatisfy({ ($0.isASCII && $0.isNumber) || digitMarkStrokes.contains($0) })
+        else { return false }
+        let rest = words.dropFirst().map(\.text).joined(separator: " ")
+        if UiCommands.translateCommand(rest) != nil { return true }
+        return mark.count == 2 && UiCommands.translateLabel(rest) != nil
+    }
+
+    /// Sözcüğe yapışık okunan simge: tuş simgesi yazı tanımada boş parantez olarak sözcüğün ucuna eklenir (#1606
+    /// CS-RJ7U4B, Android beta.126, GTA 6: sağ alttaki "LOCALS" ipucunun tuşu "LOCALS()" okunuyor, kutu tuşu da kapsadığı
+    /// için "BÖLGE SAKİNLERİ" tuşun üstüne çiziliyordu). Uçtaki "()", "[]", "{}" atılır, sözcüğün kutusu kalan harflere
+    /// göre (karakter payıyla) daralır; geriye iki harf kalmayacaksa dokunulmaz. Windows (ScreenTranslation.WithoutGluedMark)
+    /// ve Android (ScreenTranslation.withoutGluedMark) aynı.
+    static func withoutGluedMark(_ word: TextWord, leading: Bool) -> TextWord? {
+        var chars = Array(word.text)
+        let total = chars.count
+        var cut = 0
+        while chars.count >= 2 {
+            let pair = leading ? String(chars[0...1]) : String(chars[(chars.count - 2)...])
+            guard gluedPairs.contains(pair) else { break }
+            chars.removeSubrange(leading ? 0..<2 : (chars.count - 2)..<chars.count)
+            cut += 2
+        }
+        guard cut > 0, chars.filter(\.isLetter).count >= 2 else { return nil }
+        let share = (word.box.right - word.box.left) * Double(cut) / Double(total)
+        let box = leading
+            ? TextBox(left: word.box.left + share, top: word.box.top, right: word.box.right, bottom: word.box.bottom)
+            : TextBox(left: word.box.left, top: word.box.top, right: word.box.right - share, bottom: word.box.bottom)
+        return TextWord(String(chars), box: box)
+    }
+
+    private static let gluedPairs: Set<String> = ["()", "[]", "{}"]
+
+    /// Simgenin rakamla birlikte okunan kenarı ("[7", "(0", "|9").
+    private static let digitMarkStrokes = Set("[]()|¦")
 
     /// Yalnız noktalamadan oluşan parça simge değildir ("...", "-").
     private static let punctuation = Set(".,!?…:;-–—'\"’”")
@@ -313,7 +366,7 @@ public enum ScreenTranslation {
     static func isEdgeMark(_ word: String, leading: Bool) -> Bool {
         let core = word.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{}"))
         if word.contains(where: \.isNumber) || word.contains(where: { buttonGlyphs.contains($0) })
-            || ButtonIcons.isButtonName(core) || (word.count > 1 && word.first == "(" && word.last == ")") { return false }
+            || ButtonIcons.isButtonName(core) || (!core.isEmpty && word.first == "(" && word.last == ")") { return false }
         if !word.contains(where: \.isLetter) { return !word.allSatisfy { punctuation.contains($0) } }
         return leading && word.count == 1 && !["a", "A", "I"].contains(word)
     }

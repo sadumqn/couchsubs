@@ -33,7 +33,7 @@ public static class UiCommands
         ["KNOCK"] = "Kapıyı çal", ["CALL"] = "Ara", ["HANG UP"] = "Telefonu kapat", ["ANSWER"] = "Cevapla",
         ["IGNORE"] = "Yoksay", ["REPLY"] = "Yanıtla", ["DELETE"] = "Sil", ["SAVE"] = "Kaydet", ["VIEW"] = "Görüntüle",
         ["INSPECT"] = "İncele", ["SEARCH"] = "Ara", ["HIDE"] = "Saklan", ["JOIN"] = "Katıl", ["TERMS"] = "Koşullar",
-        ["MARKERS"] = "İşaretler", ["DROP"] = "Bırak", ["EQUIP"] = "Kuşan", ["UNEQUIP"] = "Çıkar", ["STORE"] = "Dükkân",
+        ["MARKERS"] = "İşaretler", ["DROP"] = "Bırak", ["EQUIP"] = "Kuşan", ["UNEQUIP"] = "Çıkar", ["STORE"] = "Mağaza", ["SWITCH DISPLAY"] = "Görünümü değiştir",
         ["HELP"] = "Yardım", ["OPTIONS"] = "Seçenekler", ["CAMERA"] = "Kamera", ["TOGGLE"] = "Aç / kapat", ["GRAB"] = "Tut",
         ["SIT"] = "Otur", ["STAND UP"] = "Kalk", ["SLEEP"] = "Uyu", ["SHOWER"] = "Duş al", ["TURN OFF"] = "Kapat",
         ["TURN ON"] = "Aç", ["WATCH"] = "İzle", ["LISTEN"] = "Dinle", ["DRIVE"] = "Sür", ["GET IN"] = "Bin",
@@ -55,8 +55,13 @@ public static class UiCommands
         ["RESUME"] = "Sürdür", ["QUIT"] = "Çık", ["NEXT"] = "İleri", ["PREVIOUS"] = "Önceki", ["ALL"] = "Tümü",
         ["NONE"] = "Hiçbiri", ["DEFAULT"] = "Varsayılan", ["APPLY"] = "Uygula", ["RESET"] = "Sıfırla",
         ["INVENTORY"] = "Envanter", ["OUTFITS"] = "Kıyafetler", ["OUTFIT"] = "Kıyafet", ["WEAPONS"] = "Silahlar",
-        ["STATS"] = "İstatistikler", ["GAME"] = "Oyun", ["BRIEF"] = "Özet", ["PROGRESS"] = "İlerleme", ["VEHICLES"] = "Araçlar",
+        ["STATS"] = "İstatistikler", ["GAME"] = "Oyun", ["GAME STORE"] = "Oyun mağazası", ["BRIEF"] = "Özet", ["PROGRESS"] = "İlerleme", ["VEHICLES"] = "Araçlar",
         ["ANIMALS"] = "Hayvanlar",
+        // Aksiyon RPG envanter ve seviye ekranının tek sözcüklü başlıkları (#1774, Lies of P): menü durumu dışında
+        // okunan alanda kısa yazı süzgeci (en az 8 harf, iki sözcük) bunları gürültü sayıp atıyordu; sözlükteki etiket
+        // kısa da olsa çevrilir.
+        ["EQUIPMENT"] = "Ekipman", ["CAPACITY"] = "Kapasite", ["TECHNIQUE"] = "Teknik", ["ACCESSORY"] = "Aksesuar",
+        ["ACCESSORIES"] = "Aksesuarlar", ["LEVEL UP"] = "Seviye atla", ["WEAPON"] = "Silah", ["ARM"] = "Kol",
         // Menü şeridinin sekmeleri (#1372): her sekme ayrı etiket olarak çevrilir.
         ["GALLERY"] = "Galeri", ["STATISTICS"] = "İstatistikler", ["JOURNAL"] = "Günlük",
         // Ayarlar › Kumanda şeması önizlemesi (#1362): kısa arayüz komutları diyalog gibi çevriliyordu ("RUN" → "KAÇ!",
@@ -218,8 +223,8 @@ public static class UiCommands
 
     /// <summary>
     /// <see cref="TranslateLabel"/>, yazı tanımanın etikete kattığı kırıntıyla da: simge imleriyle ayrılan her parça ayrı
-    /// aranır; baştaki ya da sondaki en çok iki harflik kırıntı (simgenin yanlış okunuşu: "pi Settings", "EXIT OR")
-    /// olduğu gibi kalır. Bir parça bulunmazsa null.
+    /// aranır; baştaki ya da sondaki en çok iki harflik kırıntı (simgenin yanlış okunuşu: "pi Settings", "EXIT OR") tuş
+    /// adıysa düzgün adıyla kalır, değilse atılır. Bir parça bulunmazsa null.
     /// </summary>
     public static string? TranslateLabelLoosely(string label)
     {
@@ -241,10 +246,12 @@ public static class UiCommands
         if (TranslateTabs(label) is { } tabs) return tabs;
         var words = label.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length < 2) return null;
-        // Baştaki kırıntı tuş adıysa ("R3 LOOK BEHIND") kalır; değilse ("1 Map", "pi Settings": simgenin yanlış okunuşu) atılır.
+        // Baştaki ya da sondaki kırıntı tuş adıysa ("R3 LOOK BEHIND", "SCRUB Ri") düzgün adıyla kalır ("R1"; #1809: "Ri"
+        // Türkçe büyük harfle "Rİ" çiziliyordu); değilse ("1 Map", "pi Settings", "EXIT OR": simgenin yanlış okunuşu) atılır.
         if (words[0].Length <= 2 && TranslateLabel(string.Join(' ', words[1..])) is { } rest)
-            return ButtonIcons.IsButtonName(words[0]) ? words[0] + " " + rest : rest;
-        if (words[^1].Length <= 2 && TranslateLabel(string.Join(' ', words[..^1])) is { } head) return head + " " + words[^1];
+            return ButtonIcons.ButtonName(words[0]) is { } first ? first + " " + rest : rest;
+        if (words[^1].Length <= 2 && TranslateLabel(string.Join(' ', words[..^1])) is { } head)
+            return ButtonIcons.ButtonName(words[^1]) is { } last ? head + " " + last : head;
         return null;
     }
 
@@ -323,17 +330,80 @@ public static class UiCommands
             if (raw.Length == 0) { translated.Add(""); continue; }
             if (".!?…".Contains(raw[^1])) return null;
             // Simgenin okunuşu ("©", "(O)", "@") harf ve rakam dışında kalır: sözcük ayırıcı sayılır.
-            var words = new string([.. raw.Select(c => char.IsLetterOrDigit(c) ? c : ' ')])
+            // "R|" (R1'in okunuşu) için R/L'den sonraki "|" kalır.
+            var words = new string([.. raw.Select((c, i) =>
+                    char.IsLetterOrDigit(c) || (c == '|' && i > 0 && "RLrl".IndexOf(raw[i - 1]) >= 0) ? c : ' ')])
                 .Split(' ', StringSplitOptions.RemoveEmptyEntries).ToList();
-            if (words.Count >= 2 && words[^1].Length == 1) words.RemoveAt(words.Count - 1);
-            if (words.Count >= 2 && words[0].Length == 1) words.RemoveAt(0);
+            // Baştaki/sondaki tuş adı ("R2", yanlış okunuşu "Ri" de, #1809) düzgün adıyla kalır; başka tek karakter simge
+            // kırıntısıdır, atılır.
+            string? head = null, tail = null;
+            if (words.Count >= 2 && words[^1].Length <= 2 && ButtonIcons.ButtonName(words[^1]) is { } last)
+            {
+                tail = last;
+                words.RemoveAt(words.Count - 1);
+            }
+            else if (words.Count >= 2 && words[^1].Length == 1) words.RemoveAt(words.Count - 1);
+            if (words.Count >= 2 && words[0].Length <= 2 && ButtonIcons.ButtonName(words[0]) is { } first)
+            {
+                head = first;
+                words.RemoveAt(0);
+            }
+            else if (words.Count >= 2 && words[0].Length == 1) words.RemoveAt(0);
             var key = LatinLookalikes.Latin(string.Join(' ', words)).ToUpperInvariant();
-            if (!key.Any(char.IsLetter) || !Commands.TryGetValue(key, out var turkish)) return null;
-            translated.Add(turkish);
+            if (!key.Any(char.IsLetter)) return null;
+            if (!Commands.TryGetValue(key, out var turkish)
+                && !(NearCommand(key) is { } near && Commands.TryGetValue(near, out turkish))) return null;
+            translated.Add(string.Join(' ', new[] { head, turkish, tail }.Where(word => word is not null)));
             any = true;
         }
         if (!any) return null;
         return string.Join(' ', string.Join($" {ButtonIcons.Marker} ", translated).Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    /// <summary>
+    /// Menünün tuş çubuğundaki eylemler (#1774, Lies of P): altyazı alanında simgesi okunmadan tek başına okunan "Equip",
+    /// "Unequip", "Next", "Close", "O Select" altyazı gibi çeviriye gidiyordu. Yalnız menüde düğme olan, konuşmada çıplak
+    /// (noktalamasız) söylenmeyecek sözcükler: "Yes", "No", "Help", "Listen", "Run", "Leave" gibi replik olabilenler yok.
+    /// Hepsi <see cref="Commands"/> ya da <see cref="Labels"/> anahtarıdır. Mac/iPhone ve Android aynı.
+    /// </summary>
+    public static readonly IReadOnlySet<string> BarActions = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "EQUIP", "UNEQUIP", "NEXT", "PREVIOUS", "CLOSE", "CLOSE MENU", "BACK", "CONFIRM", "CANCEL", "SELECT", "ROTATE",
+        "SWITCH DISPLAY", "EXIT", "ZOOM", "RECENTER", "NEXT PAGE", "PREVIOUS PAGE", "SHOW TEXT", "OPTIONS", "MENU",
+        "APPLY", "RESET", "RESTORE DEFAULT", "RESTORE ALL", "DEFAULT", "PREVIEW", "ADJUST", "SCROLL", "INSPECT",
+        "INTERACT", "TOGGLE", "SKIP", "DELETE", "ADD MARKER", "ADD WAYPOINT", "SET DESTINATION", "2D VIEW", "3D VIEW",
+    };
+
+    /// <summary>Sözcüklerin hepsi (soldan, önce iki sözcüklü eylem) tuş çubuğu eylemi mi: "Equip", "Switch Display Select".</summary>
+    public static bool IsBarActions(IReadOnlyList<string> words)
+    {
+        var keys = words.Select(word => LatinLookalikes.Latin(word).ToUpperInvariant()).ToList();
+        if (keys.Count == 0) return false;
+        var i = 0;
+        while (i < keys.Count)
+        {
+            if (i + 1 < keys.Count && BarActions.Contains(keys[i] + " " + keys[i + 1])) i += 2;
+            else if (BarActions.Contains(keys[i])) i++;
+            else return false;
+        }
+        return true;
+    }
+
+    /// <summary>Eylem sözlükte mi (ortak deneme: her <see cref="BarActions"/> anahtarının Türkçesi olmalı).</summary>
+    public static bool HasEntry(string key) => Commands.ContainsKey(key) || Labels.ContainsKey(key);
+
+    /// <summary>
+    /// Tuş çubuğu komutunun bir harfi yanlış okunmuşsa (#1809: "HOVE HANDS" ← "MOVE HANDS") sözlükteki komut: en az beş
+    /// harfli okumada tek düzenleme farkıyla (ilk harf de) eşleşen tek komut; iki komut eşit yakınsa null. Tek sözcüklü
+    /// okuma gerçek bir sözcük olabilir ("STEEL" / "STEAL"): en az yedi harf ister. Etiket sözlüğündeki okuma komut
+    /// sayılmaz. Mac/iPhone ve Android aynı.
+    /// </summary>
+    public static string? NearCommand(string key)
+    {
+        var letters = key.Count(char.IsLetter);
+        if (letters < 5 || Labels.ContainsKey(key) || (!key.Contains(' ') && letters < 7)) return null;
+        var found = Commands.Keys.Where(command => Math.Abs(command.Length - key.Length) <= 1 && OneEdit(command, key)).Take(2).ToList();
+        return found.Count == 1 ? found[0] : null;
     }
 
     /// <summary>Haritanın tuş çubuğu komutları: biri okunduysa ekran GTA 6 haritasıdır (<see cref="IsMapScreen"/>).</summary>
@@ -376,5 +446,24 @@ public static class UiCommands
             }
         }
         return sections.Count >= 2;
+    }
+
+    /// <summary>
+    /// Satırlardan biri haritanın tuş çubuğu komutunu ("RECENTER", "2D VIEW", "ADD MARKER", "SET DESTINATION") sözcük olarak
+    /// içeriyor mu: yazı tanıma tuş çubuğunu yanındaki yer adıyla tek satır okusa da ("STREETWEAR Bayside RECENTER 2D VIEW";
+    /// <see cref="IsMapScreen"/> yalnız parçanın tamamına bakar). Hazır mesaj alanının harita okuması için
+    /// (<see cref="ScreenTextKinds.DropsMapBar"/>, #1717). Mac/iPhone ve Android (UiCommands.mentionsMapBar) aynı.
+    /// </summary>
+    public static bool MentionsMapBar(IEnumerable<string> lines)
+    {
+        foreach (var line in lines)
+        {
+            var words = line.ToUpperInvariant().Split([' ', ButtonIcons.Marker, '/'])
+                .Select(word => new string([.. word.Where(char.IsLetterOrDigit)]))
+                .Where(word => word.Length > 0);
+            var joined = " " + string.Join(' ', words) + " ";
+            if (MapHints.Any(hint => joined.Contains(" " + hint + " ", StringComparison.Ordinal))) return true;
+        }
+        return false;
     }
 }

@@ -27,7 +27,13 @@ public enum OcrLetters {
     private static let otOf = try! NSRegularExpression(pattern: #"(?<=\p{Ll} )ot(?= \p{Ll})"#)
     /// Kesmesi boşluk okunmuş büyük harfli kısaltma ("YOU RE", "DON T", "LET S", "I M").
     private static let spacedContraction = try! NSRegularExpression(pattern: #"(?<![\p{L}'’])(?:(YOU|WE|THEY|WHO) (RE|VE|LL)|(DON|CAN|WON|ISN|AREN|DIDN|DOESN|WASN|WEREN|HAVEN|HASN|HADN|SHOULDN|WOULDN|COULDN|AIN) (T)|(IT|THAT|THERE|WHAT|LET|HE|SHE|WHO) (S)|(I) (M|LL|VE))(?![\p{L}'’])"#)
-    private static let splitYo = try! NSRegularExpression(pattern: #"^Y (?=(?:o|up|ep|eah|['’]know|['’]all)(?![\p{L}]))"#)
+    /// "Y o", "Y up": satır başında ya da konuşan adının hemen ardında ("Freddie: Y o... listen up.", #1735).
+    private static let splitYo = try! NSRegularExpression(pattern: #"^((?:\p{Lu}\p{Ll}+: )?)Y (?=(?:o|up|ep|eah|['’]know|['’]all)(?![\p{L}]))"#)
+    /// "I'm" satır başında, konuşan adının ardında ya da cümle başında "Pm" okunur ("Pm going home.", "César: Pm here.";
+    /// #1735 g1033; İngilizcede "Pm" diye başlayan cümle yok, "PM" saat dokunulmaz).
+    private static let pmIm = try! NSRegularExpression(pattern: #"(^(?:\p{Lu}\p{Ll}+: )?|[.!?] )Pm (?=\p{L})"#)
+    /// "Hey" "I-ley" okunur (H'nin iki dikmesi "I-l"; #1735 g1033).
+    private static let dashedHey = try! NSRegularExpression(pattern: #"(?<![\p{L}'’])I-ley(?!\p{L})"#)
     /// Kesmeli sözcük sonu ve ardından satır sonu ya da büyük harfle başlayan sözcük ("hands'", "honking' You").
     private static let closingMark = try! NSRegularExpression(pattern: #"(?<=[\p{L}.!?])['’](?=$|\s+["“]?\p{Lu})"#)
     /// Kesmeyle açılan alıntı ("'Real good.", "'my truck is big"); söyleyiş kesmeleri ("'em", "'cause") sayılmaz.
@@ -40,11 +46,29 @@ public enum OcrLetters {
 
     /// Satırın harf hataları düzeltilmiş hali.
     public static func repair(_ line: String) -> String {
-        var text = repairCaps(line)
-        if text.hasPrefix("Y ") { text = replace(splitYo, in: text) { _ in "Y" } }
+        var text = repairWords(repairCaps(line))
+        if text.hasPrefix("Y ") || text.contains(": Y ") { text = replace(splitYo, in: text) { name in name + "Y" } }
+        if text.contains("Pm ") { text = replace(pmIm, in: text) { head in head + "I'm " } }
+        if text.contains("I-ley") { text = replace(dashedHey, in: text) { _ in "Hey" } }
         if text.contains("'") || text.contains("’") { text = exclamations(text) }
+        if text.contains(";") {
+            text = replace(semicolonName, in: text) { name in notSpeakers.contains(name.lowercased()) ? name + "; " : name + ": " }
+        }
+        if text.contains(",..") || text.contains(".-.") { text = replace(mixedDots, in: text) { _ in "..." } }
+        if text.contains("..") { text = replace(twoDots, in: text) { _ in "..." } }
         return text
     }
+
+    /// Konuşan adının iki noktası noktalı virgül okunur ("Jason; Here go.", "Tyrone; Y'all…", GitHub #1735 GTA 6): satırın başındaki tek büyük harfli sözcükten sonraki "; " iki nokta olur (sık sözcükler "Okay;", "Well;" dokunulmaz). Üç noktanın arasına virgül ya da tire karışır ("Hey,.. you", "Shit.-. who"): üç nokta olur. Windows ve Android aynı.
+    private static let semicolonName = try! NSRegularExpression(pattern: #"^(\p{Lu}\p{Ll}+); (?=\p{L})"#)
+    private static let mixedDots = try! NSRegularExpression(pattern: #"(?<=\p{L}),\.\.(?!\.)|(?<=\p{L})\.-\.(?!\.)"#)
+    /// Noktalı virgülle biten ama konuşan adı olmayan sık sözcükler.
+    private static let notSpeakers: Set<String> = ["okay", "ok", "well", "yes", "no", "now", "then", "and", "but", "so", "fine", "sure", "right", "look", "listen", "wait", "oh", "hey", "yeah", "however", "anyway", "first", "also", "note"]
+
+    /// İki nokta: yazı tanıma üç noktanın birini kaçırıyor ("..Now I must bid farewell..", "So, go now.."). Aynı replik bir
+    /// okunuşta "..." bir okunuşta ".." olunca çeviri belleği tutmuyor, tekrar eden replik yeniden ve başka türlü
+    /// çevriliyordu (GitHub #1713, Dark Souls Remastered). Üç nokta olur; dört ve daha çok nokta dokunulmaz.
+    private static let twoDots = try! NSRegularExpression(pattern: #"(?<!\.)\.\.(?!\.)"#)
 
     /// Yalnız harf karışmaları ("VV", "-r HE", "I-r's", "NFW", "YOU RE", "site ot grace"): ekran yazısında da güvenli (ünlem ve "Y o"
     /// kuralları altyazıya özgü). Windows ve Android aynı.
@@ -68,6 +92,67 @@ public enum OcrLetters {
             text = result
         }
         return text
+    }
+
+    /// İnce kenarlıklı yazı tipinde (GTA 5, Android ML Kit, CS-5EVH2Y) harfler bölünüp birleşir: "m" "rn"/"ri"/"rri"/"rm",
+    /// "n" "rn"/"ri", "d" "cl", "h" "li" okunur ("He's dead to rie", "waste of tirne", "Corme on", "This is rriy rissiori,
+    /// clog. We're goirng.", "deacl"). Aynı replik her karede başka bozuk okunup ayrı satır olarak çevriliyordu. Bilinen
+    /// sözcük listesinde (Resources/ocr/ocr-words.txt) olmayan küçük harfli sözcük, bu değişimlerle (en çok üç yerde) listeden
+    /// tek bir sözcüğe dönüşüyorsa onarılır; listedeki sözcüklere ("corn", "burn", "clear", "lie", "clay") ve büyük harfli
+    /// sözcüklere dokunulmaz, birden çok sözcüğe dönüşebilen okuma olduğu gibi kalır. Windows ve Android aynı.
+    public static func repairWords(_ line: String) -> String {
+        guard !knownWords.isEmpty, line.contains(where: { "rcl".contains($0) }) else { return line }
+        var result = ""
+        var word = ""
+        func flush() {
+            guard !word.isEmpty else { return }
+            result += repairedWord(word) ?? word
+            word = ""
+        }
+        for character in line {
+            if character.isASCII, character.isLetter { word.append(character) } else { flush(); result.append(character) }
+        }
+        flush()
+        return result
+    }
+
+    /// Harf karışması değişimleri (okunan → asıl).
+    private static let letterSwaps: [(read: [Character], real: [Character])] = [
+        ("rri", "m"), ("rn", "m"), ("rn", "n"), ("rm", "m"), ("ri", "m"), ("ri", "n"), ("cl", "d"), ("li", "h"),
+    ].map { (Array($0.0), Array($0.1)) }
+
+    static let knownWords: Set<String> = {
+        guard let url = Bundle.module.url(forResource: "ocr-words", withExtension: "txt", subdirectory: "ocr"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return Set(text.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty && !$0.hasPrefix("#") })
+    }()
+
+    private static func repairedWord(_ word: String) -> String? {
+        guard word.count >= 2 else { return nil }
+        let rest = word.dropFirst()
+        if rest.contains(where: { $0.isUppercase }) { return nil }
+        let lower = word.lowercased()
+        if knownWords.contains(lower) { return nil }
+        guard lower.contains("rn") || lower.contains("ri") || lower.contains("rm") || lower.contains("cl") || lower.contains("li") else { return nil }
+        var hits = Set<String>()
+        swapVariants(Array(lower), from: 0, depth: 0) { candidate in
+            if knownWords.contains(candidate) { hits.insert(candidate) }
+        }
+        guard hits.count == 1, let fixed = hits.first else { return nil }
+        return word.first!.isUppercase ? fixed.prefix(1).uppercased() + fixed.dropFirst() : fixed
+    }
+
+    private static func swapVariants(_ word: [Character], from start: Int, depth: Int, _ visit: (String) -> Void) {
+        guard depth < 3, start < word.count else { return }
+        for index in start..<word.count {
+            // Sözcük başında "m" yalnız "r" okunup ardındaki "i" kalır ("rissiori" → "mission").
+            let swaps = index == 0 ? letterSwaps + [(Array("ri"), Array("mi"))] : letterSwaps
+            for swap in swaps where index + swap.read.count <= word.count && Array(word[index..<index + swap.read.count]) == swap.read {
+                let changed = Array(word[..<index]) + swap.real + Array(word[(index + swap.read.count)...])
+                visit(String(changed))
+                swapVariants(changed, from: index + swap.real.count, depth: depth + 1, visit)
+            }
+        }
     }
 
     private static func exclamations(_ line: String) -> String {

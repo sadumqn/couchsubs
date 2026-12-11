@@ -42,10 +42,56 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     /// </summary>
     public const int CleanWaitMs = 300;
     public int CleanWait { get; set; } = CleanWaitMs;
-    /// <summary>Okuma bozuk mu (bekletilecek mi); uygulama yazım denetimiyle daha iyisini verebilir.</summary>
-    public Func<string, bool> LooksMisread { get; set; } = text => PackFuzzy.Damaged(text) || (ExtraMisreadCheck?.Invoke(text) ?? false);
+    /// <summary>
+    /// Okuma bozuk mu (bekletilecek mi); uygulama yazım denetimiyle daha iyisini verebilir. Satır başındaki konuşan adı
+    /// denetlenmez, yalnız cümle: adın harfi ("César:", "Andrés:") temiz satırı 800 ms bekletiyordu (#1735 g1033;
+    /// Mac/Android: Rereads.looksMisread).
+    /// </summary>
+    public Func<string, bool> LooksMisread { get; set; } =
+        text => PackFuzzy.Damaged(SpeakerPrefix.WithoutNames(text)) || (ExtraMisreadCheck?.Invoke(text) ?? false);
     /// <summary>Uygulamanın verdiği ek bozuk okuma ölçüsü (Windows'ta yazım denetimi); yoksa yalnız OCR izi kuralı.</summary>
     public static Func<string, bool>? ExtraMisreadCheck { get; set; }
+
+    /// <summary>
+    /// Bekleyen bozuk okuma, yerine başka satır gelince ya da bölge boşalınca atılır mı. Yalnız sözlükte olmayan sözcük
+    /// ("'Ey", "Yknow") ya da addaki harf ("Andrés:") yüzünden bozuk sayılan okunur cümle atılmaz, çevrilir: OCR izi
+    /// yok (<see cref="PackFuzzy.Readable"/>), çöp değil, en az üç sözcük ve puanı harflerinin en az yarısı. Gerçek çöp
+    /// ("Dre'Quan: Alight, a)ght,", "fir nivi", "Defend inve ears") yine atılır (#1735 g1335; Mac/Android: Rereads.discards).
+    /// </summary>
+    private bool Discards(string text)
+    {
+        if (!LooksMisread(text)) return false;
+        var body = SpeakerPrefix.WithoutNames(text);
+        if (!PackFuzzy.Readable(body) || OcrNoise.LooksGarbled(body)) return true;
+        // İspanyolca karışık ("mi amor, espérate", "Cabrön! What's your deal?") ya da kısa ünlemli replik ("Gimme a boop!",
+        // "Furrité!"): sözlük puanı düşük ama okunur; atılmaz, çevrilir (#1735 g1118).
+        if (PackFuzzy.HasForeignWord(body) || Exclaimed(body)) return false;
+        var words = body.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Count(token => token.Count(char.IsLetter) >= 2);
+        return (words < 3 && !ShortReply(body)) || ReadingScore(body) * 2 < body.Count(char.IsLetter);
+    }
+
+    /// <summary>
+    /// Ünlem ya da soruyla biten, büyük harfle başlayan bir-iki sözcüklük replik ("Gimme a boop!", "Furrité!"): sözlükte
+    /// olmayan argo ya da ad yüzünden bozuk sayılsa da okunur sayılır, atılmaz (#1735 g1118; Mac/Android: Rereads.exclaimed).
+    /// </summary>
+    internal static bool Exclaimed(string body)
+    {
+        var trimmed = body.Trim().TrimEnd('"', '\'', '”', '’');
+        if (trimmed.Length == 0 || trimmed[^1] is not ('!' or '?')) return false;
+        var first = trimmed.FirstOrDefault(char.IsLetter);
+        if (first == default || !char.IsUpper(first)) return false;
+        // Tek harfli sözcük ("a", "I") sayılmaz.
+        var words = trimmed.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Count(token => token.Count(char.IsLetter) >= 2);
+        return words is >= 1 and <= 2;
+    }
+
+    /// <summary>
+    /// Adı atılmış temiz kısa replik ("Okay.", "What?"): OCR izi yok ve en az bir sık sözcük var. Üç sözcük şartı buna
+    /// uygulanmaz; yazım denetimi kısa repliği bozuk sayınca atılıyordu (#1735 g1033; Mac/Android: Rereads.shortReply).
+    /// </summary>
+    internal static bool ShortReply(string body) =>
+        !PackFuzzy.Damaged(body) && body.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Any(token => OcrNoise.CommonWords.Contains(new string(token.Where(char.IsLetter).ToArray()).ToLowerInvariant()));
     /// <summary>
     /// Okumanın puanı (yüksek: daha çok gerçek sözcük, daha uzun). Bekleme süresince aynı satırın okumalarından en iyisi
     /// seçilir. Uygulama sözlük puanı verebilir (<see cref="ExtraReadingScore"/>); yoksa <see cref="OcrNoise.Score"/>.
@@ -54,6 +100,11 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     public static Func<string, int>? ExtraReadingScore { get; set; }
     /// <summary>Çevrilen satırın daha iyi olmayan yeniden okuması bu süre içinde yeni satır sayılmaz.</summary>
     public const int RereadWithinMs = 4000;
+    /// <summary>
+    /// Aynı yerde bu süre içinde gelen bozuk okunuş (<see cref="IsMisreadVariant"/>) az önce çevrilen satırın okunuşudur
+    /// (Mac/iPhone: misreadVariantMs, Android: MISREAD_VARIANT_MS).
+    /// </summary>
+    public const int MisreadVariantMs = 2000;
     private const int RememberedPairs = 8;
     /// <summary>
     /// Bekletilen okuma (kaynak, yer, bekletilmeye başlandığı an, en çok bekleme, puanı, ilk okunduğu kare). Ölçümlerde
@@ -96,6 +147,13 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     private readonly LearnedPrompts learnedPrompts = new();
     /// <summary>Günlüğe son yazılan, hatırlanan ipucu diye atılan satır (her karede yinelenmesin).</summary>
     private string loggedLearnedPrompt = "";
+    /// <summary>
+    /// Çeviriye giden satırlardan öğrenilen konuşan adları; bozuk okunan etiket bilinen ada düzeltilir ya da atılır
+    /// (SpeakerLabels, #1735). Hat sıfırlanınca unutulmaz.
+    /// </summary>
+    private readonly SpeakerLabels speakerLabels = new();
+    /// <summary>Günlüğe son yazılan etiket onarımı (her karede yinelenmesin).</summary>
+    private string loggedLabelFix = "";
     /// <summary>Kamerayla kayan yazı (plaka, tabela) altyazı alanına girse de altyazı sayılmaz (SceneMotion).</summary>
     private readonly SceneMotion sceneMotion = new();
     /// <summary>Az önce sahne yazısı sayılıp atılan satırın başka okunuşu altyazı olmaz (SceneTextMemory, #1411).</summary>
@@ -387,6 +445,15 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
 
     private void Write(string message) => Log?.Invoke(message);
 
+    /// <summary>Satırların kaynağı (paket, önbellek, sözlük, aslı, motor) 30 sn'de bir tek satır (<see cref="TranslationSources"/>; CS-UPX35S).</summary>
+    private readonly TranslationSources sources = new();
+
+    /// <summary>Gösterilen satırı kaynak özetine sayar; pencere dolduysa özet satırı günlüğe yazılır.</summary>
+    private void CountSource(string origin, string? engine, string source)
+    {
+        if (sources.Record(origin, engine, source, now()) is { } line) Write(line);
+    }
+
     /// <summary>
     /// Sahne yazısı sayılıp atılan blok günlüğe nedeniyle bir kez yazılır (GitHub #822). Her eleme nedeniyle sayılır
     /// (<see cref="RejectTally"/>): satır sonunda o nedenin sayısı, dakikada bir neden başına özet.
@@ -604,9 +671,15 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             loggedLearnedPrompt = prompt;
             Write($"tuş ipucu: {SubtitleLog.Excerpt(prompt)} daha önce tuş ipucu sayılan yazının simgesiz okunuşu, çevrilmiyor");
         }
+        foreach (var action in learnedPrompts.RemovedActions)
+        {
+            if (action == loggedLearnedPrompt) continue;
+            loggedLearnedPrompt = action;
+            Write($"tuş ipucu: {SubtitleLog.Excerpt(action)} yalnız menü tuş çubuğu eylemi, çevrilmiyor");
+        }
         // GTA ekran yazısı (silah adı, plaka, tabela, menü) altyazı değildir; konuşmaya yapışsa da çevrilmez.
         if (DropsScreenText?.Invoke() == true) cleaned = cleaned.WithoutScreenText();
-        var rows = cleaned.JoiningRows().WithoutLeadingMarks().WithoutRepeatedNames();
+        var rows = RepairingSpeakerLabels(cleaned.JoiningRows().WithoutLeadingMarks().WithoutRepeatedNames());
         // Sağ alttaki bildirim kartı (#1443) görev/HUD, sahne yazısı ve koyu yazı (kâğıt/tabela) süzgeçlerinden önce
         // ayrılır: altyazı alanı kartı kesse de kartın tamamı kendi yerinde çevrilir (NoticeCard).
         List<(Reading Block, TextBox Card)> cards = [];
@@ -789,6 +862,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                     : $"çöp: {SubtitleLog.Excerpt(note.Text)} kararlı olmadan kalktı, gönderilmedi");
             }
             var box = reading.Box?.PlacedIn(area).CenteredOnScreen();
+            frameLines = reading.Lines.Select(line => (line.Text.Trim(), line.Box?.PlacedIn(area).CenteredOnScreen())).ToList();
             // Satır henüz doğrulanmadı: çevirisi şimdiden başlasın, doğrulanınca beklemeden gösterilsin.
             if (action.Kind == StabilizerKind.None && translator.Prefetches && reading.Text.Trim() is { Length: >= 6 } early && early != lastPrefetched
                 && !(SkipsTurkish && TurkishText.LooksTurkish(early)) && !OcrNoise.LooksBracketGarbled(early) && !settled.IsSettled(early)
@@ -841,11 +915,16 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                             after = Enqueue(source, box ?? waiting.Box, waiting.Read);
                         }
                     }
-                    else if ((IsRereadOf(source, waiting.Source) || IsRereadOf(waiting.Source, source)) && now() - waiting.Since < wait)
+                    else if ((IsRereadOf(source, waiting.Source) || IsRereadOf(waiting.Source, source)
+                              || (now() - waiting.Since < MisreadVariantMs && SameSpot(box, waiting.Box) && IsMisreadVariant(source, waiting.Source)))
+                             && now() - waiting.Since < wait)
                     {
-                        // Aynı satırın başka bir okuması: daha iyisi tutulur, süre baştan başlamaz.
-                        var score = ReadingScore(source);
-                        if (score > waiting.Score)
+                        // Aynı satırın başka bir okuması: daha iyisi tutulur, süre baştan başlamaz. Bozuk okunuşlardan bilinen
+                        // sözcüğü çok olan iyidir (ReadsBetter).
+                        var better = IsMisreadVariant(source, waiting.Source)
+                            ? ReadsBetter(source, waiting.Source)
+                            : ReadingScore(source) > waiting.Score;
+                        if (better)
                         {
                             var merged = KeepMissingLines(source, waiting.Source);
                             held = (merged, box ?? waiting.Box, waiting.Since, wait, ReadingScore(merged), waiting.Read);
@@ -853,7 +932,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                         action = StabilizerAction.None;
                         LineLeft();
                     }
-                    else if (LooksMisread(waiting.Source))
+                    else if (Discards(waiting.Source))
                     {
                         // Bekleyen bozuk okumaydı ve yerine başka bir okuma geldi: bozuk okuma çevrilmez.
                         held = null;
@@ -878,7 +957,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                     // Bölge boşaldı ya da eski satır geri geldi: bekleyen temiz satır her zamanki gibi çevrilir; bozuk
                     // okuma ("Bluffe") çevrilmez.
                     held = null;
-                    if (!LooksMisread(waiting.Source)) flushed = Enqueue(waiting.Source, waiting.Box, waiting.Read);
+                    if (!Discards(waiting.Source)) flushed = Enqueue(waiting.Source, waiting.Box, waiting.Read);
                     else Write($"bozuk okuma atıldı: {SubtitleLog.Excerpt(waiting.Source)} beklerken kalktı");
                 }
                 else if (reading.Text.Trim().Length >= 3 && FindPack(reading.Text) is { } packed)
@@ -1028,6 +1107,15 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             Write($"yeniden-okuma: {SubtitleLog.Excerpt(source)} az önce çevrilen satırın başına işaret ya da bozuk ad okunmuş hali, yeniden çevrilmedi");
             return null;
         }
+        // Aynı yerde az önce çevrilen satırın bozuk okunuşu ("Come on, Come on." / "Conmion. Corns on"; GTA 5, CS-5EVH2Y):
+        // daha iyi değilse yeni satır değildir, Geçmiş bozuk varyantlarla dolmasın. Mac/iPhone ve Android aynı.
+        if (lastSent is { } variant && variant.At > lastClearAt && now() - variant.At < MisreadVariantMs && SameSpot(box, LastBox)
+            && IsMisreadVariant(source, variant.Source) && !ReadsBetter(source, variant.Source) && FindPack(source) is null)
+        {
+            lastSent = variant with { At = now() };
+            Write($"yeniden-okuma: {SubtitleLog.Excerpt(source)} az önce çevrilen satırın bozuk okunuşu, yeniden çevrilmedi");
+            return null;
+        }
         // Yeniden okuma denetimi gecikme eklemez; bekleme süreleri 0 olsa da çalışır.
         var enabled = PackLookup is not null || HoldWithoutPacks;
         if (PackOnly || !enabled) { LineLeft(); return Enqueue(source, box); }
@@ -1155,10 +1243,28 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                 && !TextMatch.IsSimilar(TextMatch.Normalize(after.Name), TextMatch.Normalize(before.Name), 0.6)) return false;
             return true;
         }
+        // İki noktası okunmamış konuşan adı ("Andre, Hey easy, tiger." / "Hey easy, tiger. Easy, tiger."; GitHub #1735
+        // beta.124, GTA 6): tek, büyük harfli, sık sözcük olmayan ad parçası ve ardından büyük harfle süren aynı cümle.
+        if (tokens.Length > 2 && IsBareName(tokens[0]) && tokens[1].TrimStart('"', '\'', '“', '‘').FirstOrDefault() is var opening
+            && char.IsUpper(opening) && SameSentence(string.Join(' ', tokens[1..]), body)
+            && (before is null || TextMatch.IsSimilar(TextMatch.Normalize(tokens[0]), TextMatch.Normalize(before.Name), 0.6))) return true;
         // Konuşan adıyla okunan tek satır, az önce adsız çevrilen iki satırlık altyazının bir satırı (Hogwarts Legacy,
         // #1443 beta.114: "Yes. A powerful magic … that seems / to have been lost to time." ardından "Professor Fig: Yes. A
         // powerful-magic … that seems"): ad sonradan okunmuş, satırın biri kaçmış; yeni replik değildir.
         return IsNamedRowOf(source, before, body);
+    }
+
+    /// <summary>
+    /// İki noktası okunmamış konuşan adı olabilecek tek parça ("Andres", "Andre,"): 3-14 harf, büyük harfle başlar, küçük
+    /// harf taşır, yalnız harf, tire ve kesme; sık sözcük (<see cref="OcrNoise.CommonWords"/>) ve ad olmayan başlık
+    /// ("Okay", "Look", "Wait"; SpeakerPrefix) değil (<see cref="IsPrefixedReread"/>).
+    /// </summary>
+    private static bool IsBareName(string token)
+    {
+        var core = token.TrimEnd(',');
+        return core.Length is >= 3 and <= PrefixedRereadChars && char.IsUpper(core[0]) && core.Any(char.IsLower)
+               && core.All(c => char.IsLetter(c) || c is '-' or '\'' or '’')
+               && !OcrNoise.CommonWords.Contains(core.ToLowerInvariant()) && SpeakerPrefix.NameOnly(core + ":") is not null;
     }
 
     private static bool IsNamedRowOf(string source, SpeakerPrefix.Split? before, string body)
@@ -1354,10 +1460,30 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         return true;
     }
 
+    /// <summary>
+    /// Bozuk okunan konuşan etiketi bilinen ada düzeltilir ya da atılır (SpeakerLabels, #1735). Mac/iPhone
+    /// (repairingSpeakerLabels) ve Android (repairingSpeakerLabels) aynı.
+    /// </summary>
+    private Reading RepairingSpeakerLabels(Reading reading) => new(reading.Lines.Select(line =>
+    {
+        var (text, fix) = speakerLabels.Repair(line.Text);
+        if (fix is null) return line;
+        var note = fix.Name is { } name
+            ? $"konuşan adı: \"{fix.Label}:\" bilinen \"{name}:\" adının bozuk okunuşu, düzeltildi"
+            : $"konuşan adı: \"{fix.Label}:\" bozuk okunmuş, bilinen bir ada benzemiyor, atıldı (cümle kaldı)";
+        if (note != loggedLabelFix)
+        {
+            loggedLabelFix = note;
+            Write(note);
+        }
+        return line with { Text = text };
+    }));
+
     private Action? Enqueue(string source, TextBox? box, ReadInfo? read = null)
     {
         if (KeepsJittered(source, box)) return null;
         if (RejectsImplausible(source)) return null;
+        speakerLabels.Learn(source);
         var request = new Request(++lastRequested, source, box, session)
             { Read = read ?? currentRead ?? new ReadInfo(now(), null, null), EnqueuedAt = now() };
         lineOnScreen = request.Number;
@@ -1387,6 +1513,8 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             Write(request, $"{SubtitleLog.Excerpt(source)} → pakette yok, atlandı");
             return missed is null ? null : () => missed(source);
         }
+        // Çeviri sürerken TV'deki örtü yeni İngilizce satırı da kaplasın.
+        AnnounceBox(box, source);
         if (inFlight is not { } current)
         {
             Write(request, $"{SubtitleLog.Excerpt(source)} → çeviriye");
@@ -1416,6 +1544,26 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             }
         }
         return missed is null ? null : () => missed(source);
+    }
+
+    /// <summary>TV'ye son giden altyazı kutusu (altyazıyla ya da <see cref="AnnounceBox"/> ile); aynı kutu yeniden gönderilmez.</summary>
+    private TextBox? announcedBox;
+
+    /// <summary>
+    /// Çeviriye giden yeni satırın kutusu çeviri beklenmeden TV'ye gider (<c>subtitle-box</c> olayı). TV örtüyü ekrandaki eski
+    /// Türkçeyle birlikte yeni İngilizce satıra büyütür. Eskiden örtü çeviri gelene kadar önceki satırın kutusunda kalıyor,
+    /// daha geniş yeni satır yanlardan görünüyordu: TCL Android TV katmanı, GTA 6, iki kayıtta 420 yeni satırın 171'i eski
+    /// örtünün dışındaydı, taşma çoğunlukla yan başına 40-160 piksel (1920 genişlikte). Ekrandaki satırın uzamış ya da yeniden
+    /// okunmuş hali (<see cref="RevisesShown"/>) gönderilmez: yanındaki satırdan kırıntı karışan okumanın kutusu 3-4 satır
+    /// boyunda olabiliyor; TV aynı çeviriyle gelen böyle okumada örtüyü büyütmüyor. Kilit içinde çağrılır ve kutuyu hemen
+    /// gönderir (yayın beklemez): çeviri hemen dönerse (önbellek) <see cref="Pump"/> altyazıyı kilit bırakılmadan gönderiyor,
+    /// kutu sonraya kalsa altyazıdan sonra gidiyordu. Mac/iPhone (announceBox) ve Android (announceBox) aynı.
+    /// </summary>
+    private void AnnounceBox(TextBox? box, string source)
+    {
+        if (box is not { } b || announcedBox == b || RevisesShown(source)) return;
+        announcedBox = b;
+        sender.SendSubtitleBox(b);
     }
 
     /// <summary>
@@ -1468,7 +1616,77 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         TextMatch.IsRevision(source, previous) && !TextMatch.IsLooseGrowth(previous, source);
 
     /// <summary>Satır az önce gösterilenin uzamış ya da düzelmiş okuması mı (TV yerine koyar, üstüne yığmaz).</summary>
-    private bool RevisesShown(string source) => LastPair is { } shown && TextMatch.IsRevision(source, shown.Source);
+    private bool RevisesShown(string source) =>
+        LastPair is { } shown && (TextMatch.IsRevision(source, shown.Source) || IsMisreadVariant(source, shown.Source));
+
+    /// <summary>
+    /// Kısa süre içinde (<see cref="MisreadVariantMs"/>) aynı yerde gelen iki okumadan biri bozuksa ve harfleri (boşluksuz,
+    /// sadeleştirilmiş) en az %60 benziyorsa aynı satırın bozuk okunuşlarıdır: "Come on, Come on. Let's yo." / "Conmion.
+    /// Corns on Lers gjo." (GTA 5, Android ML Kit, CS-5EVH2Y). Sözcükler o kadar bozuk ki <see cref="IsRereadOf"/> tutmuyor,
+    /// her okunuş ayrı çevrilip Geçmiş bozuk varyantlarla doluyordu. Bozuk sayılan okuma <see cref="LooksMisread"/> ya da
+    /// sözcüklerinin en az yarısı (en az iki) bilinen sözcük listesinde (<see cref="OcrLetters.KnownWords"/>) olmayan
+    /// okumadır. İki okunuşun harf sayısı birbirine yakın olmalı (kısası uzunun en az %75'i): kesilmiş ya da uzamış okuma
+    /// ayrı satırdır. Olumsuzluk ya da sayı ekleyen okuma düzeltmedir, sayılmaz. Mac/iPhone ve Android aynı.
+    /// </summary>
+    private bool IsMisreadVariant(string a, string b)
+    {
+        if (!LooksMisread(a) && !LooksMisread(b) && !Garbled(a) && !Garbled(b)) return false;
+        if (TextMatch.AddsMeaning(a, b) || TextMatch.AddsMeaning(b, a)) return false;
+        var x = TextMatch.Normalize(a).Replace(" ", "", StringComparison.Ordinal);
+        var y = TextMatch.Normalize(b).Replace(" ", "", StringComparison.Ordinal);
+        int shorter = Math.Min(x.Length, y.Length), longer = Math.Max(x.Length, y.Length);
+        return shorter >= 8 && shorter * 4 >= longer * 3 && TextMatch.IsSimilar(x, y, 0.6);
+    }
+
+    private static bool Garbled(string text)
+    {
+        if (OcrLetters.KnownWords.Count == 0) return false;
+        var words = LetterWords(text).ToList();
+        var unknown = words.Count(w => !OcrLetters.KnownWords.Contains(w));
+        return unknown >= 2 && unknown * 2 >= words.Count;
+    }
+
+    /// <summary>
+    /// Aynı satırın iki bozuk okunuşundan hangisi iyi: daha çok bilinen sözcük, eşitse puan. Uzun çöp okuma ("Conmion.
+    /// Corns on Lers gjo.") puanda kısa temiz okumayı geçebiliyor.
+    /// </summary>
+    private bool ReadsBetter(string a, string b)
+    {
+        int x = KnownWords(a), y = KnownWords(b);
+        return x != y ? x > y : ReadingScore(a) > ReadingScore(b);
+    }
+
+    private static IEnumerable<string> LetterWords(string text) =>
+        System.Text.RegularExpressions.Regex.Split(text.ToLowerInvariant(), "[^a-z]+").Where(w => w.Length >= 2);
+
+    internal static int KnownWords(string text) => LetterWords(text).Count(OcrLetters.KnownWords.Contains);
+
+    /// <summary>İki kutu aynı yerde mi (dikeyde örtüşüyor); yeri bilinmeyen okuma aynı yerde sayılır.</summary>
+    internal static bool SameSpot(TextBox? a, TextBox? b) =>
+        a is not { } x || b is not { } y || (x.Top < y.Bottom && y.Top < x.Bottom);
+
+    /// <summary>Bu karede okunan satırlar ve ekrandaki yerleri (<see cref="KeptBox"/>).</summary>
+    private List<(string Text, TextBox? Box)> frameLines = [];
+
+    /// <summary>
+    /// Paket köşe yazısını, plakayı ya da tabelayı atladıysa (<see cref="PackMatch.Skipped"/>) TV'ye giden kutu yalnız kalan
+    /// satırları kaplar. GTA 6'da altyazının üstündeki plaka ve tabela aynı bloğa düşüyor, "Üstünü örtsün" örtüsü iki satır
+    /// yukarı uzanıyordu. Satırlar bu karede bulunamazsa bütün bloğun kutusu kalır (Mac keptBox, Android keptBox aynı).
+    /// </summary>
+    private TextBox? KeptBox(Request request, PackMatch packed)
+    {
+        if (packed.Skipped is not { Count: > 0 } skipped) return request.Box;
+        var lines = request.Source.Replace("\r\n", "\n").Split('\n').Select(line => line.Trim()).Where(line => line.Length > 0).ToList();
+        TextBox? kept = null;
+        for (var index = 0; index < lines.Count; index++)
+        {
+            if (skipped.Contains(index)) continue;
+            var match = frameLines.FirstOrDefault(line => line.Text == lines[index]);
+            if (match.Box is not { } box) return request.Box;
+            kept = kept?.Union(box) ?? box;
+        }
+        return kept ?? request.Box;
+    }
 
     /// <summary>Paketteki Türkçe hemen gösterilir; süren çevirinin sonucu (eski satır) artık gösterilmez.</summary>
     private Action? ShowPacked(Request request, PackMatch packed)
@@ -1488,10 +1706,12 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             return null;
         }
         Write(request, $"{SubtitleLog.Excerpt(source)} → {pack}");
+        CountSource(TranslationSources.Pack, null, source);
         lastShown = request.Number;
-        Send(translated, source, 15000, request.Box, replaces: RevisesShown(source));
+        var box = KeptBox(request, packed);
+        Send(translated, source, 15000, box, replaces: RevisesShown(source));
         LastPair = (source, translated);
-        LastBox = request.Box;
+        LastBox = box;
         LastOrigin = "paket";
         var read = request.Read;
         var metrics = LineMetrics.Measure(read.CapturedAt, read.OcrMs, null, now(), read.Confidence, LineOrigin.Pack);
@@ -1522,6 +1742,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         Remember(request.Number, source, shownText);
         settled.Settle(source, request.Box, target: false, shown: true, now());
         Write(request, $"{SubtitleLog.Excerpt(source)} → ünlem, aslı gösterildi");
+        CountSource(TranslationSources.Original, null, source);
         lastShown = request.Number;
         Send(shownText, source, 15000, request.Box, replaces: RevisesShown(source));
         LastPair = (source, shownText);
@@ -1733,6 +1954,8 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                 return;
             }
             Write(request, $"{result}, gösterildi{(onScreen ? "" : " (satır kalkmıştı)")}");
+            var (origin, engine) = probe.Origin();
+            CountSource(origin, engine, source);
             settled.Settle(source, request.Box, target: false, shown: true, now());
             lastShown = request.Number;
             // Satır hâlâ ekrandaysa kalkınca silinir; kalktıysa okunacak kadar gösterilir.
@@ -1801,6 +2024,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                 sentClearance = null;
                 sender.SendObjective(null);
             }
+            announcedBox = null;
             notices.Reset();
             loggedCard = "";
             Echo?.Reset();
@@ -1868,7 +2092,11 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     /// <summary>Çeviri ekrana gider; kendi altyazısı süzgeci onu hatırlar.</summary>
     private void Send(string translation, string source, int durationMs, TextBox? box, bool replaces)
     {
-        lock (gate) silence.Sent();
+        lock (gate)
+        {
+            silence.Sent();
+            announcedBox = box;
+        }
         Own.Record(translation, source, durationMs);
         // Altyazı alanından okunup çevrilen konuşma satırı (adı olmasa da) ekranda menü olmadığını gösterir: ara sahnede
         // ekran yazıları bir an menü sanılınca satır bekletilmesin (#1240). Menü etiketi konuşma satırı sayılmaz.

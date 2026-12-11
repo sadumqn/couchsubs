@@ -137,6 +137,11 @@ class SubtitlePipeline(
         const val MAX_WAIT_MS = 2000
         /** Çevrilen satırın daha iyi olmayan yeniden okuması bu süre içinde yeni satır sayılmaz. */
         const val REREAD_WITHIN_MS = 4000
+        /**
+         * Aynı yerde bu süre içinde gelen bozuk okunuş ([Rereads.isMisreadVariant]) az önce çevrilen satırın okunuşudur
+         * (Mac/iPhone: misreadVariantMs, Windows: MisreadVariantMs).
+         */
+        const val MISREAD_VARIANT_MS = 2000
 
         /** Satır ekrandan kalktıktan sonra gelen çevirinin TV'de kalacağı süre (TV uygulamasıyla aynı kural). */
         fun readingTime(text: String) = minOf(8000, 2000 + text.length * 60)
@@ -203,6 +208,13 @@ class SubtitlePipeline(
     private val learnedPrompts = LearnedPrompts()
     /** Günlüğe son yazılan, hatırlanan ipucu diye atılan satır (her karede yinelenmesin). */
     private var loggedLearnedPrompt = ""
+    /**
+     * Çeviriye giden satırlardan öğrenilen konuşan adları; bozuk okunan etiket bilinen ada düzeltilir ya da atılır
+     * ([SpeakerLabels], #1735). Hat sıfırlanınca unutulmaz.
+     */
+    private val speakerLabels = SpeakerLabels()
+    /** Günlüğe son yazılan etiket onarımı (her karede yinelenmesin). */
+    private var loggedLabelFix = ""
     /** Kamerayla kayan yazı (plaka, tabela) altyazı alanına girse de altyazı sayılmaz ([SceneMotion]). */
     private val sceneMotion = SceneMotion()
     /** Az önce sahne yazısı sayılıp atılan satırın başka okunuşu altyazı olmaz ([SceneTextMemory], #1411). */
@@ -383,6 +395,18 @@ class SubtitlePipeline(
     val timing = StageTiming()
     /** [timing] satırı (uygulama altyazı günlüğüne yazar; [onLog]'dan ayrı). */
     @Volatile var onTiming: ((String) -> Unit)? = null
+
+    /**
+     * Altyazı satırlarının kaynağı (paket, önbellek, sözlük, aslı, motor) 30 sn'de bir tek satır ([TranslationSources];
+     * CS-UPX35S). Uygulama kalıcı günlüğe yazar. Mac/iPhone ve Windows'ta aynı satır altyazı günlüğüne gider.
+     */
+    @Volatile var onSourceSummary: ((String) -> Unit)? = null
+    private val sources = TranslationSources()
+
+    /** Gösterilen satırı kaynak özetine sayar; pencere dolduysa özet satırı yazılır. */
+    private fun countSource(origin: String, engine: String?, source: String) {
+        sources.record(origin, engine, source, now())?.let { line -> onSourceSummary?.invoke(line) }
+    }
     /** Kararlayıcının son adayının başladığı an ve o adayın ilk okunduğu karenin geldiği an. */
     private var stabilizerSince = Long.MIN_VALUE
     private var candidateSeenAt = 0L
@@ -528,12 +552,17 @@ class SubtitlePipeline(
             if (fresh) onLog?.invoke("kendi altyazısı: \"$excerpt\" karede okundu, " +
                 "yok sayıldı (görüntü kaynağı CouchSubs'ın OBS katmanını da içeriyor; OBS'te Kaynak projektörünü seçin)")
         }
-        var rows = learnedPrompts.filter(seen).withLatinLetters().withoutOcrNoise().joiningRows().withoutLeadingMarks()
-            .withoutRepeatedNames()
+        var rows = repairingSpeakerLabels(learnedPrompts.filter(seen).withLatinLetters().withoutOcrNoise()
+            .joiningRows().withoutLeadingMarks().withoutRepeatedNames())
         for (prompt in learnedPrompts.removed) {
             if (prompt == loggedLearnedPrompt) continue
             loggedLearnedPrompt = prompt
             onLog?.invoke("tuş ipucu: \"${excerpt(prompt)}\" daha önce tuş ipucu sayılan yazının simgesiz okunuşu, çevrilmiyor")
+        }
+        for (action in learnedPrompts.removedActions) {
+            if (action == loggedLearnedPrompt) continue
+            loggedLearnedPrompt = action
+            onLog?.invoke("tuş ipucu: \"${excerpt(action)}\" yalnız menü tuş çubuğu eylemi, çevrilmiyor")
         }
         // Sağ alttaki bildirim kartı (#1443) görev/HUD, sahne yazısı ve koyu yazı (kâğıt/tabela) süzgeçlerinden önce
         // ayrılır: altyazı alanı kartı kesse de kartın tamamı kendi yerinde çevrilir ([NoticeCard]).
@@ -671,6 +700,7 @@ class SubtitlePipeline(
             frameFirstSeen = if (action.kind == StabilizerKind.TRANSLATE) candidateSeenAt else null
             if (action.kind == StabilizerKind.TRANSLATE) stabilizerSource = action.text!!
             val box = reading.box?.placedIn(area)?.centeredOnScreen()
+            frameLines = reading.lines.map { it.text.trim() to it.box?.placedIn(area)?.centeredOnScreen() }
             var fromHold: (() -> Unit)? = null
             held?.let { waiting ->
                 val time = now()
@@ -697,16 +727,24 @@ class SubtitlePipeline(
                         action = StabilizerAction.None
                         lineLeft()
                         if (time - waiting.since >= wait) fromHold = flushHeld()
-                    } else if ((Rereads.isRereadOf(source, waiting.source) || Rereads.isRereadOf(waiting.source, source)) &&
+                    } else if ((Rereads.isRereadOf(source, waiting.source) || Rereads.isRereadOf(waiting.source, source) ||
+                            (time - waiting.since < MISREAD_VARIANT_MS && Rereads.sameSpot(box, waiting.box) &&
+                                Rereads.isMisreadVariant(source, waiting.source))) &&
                         time - waiting.since < wait) {
-                        // Aynı satırın başka bir okuması: daha iyisi tutulur, süre baştan başlamaz.
-                        if (Rereads.score(source) > waiting.score) {
+                        // Aynı satırın başka bir okuması: daha iyisi tutulur, süre baştan başlamaz. Bozuk okunuşlardan bilinen
+                        // sözcüğü çok olan iyidir (Rereads.readsBetter).
+                        val better = if (Rereads.isMisreadVariant(source, waiting.source)) {
+                            Rereads.readsBetter(source, waiting.source)
+                        } else {
+                            Rereads.score(source) > waiting.score
+                        }
+                        if (better) {
                             val merged = Rereads.keepMissingLines(source, waiting.source)
                             held = waiting.copy(source = merged, box = box ?: waiting.box, wait = wait, score = Rereads.score(merged))
                         }
                         action = StabilizerAction.None
                         lineLeft()
-                    } else if (Rereads.looksMisread(waiting.source)) {
+                    } else if (Rereads.discards(waiting.source)) {
                         // Bekleyen bozuk okumaydı ve yerine başka bir okuma geldi: bozuk okuma çevrilmez.
                         held = null
                     } else if (Rereads.looksMisread(source) && time - waiting.since < waiting.wait) {
@@ -720,7 +758,7 @@ class SubtitlePipeline(
                     }
                 } else if (action.kind != StabilizerKind.NONE) {
                     // Bölge boşaldı ya da eski satır geri geldi: bekleyen temiz satır çevrilir, bozuk okuma çevrilmez.
-                    if (Rereads.looksMisread(waiting.source)) held = null else flushed = flushHeld()
+                    if (Rereads.discards(waiting.source)) held = null else flushed = flushHeld()
                 } else {
                     // Kararlayıcı aynı satır saydı; okuma daha iyiyse (ör. yarım okumanın tamamı) o tutulur.
                     val text = reading.text.trim()
@@ -828,6 +866,15 @@ class SubtitlePipeline(
         // Başına çöp ya da bozuk ad okunmuş aynı replik (bekletme kapalıyken de) yeni satır değildir (#1443).
         lastSent?.let { sent ->
             if (sent.at > lastClearAt && now() - sent.at < REREAD_WITHIN_MS && isPrefixedReread(source, sent.source)) {
+                lastSent = sent.copy(at = now())
+                return null
+            }
+        }
+        // Aynı yerde az önce çevrilen satırın bozuk okunuşu ("Come on, Come on." / "Conmion. Corns on"; GTA 5, CS-5EVH2Y):
+        // daha iyi değilse yeni satır değildir, Geçmiş bozuk varyantlarla dolmasın. Mac/iPhone ve Windows aynı.
+        lastSent?.let { sent ->
+            if (sent.at > lastClearAt && now() - sent.at < MISREAD_VARIANT_MS && Rereads.sameSpot(box, lastSentBox) &&
+                Rereads.isMisreadVariant(source, sent.source) && !Rereads.readsBetter(source, sent.source) && findPack(source) == null) {
                 lastSent = sent.copy(at = now())
                 return null
             }
@@ -1018,10 +1065,25 @@ class SubtitlePipeline(
         return true
     }
 
+    /**
+     * Bozuk okunan konuşan etiketi bilinen ada düzeltilir ya da atılır ([SpeakerLabels], #1735). Mac/iPhone
+     * (repairingSpeakerLabels) ve Windows (RepairingSpeakerLabels) aynı.
+     */
+    private fun repairingSpeakerLabels(reading: Reading): Reading = Reading(reading.lines.map { line ->
+        val (text, fix) = speakerLabels.repair(line.text)
+        if (fix == null) return@map line
+        val note = fix.name?.let { "konuşan adı: \"${fix.label}:\" bilinen \"$it:\" adının bozuk okunuşu, düzeltildi" }
+            ?: "konuşan adı: \"${fix.label}:\" bozuk okunmuş, bilinen bir ada benzemiyor, atıldı (cümle kaldı)"
+        val fresh = synchronized(lock) { (note != loggedLabelFix).also { loggedLabelFix = note } }
+        if (fresh) onLog?.invoke(note)
+        line.copy(text = text)
+    })
+
     private fun enqueue(source: String, box: TextBox?, capturedAt: Long? = frameAt, ocrMs: Int? = frameOcrMs,
                         firstSeenAt: Long? = frameFirstSeen): (() -> Unit)? {
         if (keepsJittered(source, box)) return null
         if (rejectsImplausible(source)) return null
+        speakerLabels.learn(source)
         val request = Request(source, ++lastRequested, box, session, capturedAt, ocrMs, firstSeenAt, now())
         lineOnScreen = request.number
         lastSent = Sent(source, Rereads.score(source), now())
@@ -1046,6 +1108,8 @@ class SubtitlePipeline(
             onLog?.invoke("#${request.number} \"${excerpt(source)}\" → pakette yok, atlandı")
             return missed?.let { callback -> { callback(source) } }
         }
+        // Çeviri sürerken TV'deki örtü yeni İngilizce satırı da kaplasın.
+        announceBox(box, source)
         val current = inFlight
         if (current == null) {
             inFlight = request
@@ -1059,6 +1123,25 @@ class SubtitlePipeline(
             if (!current.superseded && !current.abandoned && current.session == session && TextMatch.isLooseGrowth(source, current.source)) current.superseded = true
         }
         return missed?.let { callback -> { callback(source) } }
+    }
+
+    /** TV'ye son giden altyazı kutusu (altyazıyla ya da [announceBox] ile); aynı kutu yeniden gönderilmez. */
+    private var announcedBox: TextBox? = null
+
+    /**
+     * Çeviriye giden yeni satırın kutusu çeviri beklenmeden TV'ye gider (`subtitle-box` olayı). TV örtüyü ekrandaki eski
+     * Türkçeyle birlikte yeni İngilizce satıra büyütür. Eskiden örtü çeviri gelene kadar önceki satırın kutusunda kalıyor,
+     * daha geniş yeni satır yanlardan görünüyordu: TCL Android TV katmanı, GTA 6, iki kayıtta 420 yeni satırın 171'i eski
+     * örtünün dışındaydı, taşma çoğunlukla yan başına 40-160 piksel (1920 genişlikte). Ekrandaki satırın uzamış ya da yeniden
+     * okunmuş hali ([revisesShown]) gönderilmez: yanındaki satırdan kırıntı karışan okumanın kutusu 3-4 satır boyunda
+     * olabiliyor; TV aynı çeviriyle gelen böyle okumada örtüyü büyütmüyor. Kilit içinde çağrılır ve kutuyu hemen
+     * gönderir (yayın beklemez): çeviri başka iş parçacığında başlıyor; önbellekten hemen dönerse altyazı, kilitten sonra
+     * gönderilecek kutunun önüne geçebiliyordu. Mac/iPhone (announceBox) ve Windows (AnnounceBox) aynı.
+     */
+    private fun announceBox(box: TextBox?, source: String) {
+        if (box == null || box == announcedBox || revisesShown(source)) return
+        announcedBox = box
+        sender.sendSubtitleBox(box)
     }
 
     // Tam okuma geri gelirse aradaki kısalmış kayıtları birleştir; sıra ve okuma zamanı korunur.
@@ -1081,7 +1164,8 @@ class SubtitlePipeline(
     private fun requests(): List<Request> = listOfNotNull(inFlight) + waiting
 
     /** Satır az önce gösterilenin uzamış ya da düzelmiş okuması mı (TV yerine koyar, üstüne yığmaz). */
-    private fun revisesShown(source: String) = lastShownSource?.let { TextMatch.isRevision(source, it) } ?: false
+    private fun revisesShown(source: String) =
+        lastShownSource?.let { TextMatch.isRevision(source, it) || Rereads.isMisreadVariant(source, it) } ?: false
 
     /** Paket önce adlı satırla, bulunmazsa adsız cümleyle aranır (paket anahtarları çoğu zaman adsızdır). */
     private fun packMatch(request: Request): PackMatch? {
@@ -1093,6 +1177,26 @@ class SubtitlePipeline(
     private fun present(translation: String, request: Request) =
         SpeakerPrefix.present(translation, request.source, showSpeakerNames())
 
+    /** Bu karede okunan satırlar ve ekrandaki yerleri ([keptBox]). */
+    private var frameLines: List<Pair<String, TextBox?>> = emptyList()
+
+    /**
+     * Paket köşe yazısını, plakayı ya da tabelayı atladıysa ([PackMatch.skipped]) TV'ye giden kutu yalnız kalan satırları
+     * kaplar. GTA 6'da altyazının üstündeki plaka ve tabela aynı bloğa düşüyor, "Üstünü örtsün" örtüsü iki satır yukarı
+     * uzanıyordu. Satırlar bu karede bulunamazsa bütün bloğun kutusu kalır (Mac keptBox, Windows KeptBox aynı).
+     */
+    private fun keptBox(request: Request, packed: PackMatch): TextBox? {
+        if (packed.skipped.isEmpty()) return request.box
+        val lines = request.source.replace("\r\n", "\n").split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        var kept: TextBox? = null
+        for ((index, line) in lines.withIndex()) {
+            if (index in packed.skipped) continue
+            val box = frameLines.firstOrNull { it.first == line }?.second ?: return request.box
+            kept = kept?.union(box) ?: box
+        }
+        return kept ?: request.box
+    }
+
     private fun showPacked(request: Request, packed: PackMatch): (() -> Unit)? {
         waiting.clear()
         packHits++
@@ -1103,11 +1207,12 @@ class SubtitlePipeline(
         settled.settle(source, request.box, target = !shouldSend, shown = shouldSend, time = now())
         if (!shouldSend) return null
         lastShown = request.number
-        send(translated, source, 15000, request.box, revisesShown(source))
+        send(translated, source, 15000, keptBox(request, packed), revisesShown(source))
         lastShownSource = source
         val shown = onPairShown
         val total = totalMs(request)
         measureStages(request, null, null)
+        countSource(TranslationSources.PACK, null, source)
         return { shown?.invoke(ShownPair(source, translated, "paket", packed.packId, request.ocrMs, null, total)) }
     }
 
@@ -1129,6 +1234,7 @@ class SubtitlePipeline(
         val shown = onPairShown
         val total = totalMs(request)
         measureStages(request, null, null)
+        countSource(TranslationSources.ORIGINAL, null, source)
         return { shown?.invoke(ShownPair(source, shownText, ORIGINAL, null, request.ocrMs, null, total)) }
     }
 
@@ -1192,9 +1298,13 @@ class SubtitlePipeline(
         request.prefix?.let { translator.noteSpeaker(it.name) }
         val started = now()
         request.startedAt = started
+        // Önbellekten mi, sözlükten mi geldi, hangi motor çevirdi: yalnız kaynak özeti için ([TranslationProbe]).
+        val probe = TranslationProbe()
+        TranslationProbe.current = probe
         val sentence = try {
             translator.translate(input)
         } catch (error: Exception) {
+            TranslationProbe.current = null
             synchronized(lock) {
                 // Yerine uzamış okuması gelen ya da bırakılan satırın çevirisi hata sayılmaz.
                 if (request.session != session || request.superseded || request.abandoned) return
@@ -1208,6 +1318,7 @@ class SubtitlePipeline(
             onTranslationResult?.invoke(error)
             return
         }
+        TranslationProbe.current = null
         if (request.abandoned) return
         onTranslationResult?.invoke(null)
         var translated: String
@@ -1236,6 +1347,8 @@ class SubtitlePipeline(
             total = totalMs(request)
             measureStages(request, started, started + translationMs)
         }
+        val (origin, engine) = probe.origin()
+        countSource(origin, engine, source)
         onPairShown?.invoke(ShownPair(source, translated, "motor", null, request.ocrMs, translationMs, total))
     }
 
@@ -1284,11 +1397,15 @@ class SubtitlePipeline(
         if (stabilizer.reset() == StabilizerAction.Clear) clearScreen()
         own.reset()
         lastSentBox = null
+        announcedBox = null
     }
 
     /** Çeviri ekrana gider; kendi altyazısı süzgeci onu hatırlar. */
     private fun send(translation: String, source: String, durationMs: Int, box: TextBox?, replaces: Boolean) {
-        synchronized(lock) { silence.sent() }
+        synchronized(lock) {
+            silence.sent()
+            announcedBox = box
+        }
         own.record(translation, source, durationMs)
         lastSentBox = box
         // Altyazı alanından okunup çevrilen konuşma satırı (adı olmasa da) ekranda menü olmadığını gösterir: ara sahnede
@@ -1333,10 +1450,28 @@ internal fun isPrefixedReread(source: String, previous: String): Boolean {
         }
         count++
     }
+    // İki noktası okunmamış konuşan adı ("Andre, Hey easy, tiger." / "Hey easy, tiger. Easy, tiger."; GitHub #1735
+    // beta.124, GTA 6): tek, büyük harfli, sık sözcük olmayan ad parçası ve ardından büyük harfle süren aynı cümle.
+    if (tokens.size > 2 && isBareName(tokens[0]) &&
+        tokens[1].trimStart('"', '\'', '“', '‘').firstOrNull()?.isUpperCase() == true &&
+        sameSentence(tokens.drop(1).joinToString(" "), body) &&
+        (before == null || TextMatch.isSimilar(TextMatch.normalize(tokens[0]), TextMatch.normalize(before.name), 0.6))) return true
     // Konuşan adıyla okunan tek satır, az önce adsız çevrilen iki satırlık altyazının bir satırı (Hogwarts Legacy, #1443
     // beta.114: "Yes. A powerful magic … that seems / to have been lost to time." ardından "Professor Fig: Yes. A
     // powerful-magic … that seems"): ad sonradan okunmuş, satırın biri kaçmış; yeni replik değildir.
     return isNamedRow(source, before, body)
+}
+
+/**
+ * İki noktası okunmamış konuşan adı olabilecek tek parça ("Andres", "Andre,"): 3-14 harf, büyük harfle başlar, küçük harf
+ * taşır, yalnız harf, tire ve kesme; sık sözcük ([OcrNoise.commonWords]) ve ad olmayan başlık ("Okay", "Look", "Wait";
+ * SpeakerPrefix) değil ([isPrefixedReread]). Windows (IsBareName) ve Mac/iPhone (isBareName) aynı.
+ */
+private fun isBareName(token: String): Boolean {
+    val core = token.trimEnd(',')
+    return core.length in 3..PREFIXED_REREAD_CHARS && core.first().isUpperCase() && core.any { it.isLowerCase() } &&
+        core.all { it.isLetter() || it == '-' || it == '\'' || it == '’' } &&
+        core.lowercase(java.util.Locale.ROOT) !in OcrNoise.commonWords && SpeakerPrefix.nameOnly("$core:") != null
 }
 
 private fun isNamedRow(source: String, before: SpeakerPrefix.Split?, body: String): Boolean {

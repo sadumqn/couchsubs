@@ -488,16 +488,80 @@ public static class PackFuzzy
     /// garip sözcük, çok uzun (birleşmiş) sözcük. İzi olmayan satırın neredeyse aynı olması gerekir: temiz ama pakette
     /// olmayan satır büyük olasılıkla başka bir satırdır.
     /// </summary>
-    internal static bool Damaged(string text)
+    internal static bool Damaged(string text) => Damaged(text, strays: 0);
+
+    /// <summary>
+    /// Bozuk sayılan (bekletilen) okuma yine de okunur bir cümle mi: konuşan adları dışında OCR izi yok, en çok bir tek
+    /// harfli garip sözcük var ("Y 'know, officer"). Adlardaki ASCII dışı harf ("Andrés:") iz sayılmaz. Bekleyen okuma
+    /// yerine başka satır gelince ya da bölge boşalınca atılmaz, çevrilir (#1735 g1335; Mac: PackFuzzy.readable,
+    /// Android: PackFuzzy.readable).
+    /// </summary>
+    internal static bool Readable(string text) => !Damaged(SpeakerPrefix.WithoutNames(text), strays: 1);
+
+    /// <summary>İspanyolca/Fransızca adlardaki aksanlı küçük harfler ("César", "Andrés", "José"; <see cref="NameAccent"/>).</summary>
+    private const string Accents = "éáíóúñüàèç";
+
+    private static bool IsAccent(Rune rune) => rune.IsBmp && Accents.Contains((char)rune.Value);
+
+    /// <summary>
+    /// Aksanlı harf ad içinde mi: büyük harfle başlayan, geri kalanı küçük harf olan en az dört harfli sözcük ("César",
+    /// "Andrés's"). Böyle bir addaki aksan OCR izi sayılmaz; "Gét", "Yasmåfii", "I(öä" yine iz (#1735 g1033; Mac:
+    /// PackFuzzy.nameAccent, Android: PackFuzzy.nameAccent).
+    /// </summary>
+    internal static bool NameAccent(IReadOnlyList<Rune> core) =>
+        core.Count >= 4 && core[0].Value is >= 'A' and <= 'Z'
+        && core.Skip(1).All(rune => rune.Value is (>= 'a' and <= 'z') or '\'' or '’' || IsAccent(rune));
+
+    /// <summary>
+    /// Latin ünlülerinin işaretli biçimleri (<see cref="Accents"/> dahil). İspanyolca sözcüğün işaretli harfi yanlış
+    /// okununca ("Cabrón" → "Cabrön") okuma bekletilir ama okunur sayılır (<see cref="Readable"/>; #1735 g1118). "å",
+    /// "ø", "æ" bunda yok: "Yasmåfii" çöptür.
+    /// </summary>
+    private const string LooseAccents = "àáâäèéêëìíîïòóôöùúûüñç";
+
+    private static bool IsLoose(Rune rune) => rune.IsBmp && LooseAccents.Contains((char)rune.Value);
+
+    /// <summary>
+    /// Aksanlı harf küçük harfli sözcük içinde mi: altyazıya karışan İspanyolca sözcük ("espérate", "mamá", "sí"). Tümü
+    /// küçük harf, en az iki harf. Büyük harfle başlayan kısa sözcük ("Gét") yine iz (#1735 g1118; Mac:
+    /// PackFuzzy.lowerAccent, Android: PackFuzzy.lowerAccent).
+    /// </summary>
+    internal static bool LowerAccent(IReadOnlyList<Rune> core) =>
+        core.Count(rune => rune.Value is >= 'a' and <= 'z' || IsAccent(rune)) >= 2
+        && core.All(rune => rune.Value is (>= 'a' and <= 'z') or '\'' or '’' || IsAccent(rune));
+
+    /// <summary>
+    /// Okunur sayılan (<see cref="Readable"/>) tek işaretli harfli ad biçimli sözcük ("Cabrön"): büyük harfle başlar, en az
+    /// dört harf, geri kalanı küçük harf, ASCII dışı tek harfi <see cref="LooseAccents"/>'tan.
+    /// </summary>
+    private static bool LooseName(IReadOnlyList<Rune> core) =>
+        core.Count >= 4 && core[0].Value is >= 'A' and <= 'Z' && core.Count(rune => rune.Value > 127) == 1
+        && core.Skip(1).All(rune => rune.Value is (>= 'a' and <= 'z') or '\'' or '’' || IsLoose(rune));
+
+    /// <summary>Okumada işaretli Latin harfli (yabancı) sözcük var mı ("espérate", "Cabrön"; <see cref="LooseAccents"/>).</summary>
+    internal static bool HasForeignWord(string text) => text.EnumerateRunes().Any(IsLoose);
+
+    private static bool Damaged(string text, int strays)
     {
+        var stray = 0;
         foreach (var rune in text.EnumerateRunes())
-            if (rune.Value > 127 && !Typographic.Contains(rune.ToString(), StringComparison.Ordinal)) return true;
+            if (rune.Value > 127 && !Typographic.Contains(rune.ToString(), StringComparison.Ordinal) && !IsAccent(rune)
+                && !(strays > 0 && IsLoose(rune))) return true;
         foreach (var word in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         {
             var core = word.EnumerateRunes().ToList();
             while (core.Count > 0 && Edge.Contains(core[0].ToString(), StringComparison.Ordinal)) core.RemoveAt(0);
             while (core.Count > 0 && Edge.Contains(core[^1].ToString(), StringComparison.Ordinal)) core.RemoveAt(core.Count - 1);
             if (core.Count == 0) continue;
+            if (core.Any(IsLoose))
+            {
+                // Ad ("César") ya da küçük harfli yabancı sözcük ("espérate") iz değil; okunurlukta tek işaretli ad biçimli
+                // sözcük ("Cabrön") başıboş harf gibi sayılır.
+                if (!(core.Where(IsLoose).All(IsAccent) && (NameAccent(core) || LowerAccent(core))))
+                {
+                    if (strays == 0 || !LooseName(core) || ++stray > strays) return true;
+                }
+            }
             for (var index = 1; index < core.Count - 1; index++)
                 if (IsLetter(core[index - 1]) && IsLetter(core[index + 1]) && !IsLetter(core[index])
                     && core[index].Value is not ('\'' or '’' or '-'))
@@ -507,7 +571,7 @@ public static class PackFuzzy
                 Rune previous = core[index - 1], current = core[index];
                 if ((IsLetter(previous) && IsDigit(current)) || (IsDigit(previous) && IsLetter(current))) return true;
             }
-            if (core.Count == 1 && IsLetter(core[0]) && core[0].Value is not ('a' or 'A' or 'I' or 'o' or 'O')) return true;
+            if (core.Count == 1 && IsLetter(core[0]) && core[0].Value is not ('a' or 'A' or 'I' or 'o' or 'O') && ++stray > strays) return true;
             if (core.Count > 14) return true;
         }
         return false;

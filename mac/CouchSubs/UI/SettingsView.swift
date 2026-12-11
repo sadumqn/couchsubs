@@ -929,23 +929,33 @@ struct PackTile: View {
 
     enum CoverError: Error { case unreadable }
 
-    static func thumbnail(of url: URL, side target: Int = 128) throws -> Data {
+    /// Görselin ortasından verilen oranda (genişlik/yükseklik) en büyük dikdörtgen: "doldur + ortadan kırp".
+    static func coverCrop(width: Int, height: Int, aspect: CGFloat) -> CGRect {
+        guard width > 0, height > 0, aspect > 0 else { return .zero }
+        var w = CGFloat(width), h = CGFloat(height)
+        if w / h > aspect { w = (h * aspect).rounded() } else { h = (w / aspect).rounded() }
+        return CGRect(x: ((CGFloat(width) - w) / 2).rounded(.down), y: ((CGFloat(height) - h) / 2).rounded(.down), width: w, height: h)
+    }
+
+    /// Seçilen görselin ortasından kapak oranında (3:4) kırpılmış 240×320 PNG (120 genişlikteki karonun iki katı; Windows
+    /// ile aynı). #1817: eskiden 128 kare kırpılıyor, karoda bir kez daha kırpılıp büyütülüyordu.
+    static func thumbnail(of url: URL, width target: Int = 240, height targetHeight: Int = 320) throws -> Data {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard size <= 8 * 1024 * 1024,
               let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 512,
+                  kCGImageSourceThumbnailMaxPixelSize: 1024,
                   kCGImageSourceCreateThumbnailWithTransform: true,
               ] as CFDictionary)
         else { throw CoverError.unreadable }
-        let side = min(image.width, image.height)
-        guard side > 0, let square = image.cropping(to: CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2, width: side, height: side)),
-              let context = CGContext(data: nil, width: target, height: target, bitsPerComponent: 8, bytesPerRow: 0,
+        let crop = coverCrop(width: image.width, height: image.height, aspect: CGFloat(target) / CGFloat(targetHeight))
+        guard !crop.isEmpty, let cut = image.cropping(to: crop),
+              let context = CGContext(data: nil, width: target, height: targetHeight, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { throw CoverError.unreadable }
         context.interpolationQuality = .high
-        context.draw(square, in: CGRect(x: 0, y: 0, width: target, height: target))
+        context.draw(cut, in: CGRect(x: 0, y: 0, width: target, height: targetHeight))
         guard let thumb = context.makeImage(),
               let png = NSBitmapImageRep(cgImage: thumb).representation(using: .png, properties: [:])
         else { throw CoverError.unreadable }
@@ -993,6 +1003,20 @@ struct AndroidDisplayModePicker: View {
         DSSelectRow(title: "Picture mode", selection: $mode,
                     options: [(TVDisplayMode.auto, String(localized: "Automatic (recommended)")), (TVDisplayMode.inApp, String(localized: "Inside the app")), (TVDisplayMode.overlay, String(localized: "Overlay (for a black screen)"))])
         HintText(text: "Automatic uses Overlay whenever the TV app allows it: the TV shows the PS5 on its own HDMI input and the subtitles appear on top. On some TVs the picture stays black inside the CouchSubs TV app. To show the PS5 inside the CouchSubs TV app instead, choose Inside the app; the TV app then never switches to Overlay by itself: if no picture arrives, it reopens the HDMI input and lists the inputs, and you can choose Overlay there. With Overlay the TV also keeps its picture mode, Game mode and HDR. The TV app from Google Play has no Overlay mode: there Automatic stays inside the app, and the TV says so on screen if Overlay is chosen.")
+    }
+}
+
+/// Katmanda TV resmi büyütüyor mu (`TVOverlayZoom`): "TV'de test et" İngilizce satırın iki olası yerini TV'de çerçeveler.
+struct OverlayZoomPicker: View {
+    @Binding var zoom: TVOverlayZoom
+    let test: () -> Void
+
+    var body: some View {
+        DSSelectRow(title: "Does the TV zoom the picture?", selection: $zoom,
+                    options: [(TVOverlayZoom.auto, String(localized: "Not sure")), (TVOverlayZoom.none, String(localized: "No, it doesn't zoom")), (TVOverlayZoom.zoomed, String(localized: "Yes, it zooms"))])
+        DSUnit(hint: "Overlay only. Some TVs slightly enlarge the PS5 picture on their own HDMI input, which moves the English subtitle. Test on TV makes the cover see-through for a minute and frames the subtitle: if the English fits the red frame, choose No; if it fits the green one, choose Yes. With Not sure the cover hides both places and is taller.") {
+            Button("Test on TV", action: test).buttonStyle(.dsSecondary)
+        }
     }
 }
 
@@ -1114,6 +1138,14 @@ struct AIKeySection: View {
                     .font(.csCallout)
                     .foregroundStyle(Color.csSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+            // Anahtar kaydedildi ama deneme kota, model reddi ya da dakikalık sınırla bitti: nedeni hizmete göre söylenir
+            // (Gemini'de Google AI Studio'daki proje; iPhone, Windows ve Android ile aynı not).
+            case .failure(let failure) where model.hasKey(engine):
+                if let note = OnlineIssueText.keySavedNote(OnlineKeyState(failure), engine: engine) {
+                    ErrorText(error: note)
+                } else {
+                    ErrorText(error: TranslationCard.describe(OnlineKeyState(failure), engine: engine))
+                }
             case .failure(let failure):
                 ErrorText(error: TranslationCard.describe(OnlineKeyState(failure), engine: engine))
             }

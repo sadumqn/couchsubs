@@ -45,8 +45,13 @@ public enum ScreenTextKind: String, CaseIterable, Sendable {
 
     /// Menü dışındaki otomatik alanın türü: tuş simgesi ya da tuş ipucu ("Press ✕ to jump", "R2 Aim") taşıyan, birden çok
     /// parçalı ya da uzun (en az `helpWords` sözcük) yazı yardım/eylemdir; noktalamayla biten kısa tek cümle ("Follow Paulie
-    /// to the car.") görev/hedeftir; kısa başlık (yer adı) diğerdir.
-    public static func of(paragraphs: [String]) -> ScreenTextKind {
+    /// to the car.") ve görev fiiliyle başlayan noktalamasız hedef ("Get in the van", `isObjective`) görev/hedeftir; kısa
+    /// başlık (yer adı) diğerdir.
+    public static func of(paragraphs: [String]) -> ScreenTextKind { of(paragraphs: paragraphs, objectives: true) }
+
+    /// `objectives`: noktalamasız görev hedefi (`isObjective`) görev sayılır. Menü durumundaki alanın HUD denetimi (`isHud`)
+    /// saymaz: menü satırı da fiille başlayabilir ("Return to Game").
+    static func of(paragraphs: [String], objectives: Bool) -> ScreenTextKind {
         if paragraphs.contains(where: { $0.contains(ButtonIcons.marker) || ButtonPrompts.isPrompt(IconText.plain($0)) }) {
             return .help
         }
@@ -54,7 +59,65 @@ public enum ScreenTextKind: String, CaseIterable, Sendable {
         if paragraphs.count >= 2 || words >= helpWords { return .help }
         // Noktalamayla biten kısa tek cümle görev/hedef yazısıdır ("Follow Paulie to the car."), başlık değil.
         let last = IconText.plain(paragraphs.first ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " \"'\u{201D}\u{2019}"))
-        return words >= 2 && paragraphs.count == 1 && last.last.map { ".!?".contains($0) } == true ? .mission : .other
+        if words >= 2 && paragraphs.count == 1 && last.last.map({ ".!?".contains($0) }) == true { return .mission }
+        return objectives && paragraphs.count == 1 && isObjective(paragraphs[0]) ? .mission : .other
+    }
+
+    /// Görev hedefini açan fiiller (GTA 6: "Get in the van", "Retrieve the cash bag", "Enter the smoke", "Follow Boot").
+    /// Dört platformda aynı liste; ortak deneme dosyası Fixtures/map-card-kind.json ("objectiveVerbs").
+    public static let objectiveVerbs: Set<String> = [
+        "approach", "board", "break", "bring", "catch", "chase", "check", "climb", "collect", "defend", "deliver", "destroy",
+        "drive", "eliminate", "enter", "escape", "evade", "exit", "find", "follow", "get", "go", "grab", "head", "help",
+        "hide", "inspect", "investigate", "kill", "leave", "locate", "lose", "meet", "open", "park", "pick", "protect",
+        "pursue", "reach", "rescue", "retrieve", "return", "search", "shoot", "speak", "steal", "survive", "tail", "take",
+        "talk", "track", "wait",
+    ]
+
+    /// GPS yön sözcükleri: "Head Left", "Go Straight" görev değildir ("Turn", "Keep" listede yok).
+    static let directionWords: Set<String> = ["left", "right", "ahead", "around", "straight", "back", "u-turn"]
+
+    /// Noktalamasız görev hedefi (CS-J2BUG2, Android beta.126, GTA 6 Bölüm 3): büyük harfle başlayan, küçük harf taşıyan,
+    /// en az iki, `helpWords`'ten az sözcüklü, görev fiiliyle (`objectiveVerbs`) başlayan tek satır. GTA 6 hedefleri nokta
+    /// koymuyor; "diğer" sayılıp kullanıcıda Diğer kapalıyken "kapalı tür (OTHER)" ile atılıyordu. GPS yönleri ("Keep
+    /// Left", "Turn Right"), bildirimler ("Map updated", "Workout complete"), iki nokta taşıyan satır ve tuş ipucu sayılmaz.
+    /// Windows (ScreenTextKinds.IsObjective) ve Android (isObjective) aynı.
+    public static func isObjective(_ text: String) -> Bool {
+        if text.contains(ButtonIcons.marker) || ButtonPrompts.isPrompt(IconText.plain(text)) { return false }
+        let plain = IconText.plain(text).trimmingCharacters(in: CharacterSet(charactersIn: " \"'\u{201C}\u{201D}\u{2018}\u{2019}"))
+        let words = plain.split(whereSeparator: \.isWhitespace).map { String($0).lowercased() }
+        guard (2..<helpWords).contains(words.count), !plain.contains(":"), plain.first?.isUppercase == true,
+              plain.contains(where: \.isLowercase), objectiveVerbs.contains(words[0]) else { return false }
+        return !words.dropFirst().allSatisfy { directionWords.contains($0) }
+    }
+
+    /// Haritanın görev kartı sütunu (karede oran): GTA 6 haritasında kart sağ ortada durur (başlık x≈0,55-0,58, açıklama
+    /// satırları x 0,548-0,80, y 0,36-0,60; CS-8H8GWC kart izleri). Sekmeler (üstte) ve tuş çubuğu (altta) dışında kalır.
+    static let cardLeft = 0.48
+    static let cardRight = 0.84
+    static let cardTop = 0.33
+    static let cardBottom = 0.68
+
+    /// Harita açıkken kartın sütununda okunan düz yazı kartın açıklamasıdır (CS-8H8GWC, Android beta.126 realme, GTA 6;
+    /// "Tuş ipuçlarını da çevir" kapalı): kartın başlığı okumaya girmeyince `MissionCard` tanınmıyor, açıklama ("A damaged
+    /// van pulled into this…", "help delivering product for c…", "All key valuables found…") yalnız uzunluğu ya da parça
+    /// sayısı yüzünden `of(paragraphs:)`'ta yardım sayılıp "kapalı tür (HELP)" ile atılıyordu; ayarın notu "görev kartları
+    /// çevrilir" diyor. Tuş simgeli/tuş ipuçlu ya da tuş çubuğu satırı, küçük harfsiz yazı (sekmeler "JASON & LUCIA MAP
+    /// BRIEF", tuş çubuğu) ve sütun dışındaki yazı sayılmaz. Windows (IsMapCardText) ve Android (isMapCardText) aynı; ortak
+    /// deneme dosyası Fixtures/map-card-kind.json.
+    public static func isMapCardText(_ paragraphs: [String], box: TextBox?) -> Bool {
+        guard let box, !paragraphs.isEmpty else { return false }
+        if box.left < cardLeft || box.right > cardRight || box.top < cardTop || box.bottom > cardBottom { return false }
+        if paragraphs.contains(where: {
+            $0.contains(ButtonIcons.marker) || ButtonPrompts.isPrompt(IconText.plain($0)) || isButtonBarLine($0)
+        }) { return false }
+        return paragraphs.contains { IconText.plain($0).contains(where: \.isLowercase) }
+    }
+
+    /// Menü dışındaki otomatik alanın türü, harita açıkken (`map`): `of(paragraphs:)` yalnız uzunluk ya da parça sayısı
+    /// yüzünden yardım dediyse ve yazı kartın açıklamasıysa (`isMapCardText`) görevdir. Harita dışında `of(paragraphs:)`.
+    public static func of(paragraphs: [String], box: TextBox?, map: Bool) -> ScreenTextKind {
+        let kind = of(paragraphs: paragraphs)
+        return map && kind == .help && isMapCardText(paragraphs, box: box) ? .mission : kind
     }
 
     /// Tuş çubuğu satırı (#1662: Görev ve İpuçları › "Tuş ipuçlarını da çevir" kapalıyken çevrilmez): tuş simgeli ya da
@@ -78,6 +141,16 @@ public enum ScreenTextKind: String, CaseIterable, Sendable {
         return kept.count == reading.lines.count ? reading : Reading(lines: kept)
     }
 
+    /// Hazır mesaj alanı (sağ alt, y 0,45-0,98) haritanın tuş çubuğunu okudu mu (#1717, beta.125 Windows + Xbox, CS-YE6CTV):
+    /// harita açıkken bu alanın okuması hiç çizilmez. #1738 alanı y 0,98'e uzatınca tuş çubuğunu ("RECENTER … EXIT") da
+    /// okuyordu; yazı tanıma çubuğu üstündeki yer adlarıyla ("STREETWEAR", "Bayside", kartın "DONKS" etiketi) tek blokta
+    /// birleştiriyor, Türkçe örtüler iki kat boyda (5,6-6,3) çizilip komşu tuşları ve haritayı kapatıyordu. #1762'deki
+    /// "tuş çubuğu otomatik alanda okunsun" kuralı yalnız o turda otomatik alan önerildiyse işliyordu. Artık tuş çubuğu yalnız
+    /// otomatik alandan gelir; o tur otomatik alan önerilmediyse tuş çubuğu o tur çizilmez. Windows ve Android aynı.
+    public static func dropsMapBar(_ area: ExtraArea, lines: [String]) -> Bool {
+        area.id == GameAreaPresets.phoneId && UiCommands.mentionsMapBar(lines)
+    }
+
     /// Bu alanın okumasından tuş çubuğu atılır mı (`withoutButtonBar`): yardım türü kapalı, alan hazır alan ya da menü dışı
     /// otomatik alan.
     public static func dropsButtonBar(_ area: ExtraArea, allows: (ScreenTextKind) -> Bool) -> Bool {
@@ -90,7 +163,7 @@ public enum ScreenTextKind: String, CaseIterable, Sendable {
     public static func isHud(_ paragraphs: [String]) -> Bool {
         guard !paragraphs.isEmpty else { return false }
         return paragraphs.allSatisfy { $0.contains(ButtonIcons.marker) || ButtonPrompts.isPrompt(IconText.plain($0)) }
-            || of(paragraphs: paragraphs) == .mission
+            || of(paragraphs: paragraphs, objectives: false) == .mission
     }
 }
 

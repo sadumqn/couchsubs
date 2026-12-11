@@ -430,6 +430,67 @@ test('/22 ağda gönderici TV\'nin /24\'ü dışındaki blokta da bulunur', () =
   assert.ok(!tv.probed().some((url) => url.indexOf('192.168.8.') >= 0));
 });
 
+// #1709 (Samsung Q70, Mac, TP-Link Deco 192.168.68.0/22): TV uygulaması yeniden kurulunca kayıtlı adres ve kimlik
+// yoktu; TV /22'nin dört bloğunu (1016 adres, ~50 sn) bitirmeden seçim yapmıyordu. Bilgisayar 20-45 sn'de bir "açık ama
+// bağlanmadı" diye uygulamayı kapatıp açtığı için TV hiç bağlanamıyor, bekleme ekranında kalıyordu.
+test('ilk açılışta (kimlik yok) /22 ağda CouchSubs TV\'nin bloğunda bulununca öteki bloklar beklenmez', () => {
+  const mac = 'http://192.168.68.102:8787';
+  const tv = startTv({
+    alive: new Set([mac]), hello: { [mac]: { id: 'id-mac', tvs: 0, live: 1 } },
+    hasLocalAddress: true, localIp: '192.168.68.109', localMask: '255.255.252.0'
+  });
+  tv.clock.advance(20000);
+  assert.strictEqual(tv.lastOpened(), mac + '/events');
+  assert.strictEqual(tv.saved(), mac);
+  assert.strictEqual(tv.stored('serverId'), 'id-mac');
+  assert.ok(!tv.probed().some((url) => /192\.168\.(69|70|71)\./.test(url)), 'öteki /24 bloklarına sorulmadı');
+});
+
+// #1709 (tangoren, Mac): Mac'te başka bir uygulama 8787'yi tutuyordu (python3 -m http.server 8787); CouchSubs başka
+// porta geçiyor, adres verilmeden açılan Samsung TV ağı yalnız 8787'de aradığı için onu hiç bulamıyordu. CouchSubs artık
+// sabit yedek portlara (8790, 8791) geçiyor, TV 8787'de bulamayınca kendi bloğunda onları da soruyor.
+test('8787 başka uygulamadayken yedek portta (8790, 8791) dinleyen CouchSubs da bulunur', () => {
+  for (const port of [8790, 8791]) {
+    const mac = 'http://192.168.68.102:' + port;
+    const tv = startTv({
+      alive: new Set([mac]), hello: { [mac]: { id: 'id-mac', tvs: 0, live: 1 } },
+      hasLocalAddress: true, localIp: '192.168.68.109', localMask: '255.255.255.0'
+    });
+    tv.clock.advance(90000);
+    assert.strictEqual(tv.lastOpened(), mac + '/events');
+    assert.strictEqual(tv.saved(), mac);
+    assert.strictEqual(tv.stored('serverId'), 'id-mac');
+  }
+});
+
+test('8787\'de CouchSubs bulununca yedek portlar sorulmaz; tahminli ağlarda yedek port taranmaz', () => {
+  const mac = 'http://192.168.68.102:8787';
+  const tv = startTv({
+    alive: new Set([mac]), hello: { [mac]: { id: 'id-mac', tvs: 0, live: 1 } },
+    hasLocalAddress: true, localIp: '192.168.68.109', localMask: '255.255.255.0'
+  });
+  tv.clock.advance(20000);
+  assert.strictEqual(tv.lastOpened(), mac + '/events');
+  assert.ok(!tv.probed().some((url) => /:879[01]\//.test(url)), 'yedek portlar sorulmadı');
+
+  const guessed = startTv({ alive: new Set(), hasLocalAddress: true, localIp: null });
+  guessed.clock.advance(60000);
+  assert.ok(!guessed.probed().some((url) => /:879[01]\//.test(url)), 'tahminli ağda yedek port sorulmadı');
+});
+
+test('kayıtlı kimlik varken TV\'nin bloğunda yalnız yabancı CouchSubs bulunursa öteki bloklar da taranır', () => {
+  const foreign = 'http://192.168.68.20:8787';
+  const own = 'http://192.168.70.40:8787';
+  const tv = startTv({
+    saved: 'http://192.168.68.200:8787', savedId: 'id-own',
+    alive: new Set([foreign, own]), hello: { [foreign]: { id: 'id-x', tvs: 1, live: 1 }, [own]: { id: 'id-own', tvs: 0, live: 1 } },
+    hasLocalAddress: true, localIp: '192.168.68.109', localMask: '255.255.252.0'
+  });
+  tv.clock.advance(90000);
+  assert.strictEqual(tv.lastOpened(), own + '/events');
+  assert.strictEqual(tv.saved(), own);
+});
+
 test('TV başka ağa geçtiyse TV\'nin kendi ağı taranır', () => {
   const tv = startTv({
     saved: 'http://192.168.1.109:8787',
@@ -1516,4 +1577,64 @@ test('akış hata verince TV kopma nedenini ve akışın ne kadar açık kaldı�
   tv.clock.advance(20000);
   assert.ok(tvLogLines(tv).some((m) => /^link drop \(stream error rs\d; open 20\ds, quiet \d+s\)$/.test(m)),
     JSON.stringify(tvLogLines(tv)));
+});
+
+// #1757 (TV uygulaması 0.9.141): Android TV altyazı akışını saniyede ~20 kez açıp kapatıyordu (karşı tarafta her bağlantı
+// "TV kapattı" ile bitiyor, TV'de "link drop" yok). 5 sn'de 3'ten çok akış açılacaksa sıradaki artan beklemeyle ertelenir,
+// günlüğe "link storm (N bağlantı/5 sn, açan yol: <yol>, bekleme S sn)" yazılır; uzun açık kalan akış beklemeyi sıfırlar.
+function stormTv() {
+  const tv = startTv({
+    saved: 'http://192.168.1.42:8787',
+    alive: new Set(['http://192.168.1.42:8787']),
+    hasLocalAddress: true,
+    localIp: null,
+    reconnectOnRelaunch: true
+  });
+  tv.clock.advance(5000);
+  return tv;
+}
+function stormBurst(tv, times) {
+  for (let i = 0; i < times; i++) { tv.relaunch({}); tv.clock.advance(50); }
+}
+const stormLines = (tv) => JSON.parse(tv.stored('tvlog') || '[]').map((item) => item.m).filter((m) => /^link storm/.test(m));
+
+test('bağlantı fırtınası: 5 sn içinde 3\'ten çok akış açılmaz, sıradaki ertelenip tek akış açılır, günlüğe yol yazılır', () => {
+  const tv = stormTv();
+  const before = tv.streamCount();
+  stormBurst(tv, 20);
+  assert.ok(tv.streamCount() - before <= 3, 'fırtınada açılan akış: ' + (tv.streamCount() - before));
+  assert.deepStrictEqual(stormLines(tv), ['link storm (4 bağlantı/5 sn, açan yol: relaunch, bekleme 1 sn)']);
+  const during = tv.streamCount();
+  tv.clock.advance(1500);
+  // Ertelenen istekler tek akışa toplanır; açık akış tektir.
+  assert.strictEqual(tv.streamCount(), during + 1);
+  assert.strictEqual(tv.openStreams().length, 1);
+  assert.strictEqual(tv.lastOpened(), 'http://192.168.1.42:8787/events');
+});
+
+test('bağlantı fırtınası: olağan yeniden bağlanma (5 sn\'de bir) yavaşlamaz, günlüğe fırtına yazılmaz', () => {
+  const tv = stormTv();
+  const before = tv.streamCount();
+  for (let i = 0; i < 10; i++) {
+    tv.failStream();
+    tv.clock.advance(5200);
+  }
+  assert.strictEqual(tv.streamCount() - before, 10);
+  assert.deepStrictEqual(stormLines(tv), []);
+});
+
+test('bağlantı fırtınası: bekleme her fırtınada artar, uzun açık kalan akış onu sıfırlar', () => {
+  const tv = stormTv();
+  stormBurst(tv, 6);
+  tv.clock.advance(16000);
+  stormBurst(tv, 6);
+  tv.clock.advance(5000);
+  // Akış 30 sn'den uzun açık kalır, ping gelir: bekleme sıfırlanır.
+  tv.clock.advance(31000);
+  tv.emit('ping');
+  tv.clock.advance(16000);
+  stormBurst(tv, 6);
+  assert.deepStrictEqual(stormLines(tv).map((m) => m.replace(/^.*bekleme (\d+) sn.*$/, '$1')), ['1', '2', '1']);
+  tv.clock.advance(3000);
+  assert.strictEqual(tv.openStreams().length, 1);
 });

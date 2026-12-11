@@ -83,6 +83,71 @@ class ReconnectTest {
         assertFalse(quality.lowered)
     }
 
+    /** CS-55WBMD (Galaxy S7 Edge, yazılım çözücü): 150 karenin ~50'si çözücüce reddediliyor, FEC kaybı yok. */
+    private fun statsLine(elapsed: Int, frames: Int, refused: Int, fec: Int = 0) =
+        "Video in the last $elapsed ms: $frames frames, ${frames - refused - 45} delivered, $fec FEC failed, " +
+            "0 skipped waiting for IDR, 45 missing reference, $refused refused by decoder, 99 corrupt reports, 0 IDR requests, 0 IDR received"
+
+    @Test
+    fun statsLineIsParsed() {
+        val stats = DecoderFallback.parse("12-09 22:46:46.975 I CouchSubsChiaki: " + statsLine(5005, 150, 54))
+        assertEquals(DecoderFallback.VideoStats(5005, 150, 51, 0, 54), stats)
+        assertEquals(null, DecoderFallback.parse("Missing reference frame 5890 for decoding frame 5891"))
+    }
+
+    @Test
+    fun decoderThatRefusesFramesSwitchesTo720pOnce() {
+        val fallback = DecoderFallback()
+        assertEquals(null, fallback.report(DecoderFallback.parse(statsLine(5005, 150, 54))!!, 5_005))
+        val verdict = fallback.report(DecoderFallback.parse(statsLine(5033, 151, 38))!!, 10_040)
+        assertEquals(DecoderFallback.Verdict(92, 301), verdict)
+        assertEquals("PS5: çözücü yetişemiyor (92/301 kare reddedildi), 720p'ye geçiliyor", DecoderFallback.line(verdict!!))
+        assertTrue(fallback.switched)
+        // Oturum başına bir kez: sonraki kötü pencereler yeniden geçiş istemez.
+        fallback.reset()
+        assertEquals(null, fallback.report(DecoderFallback.parse(statsLine(5000, 150, 60))!!, 20_000))
+        assertEquals(null, fallback.report(DecoderFallback.parse(statsLine(5000, 150, 60))!!, 25_000))
+    }
+
+    @Test
+    fun networkLossOrFewRefusalsKeep1080p() {
+        // FEC kaybı yüksek: sorun ağ, kopma kuralına kalır.
+        val lossy = DecoderFallback()
+        lossy.report(DecoderFallback.VideoStats(5000, 150, 60, 10, 50), 5_000)
+        assertEquals(null, lossy.report(DecoderFallback.VideoStats(5000, 150, 60, 10, 50), 10_000))
+        // %20 ve altı ret geçiş yapmaz.
+        val mild = DecoderFallback()
+        mild.report(DecoderFallback.VideoStats(5000, 150, 120, 0, 30), 5_000)
+        assertEquals(null, mild.report(DecoderFallback.VideoStats(5000, 150, 120, 0, 30), 10_000))
+        assertFalse(mild.switched)
+    }
+
+    @Test
+    fun shortOrSeparatedBadSpellsKeep1080p() {
+        val fallback = DecoderFallback()
+        // Tek 5 sn'lik kötü pencere yetmez.
+        assertEquals(null, fallback.report(DecoderFallback.VideoStats(5000, 150, 50, 0, 60), 5_000))
+        // Arada sağlıklı (yazılmamış) süre: pencere baştan başlar.
+        assertEquals(null, fallback.report(DecoderFallback.VideoStats(5000, 150, 50, 0, 60), 30_000))
+        // Yeni oturum: önceki oturumun sayıları sayılmaz.
+        fallback.reset()
+        assertEquals(null, fallback.report(DecoderFallback.VideoStats(5000, 150, 50, 0, 60), 35_000))
+        assertFalse(fallback.switched)
+        // Neredeyse hiç kare yok: görüntü bekçisinin işi.
+        val starved = DecoderFallback()
+        starved.report(DecoderFallback.VideoStats(5000, 20, 5, 0, 15), 5_000)
+        assertEquals(null, starved.report(DecoderFallback.VideoStats(5000, 20, 5, 0, 15), 10_000))
+    }
+
+    @Test
+    fun decoderFallbackLowersQualityOnlyOnce() {
+        val quality = QualityFallback()
+        assertTrue(quality.lower())
+        assertTrue(quality.lowered)
+        assertFalse(quality.lower())
+        assertFalse(quality.dropped(0))
+    }
+
     @Test
     fun onlyNetworkLikeDropsCount() {
         assertTrue(QualityFallback.countsAsDrop(DisconnectKind.NETWORK))
@@ -98,6 +163,26 @@ class ReconnectTest {
             DisconnectKind.sessionRequestHint("Reported Application Reason: 0x80108b26 (unknown)")?.kind)
         assertEquals(SessionState.Disconnected(DisconnectKind.REJECTED, DisconnectKind.REMOTE_PLAY_DISABLED),
             DisconnectKind.sessionRequestHint("Reported Application Reason: 0x80108b12 (unknown)"))
+    }
+
+    /**
+     * GitHub #1752 (CS-A246EU): PS5 UDP kapısını kapatınca Takion'un okuma iş parçacığı biter; yama oturumu hemen ağ
+     * kopmasıyla kapatır ve nedeni yazar. Ağ kopması sayılır, günlüğe tek Türkçe satır yazılır (Mac/iPhone, Windows ile aynı).
+     */
+    @Test
+    fun takionClosedIsANetworkDropWithItsOwnLogLine() {
+        val kind = DisconnectKind.fromNative(NativeBridge.QUIT_NETWORK)
+        assertEquals(DisconnectKind.NETWORK, kind)
+        assertTrue(QualityFallback.countsAsDrop(kind))
+        assertEquals("PS5 akışı kapattı (Connection refused), hemen yeniden bağlanılıyor",
+            DisconnectKind.takionClosedLine(kind, "Takion closed: Connection refused"))
+        assertEquals("PS5 akışı kapattı (Connection refused), hemen yeniden bağlanılıyor",
+            DisconnectKind.takionClosedLine(kind, "Takion closed: 10054"))
+        assertEquals("PS5 akışı kesildi (Network is unreachable), hemen yeniden bağlanılıyor",
+            DisconnectKind.takionClosedLine(kind, "Takion closed: Network is unreachable"))
+        assertNull(DisconnectKind.takionClosedLine(kind, null))
+        assertNull(DisconnectKind.takionClosedLine(kind, "Takion closed: "))
+        assertNull(DisconnectKind.takionClosedLine(DisconnectKind.CONSOLE_CLOSED, "Takion closed: Connection refused"))
     }
 
     /**

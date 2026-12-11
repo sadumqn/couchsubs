@@ -29,6 +29,13 @@ enum MissionCard {
     static let bodyWords = 6
     /// Başlığın solundaki görev resmi en çok başlık yüksekliğinin bu katı genişliktedir; açıklama resmin altından başlar.
     static let pictureWidth = 2.5
+    /// Alt başlığın başındaki simge (GTA 6 harita kartı: "? New activity", "★ Ultimate Edition exclusive") yazı tanımada
+    /// okunmayınca satır başlıktan en çok başlık yüksekliğinin bu katı sağda başlar (#1717, Windows: 0,019-0,029).
+    static let iconIndent = 2.0
+    /// Açıklamanın ilk satırı başlıktan en çok bu kat uzun okunabilir (Vision kırpılmış alanda başlığı kısa ölçüyor, #1717).
+    static let tallLine = 1.4
+    /// Yarı saydam kartın arkasındaki harita yazısı ("istrict") kartın yazısından alçaktır: başlık yüksekliğinin en çok bu katı.
+    static let faintHeight = 0.65
 
     /// Bulunan kart: satırların sırası (verilen dizide), yukarıdan aşağı.
     struct Card: Equatable {
@@ -38,13 +45,24 @@ enum MissionCard {
         var details: [Int]
         /// Konum kartı (#1391: dükkân, garaj; başlığı yer adı, `isPlaceTitle`): başlık çevrilmez, açıklama tek paragraf.
         var place = false
+        /// Kart sütununun solundaki harita yazısı kırpılan açıklama satırları (`clipped`): satırın sırası → kırpılmış satır.
+        var cuts: [Int: TextLine] = [:]
         var all: [Int] { title + subtitles + body + details }
+
+        /// Satırlar, kırpılanlar kırpılmış haliyle (`groups`, `trace`).
+        func applied(to lines: [TextLine]) -> [TextLine] {
+            guard !cuts.isEmpty else { return lines }
+            var lines = lines
+            for (i, line) in cuts { lines[i] = line }
+            return lines
+        }
     }
 
     /// Satırlardaki kartlar. `lines` kareye oranla yerleşmiş (kutusu olmayan satır atlanır); `place` verilirse kutular o
     /// alana oranlıdır ve önce kareye taşınır.
     static func find(_ lines: [TextLine], place: TextBox? = nil) -> [Card] {
-        let boxes: [TextBox?] = lines.map { line in line.box.map { place.map($0.placed) ?? $0 } }
+        var lines = lines
+        var boxes: [TextBox?] = lines.map { line in line.box.map { place.map($0.placed) ?? $0 } }
         let order = lines.indices.filter { boxes[$0] != nil }.sorted { boxes[$0]!.top < boxes[$1]!.top }
         var used = Set<Int>()
         var cards: [Card] = []
@@ -59,45 +77,106 @@ enum MissionCard {
                 boxes[i]!.right > boxes[start]!.left && boxes[i]!.left < boxes[start]!.left + maxWidth
             }
             var rest = order[(position + 1)...].filter { !used.contains($0) && inColumn($0) }[...]
+            // Kartın yanındaki yazı: kartın şimdiye dek bulunan satırlarının tümüyle sağında başlayan satır (haritada kartın
+            // sağındaki yer adı "Vice Beach", "Ocean") karta ait değildir; kartın satırları arasına girip kartı bölüyordu
+            // (#1717, Xbox: kart tanınmıyor, başlık açıklamayla tek örtü). Böyle satır atlanır, kartı bitirmez.
+            var reach = boxes[start]!.right
+            func beside(_ i: Int) -> Bool { boxes[i]!.left > reach + height(start) * 9 / 16 }
+            // Kart yarı saydamdır: arkasındaki haritanın yer adı kırıntısı ("istrict", 0,019 boy; başlık 0,035) başlıkla
+            // alt başlık arasına girip kartı bölüyordu (#1717, CS-C95UME). Açıklama başlamadan önce, başlığın simge payından
+            // da sağda başlayan alçak bir iki sözcük karta ait değildir.
+            var opened = false
+            func faint(_ i: Int) -> Bool {
+                !opened && height(i) <= height(start) * faintHeight && words(lines[i].text) <= 2
+                    && boxes[i]!.left - boxes[start]!.left > height(start) * iconIndent * 9 / 16
+            }
+            func front() -> Int? {
+                while let next = rest.first, beside(next) || faint(next) { rest = rest.dropFirst() }
+                return rest.first
+            }
+            func take(_ i: Int) {
+                reach = max(reach, boxes[i]!.right)
+                rest = rest.dropFirst()
+            }
             // Açıklamanın ilk satırı: cümle satırı ya da sözcükleri cümle gibi yazılmış kısa satır ("Nautical-themed
             // souvenir") ki altında küçük harfle süren cümle satırı var; böyle satır alt başlık değildir.
             func opensBody(_ i: Int, _ after: ArraySlice<Int>) -> Bool {
                 // Fiyatla başlayan kısa satır ("$150 - Collectibles to sell") alt başlıktır: açıklamaya katılıp cümleyi bozuyordu (#1391).
                 if startsWithPrice(lines[i].text), words(lines[i].text) <= detailWords { return false }
+                // "ⓘ Safe code: 1680" bilgi satırıdır, açıklamayı açmaz (#1717).
+                if isInfoLine(lines[i].text) { return false }
                 if isSentence(lines[i].text) { return true }
-                guard sentenceCased(lines[i].text, words: 2), let next = after.first, aligned(next, i, height(i)),
+                guard sentenceCased(lines[i].text, words: 2), let next = after.first(where: { !beside($0) }), aligned(next, i, height(i)),
                       lines[next].text.first?.isLowercase == true, isSentence(lines[next].text),
                       abs(height(next) - height(i)) <= height(i) * 0.3,
                       boxes[next]!.top - boxes[i]!.bottom <= height(i) * lineGap else { return false }
                 return true
             }
             // Başlık iki satıra sarılmış olabilir.
-            if let next = rest.first, isTitle(lines[next].text), aligned(next, start, height(start)),
+            if let next = front(), isTitle(lines[next].text), aligned(next, start, height(start)),
                boxes[next]!.top - boxes[start]!.bottom <= height(start) * 0.6 {
                 title.append(next)
-                rest = rest.dropFirst()
+                take(next)
             }
             var last = title.last!
             let titleHeight = height(start)
-            while let next = rest.first, !opensBody(next, rest.dropFirst()), words(lines[next].text) <= detailWords,
-                  !isTitle(lines[next].text), aligned(next, start, titleHeight),
-                  boxes[next]!.top - boxes[last]!.bottom <= titleHeight * titleGap {
-                subtitles.append(next)
-                last = next
-                rest = rest.dropFirst()
-            }
             // Başlığın solunda görev resmi (portre) olabilir: açıklama resmin altından, başlıktan daha solda başlar (#856).
             func underTitle(_ i: Int) -> Bool {
                 aligned(i, start, titleHeight) || (boxes[i]!.left < boxes[start]!.left
                     && boxes[start]!.left - boxes[i]!.left <= titleHeight * pictureWidth * 9 / 16)
             }
-            guard let first = rest.first, opensBody(first, rest.dropFirst()), underTitle(first),
+            // Simgeli alt başlık ("? New activity", "★ No vehicle to sell"): simge okunmayınca satır başlıktan simge payı kadar
+            // sağda başlar ve cümle gibi yazılmış olabilir; açıklama başlıkla hizalı başladığı için alt başlıktır. Hizalı
+            // sayılmadığı için kart tanınmıyor, kartın bütün yazısı tek, iri örtüde çiziliyordu (#1717, CS-C95UME: dört kart).
+            func iconLed(_ i: Int) -> Bool {
+                let indent = boxes[i]!.left - boxes[start]!.left
+                return indent > titleHeight * alignment * 9 / 16 && indent <= titleHeight * iconIndent * 9 / 16
+            }
+            // Alt başlık başlıkla hizalı; portreli kartta "ⓘ Safe code: 1680" bilgi satırı portrenin altından başlar (#1717).
+            while let next = front(), words(lines[next].text) <= detailWords, !isTitle(lines[next].text),
+                  iconLed(next) || (!opensBody(next, rest.dropFirst())
+                    && (aligned(next, start, titleHeight) || (isInfoLine(lines[next].text) && underTitle(next)))),
+                  boxes[next]!.top - boxes[last]!.bottom <= titleHeight * titleGap {
+                subtitles.append(next)
+                last = next
+                take(next)
+            }
+            // Yazı tanıma açıklamanın ilk satırının kutusunu bazen alttaki satıra binecek kadar uzun ölçüyor (#1717, Vision:
+            // 0,054 boyunda satır, altındaki 0,023): satırın boyu o zaman kutusu binen, hizalı devam satırınınkidir. Başlıktan
+            // `tallLine` katına kadar uzun okunan satır kendi boyundadır (#1717, otomatik alanda başlık 0,028, satır 0,037).
+            func lineHeight(_ i: Int) -> Double? {
+                if height(i) <= titleHeight * tallLine { return height(i) }
+                guard let next = rest.dropFirst().first(where: { !beside($0) }), boxes[next]!.top < boxes[i]!.bottom,
+                      aligned(next, i, height(next)), height(next) <= titleHeight * 1.1 else { return nil }
+                return height(next)
+            }
+            guard let first = front(), opensBody(first, rest.dropFirst()), underTitle(first),
                   boxes[first]!.top - boxes[last]!.bottom <= titleHeight * titleGap,
-                  height(first) <= titleHeight * 1.1 else { continue }
-            let line = height(first)
+                  let line = lineHeight(first) else { continue }
             body = [first]
             last = first
-            rest = rest.dropFirst()
+            opened = true
+            take(first)
+            // Yazı tanıma açıklamanın satırını kartın solundaki harita yazısıyla tek satır okuyabiliyor (CS-J2BUG2, Android
+            // beta.126, GTA 6: "VCI guarded old buil…" x 0,494, açıklama 0,548): satır hizalı sayılmıyor, açıklama ilk satırında
+            // kesiliyordu. Sütunun solunda kalan baş sözcükler sözcük kutularıyla kırpılır (`clipped`); kart tanınmazsa ya da
+            // satır karta girmezse eski haline döner.
+            var originals: [Int: (TextLine, TextBox?)] = [:]
+            for i in rest {
+                guard let cut = clipped(lines[i], column: boxes[first]!.left, slack: line * alignment * 9 / 16, place: place)
+                else { continue }
+                originals[i] = (lines[i], boxes[i])
+                lines[i] = cut
+                boxes[i] = cut.box.map { place.map($0.placed) ?? $0 }
+            }
+            // Sözcük kutusu yoksa: bitmemiş cümlenin altındaki, çoğu kart sütununda kalan cümle satırı solundaki harita
+            // yazısıyla okunmuş açıklama devamıdır (`spills`).
+            func spills(_ i: Int) -> Bool {
+                guard usableWords(lines[i]) == nil, boxes[i]!.left < boxes[first]!.left else { return false }
+                let width = boxes[i]!.right - boxes[i]!.left
+                return boxes[i]!.right - boxes[first]!.left >= width * spillShare && isSentence(lines[i].text)
+                    && !SubtitleStabilizer.endsSentence(lines[last].text.trimmingCharacters(in: .whitespaces))
+            }
             // Alt satır cümlenin devamı: yazı boyu benzer; küçük harfle başlayan kısa son satır ("treasure.") harfleri
             // kısa diye daha alçak okunabilir. Sıradaki görevin BÜYÜK HARFLİ başlığı açıklamaya katılmaz (görev listesi).
             // Bitmemiş cümlenin altındaki bir iki sözcüklük kısa satır ("No", "and") harfleri kısa diye daha alçak okunsa da
@@ -106,8 +185,15 @@ enum MissionCard {
                 words(lines[next].text) <= tailWords && height(next) >= line * 0.5 && height(next) <= line * 1.5
                     && !SubtitleStabilizer.endsSentence(lines[last].text.trimmingCharacters(in: .whitespaces))
             }
-            while let next = rest.first, aligned(next, first, line), !isTitle(lines[next].text),
-                  abs(height(next) - line) <= line * 0.3 || shortTail(next)
+            // Yazı tanıma cümlenin sonraki iki üç satırını tek satır kutusunda okuyabiliyor (#1717, Xbox: "Dimez perform their
+            // new track at the / Jack of Hearts." 2,9 satır boyunda): bitmemiş cümlenin altındaki, `multiRows` satıra kadar
+            // uzun cümle satırı da devamdır; açıklama ilk satırında kesilip kalanı ayrı çevriliyordu.
+            func multiRow(_ next: Int) -> Bool {
+                height(next) <= line * multiRows && isSentence(lines[next].text)
+                    && !SubtitleStabilizer.endsSentence(lines[last].text.trimmingCharacters(in: .whitespaces))
+            }
+            while let next = front(), aligned(next, first, line) || spills(next), !isTitle(lines[next].text),
+                  abs(height(next) - line) <= line * 0.3 || shortTail(next) || multiRow(next)
                     || (lines[next].text.first?.isLowercase == true && height(next) <= line * 1.5
                         && !SubtitleStabilizer.endsSentence(lines[last].text.trimmingCharacters(in: .whitespaces))) {
                 let gap = boxes[next]!.top - boxes[last]!.bottom
@@ -118,7 +204,7 @@ enum MissionCard {
                 guard gap <= line * lineGap || paragraph else { break }
                 body.append(next)
                 last = next
-                rest = rest.dropFirst()
+                take(next)
             }
             let right = body.map { boxes[$0]!.right }.max()!
             // Altında cümle olan BÜYÜK HARFLİ satır ayrıntı değil, sıradaki görevin başlığıdır.
@@ -127,30 +213,88 @@ enum MissionCard {
                 else { return false }
                 return isSentence(lines[after].text) && boxes[after]!.top - boxes[i]!.bottom <= height(i) * titleGap
             }
-            while let next = rest.first, !nextTitle(next), words(lines[next].text) <= detailWords, height(next) <= line * 1.3,
+            while let next = front(), !nextTitle(next), words(lines[next].text) <= detailWords, height(next) <= line * 1.3,
                   boxes[next]!.top - boxes[last]!.bottom <= line * detailGap,
                   aligned(next, first, line) || abs(boxes[next]!.right - right) <= line * alignment * 9 / 16 {
                 details.append(next)
                 last = next
-                rest = rest.dropFirst()
+                take(next)
             }
-            let card = Card(title: title, subtitles: subtitles, body: body, details: details,
+            var card = Card(title: title, subtitles: subtitles, body: body, details: details,
                             place: isPlaceTitle(title.map { lines[$0].text }.joined(separator: " ")))
             let span = card.all.map { boxes[$0]! }
-            guard body.reduce(0, { $0 + words(lines[$1].text) }) >= bodyWords,
-                  span.map(\.right).max()! - span.map(\.left).min()! <= maxWidth else { continue }
+            let found = body.reduce(0, { $0 + words(lines[$1].text) }) >= bodyWords
+                && span.map(\.right).max()! - span.map(\.left).min()! <= maxWidth
+            for (i, original) in originals {
+                if found && card.all.contains(i) {
+                    card.cuts[i] = lines[i]
+                } else {
+                    (lines[i], boxes[i]) = original
+                }
+            }
+            guard found else { continue }
             used.formUnion(card.all)
             cards.append(card)
         }
         return cards
     }
 
-    /// Başlık: en az üç harf, harflerinin çoğu büyük, en çok `titleWords` sözcük, nokta ile bitmez.
+    /// Kırpılan satırın en az bu kadarı kart sütununda kalır; sözcük kutusu yoksa satırın bu kadarı sütundaysa devamdır.
+    static let spillShare = 0.6
+
+    /// Satırın sözcük kutuları, sözcükleri metinle birebir eşleşiyorsa (simgesiz satır); yoksa nil.
+    static func usableWords(_ line: TextLine) -> [TextWord]? {
+        guard let words = line.words, !words.isEmpty, !line.text.contains(ButtonIcons.marker),
+              words.count == line.text.split(whereSeparator: \.isWhitespace).count else { return nil }
+        return words
+    }
+
+    /// Kart sütununun (`column`, kareye oranla sol kenar) solundan başlayan satırın sütunda kalan kısmı (CS-J2BUG2): baş
+    /// sözcükleri sütunun solunda biten, kalan ilk sözcüğü sütunla hizalı (en çok `slack`) satır o sözcükten kırpılır. Kutu
+    /// kalan sözcüklerin kutusudur (satırın kendi oranlarında). Sözcük kutusu yoksa, kırpılacak bir şey yoksa ya da kalan
+    /// kısım hizalı değilse nil.
+    static func clipped(_ line: TextLine, column: Double, slack: Double, place: TextBox? = nil) -> TextLine? {
+        guard let box = line.box, let words = usableWords(line) else { return nil }
+        func placed(_ b: TextBox) -> TextBox { place.map(b.placed) ?? b }
+        guard placed(box).left < column - slack,
+              let keep = words.firstIndex(where: { placed($0.box).left >= column - slack }), keep > 0,
+              abs(placed(words[keep].box).left - column) <= slack else { return nil }
+        let kept = Array(words[keep...])
+        let tokens = line.text.split(whereSeparator: \.isWhitespace).map(String.init)
+        let cut = kept.dropFirst().reduce(kept[0].box) { $0.union($1.box) }
+        guard placed(cut).right - placed(cut).left >= (placed(box).right - placed(box).left) * spillShare else { return nil }
+        return TextLine(tokens[keep...].joined(separator: " "), box: cut, confidence: line.confidence, words: kept)
+    }
+
+    /// Bilgi satırı (#1717, GTA 6 haritasında portreli görev kartı: "ⓘ Safe code: 1680"): başında simge kırıntısı olabilen
+    /// (yazı tanıma ⓘ'yi "i", "®", "(i)" okuyor ya da hiç okumuyor) kısa "Etiket: değer" satırı. Açıklamayı açmaz, alt
+    /// başlıktır: açıklamaya katılıp başlıkla birlikte tek örtüde çiziliyordu. Etiket bir üç sözcük, satır en çok
+    /// `detailWords` sözcük.
+    static func isInfoLine(_ text: String) -> Bool {
+        var parts = IconText.plain(text).split(whereSeparator: \.isWhitespace).map(String.init)
+        if let first = parts.first, parts.count > 1, infoIcons.contains(first) || !first.contains(where: \.isLetter) {
+            parts.removeFirst()
+        }
+        let joined = parts.joined(separator: " ")
+        guard parts.count <= detailWords, let colon = joined.firstIndex(of: ":") else { return false }
+        let label = joined[..<colon].split(separator: " "), value = joined[joined.index(after: colon)...]
+        return (1...3).contains(label.count) && label.allSatisfy { $0.allSatisfy(\.isLetter) }
+            && value.contains { $0.isLetter || $0.isNumber }
+    }
+
+    /// Bilgi simgesinin (ⓘ) okunuşları.
+    static let infoIcons: Set<String> = ["i", "I", "(i)", "ⓘ", "®", "©", "@", "0", "O", "o"]
+
+    /// Başlık: en az üç harf, harflerinin çoğu büyük, en çok `titleWords` sözcük, nokta ile bitmez; noktalı kısaltmayla
+    /// biten işletme adı ("HIT DONOVAN BANKS & CO.", #1717) başlıktır.
     static func isTitle(_ text: String) -> Bool {
         let plain = IconText.plain(text).trimmingCharacters(in: .whitespaces)
         return plain.filter(\.isLetter).count >= 3 && TextStyleSampler.isUpper(plain) && (1...titleWords).contains(words(plain))
-            && !plain.hasSuffix(".")
+            && (!plain.hasSuffix(".") || plain.split(separator: " ").last.map { titleAbbreviations.contains(String($0).uppercased()) } == true)
     }
+
+    /// Başlığın sonundaki noktalı kısaltmalar (işletme adı).
+    static let titleAbbreviations: Set<String> = ["CO.", "INC.", "LTD.", "CORP.", "BROS.", "JR.", "SR."]
 
     /// Cümle satırı: en az üç sözcük, harflerinin en az %40'ı küçük ve ilkinden sonra küçük harfle başlayan bir sözcüğü
     /// var (her sözcüğü büyük harfle başlayan "Lucia · Story Mission" alt başlıktır).
@@ -168,6 +312,9 @@ enum MissionCard {
 
     /// Açıklamanın sonuna katılan kısa satır en çok bu kadar sözcük (`shortTail`).
     static let tailWords = 2
+
+    /// Tek kutuda okunan birkaç satırlık açıklama devamı en çok satır yüksekliğinin bu katı boydadır (`multiRow`).
+    static let multiRows = 4.5
 
     /// Satır fiyatla başlıyor ("$150 - Collectibles to sell", "150$").
     static func startsWithPrice(_ text: String) -> Bool {
@@ -203,6 +350,55 @@ enum MissionCard {
                                           "AUTOS", "TATTOO", "BARBER", "CAFE", "RESTAURANT", "NIGHTCLUB", "THEATER",
                                           "THEATRE", "ARCADE", "AMMU-NATION", "SPRAY", "BOWLING", "LIQUOR", "PHARMACY"]
 
+    /// `trace`: en çok bu kadar satır ve blok yazılır; satırın metni en çok `traceText` karakter.
+    static let traceRows = 10, traceText = 20
+
+    /// Kutunun tanı biçimi (oranla "x,y g×y", üç basamak; kart izi ve "kapalı tür" ret satırı).
+    static func boxText(_ b: TextBox) -> String {
+        func n(_ value: Double) -> String { String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), value) }
+        return "\(n(b.left)),\(n(b.top)) \(n(b.right - b.left))×\(n(b.bottom - b.top))"
+    }
+
+    /// Harita kartının tanı satırı (#1717, Windows beta.123, Xbox): kart satırlarının karedeki kutuları (oranla x,y g×y),
+    /// her satırın kartta ne olduğu (B başlık, A alt başlık, G açıklama, Y ayrıntı, - kart dışı), kartın tanınıp
+    /// tanınmadığı ve çizilen blokların kutuları. Günlükte yalnız çizilen kutuların boyu vardı; açıklamanın örtüsü kartın
+    /// solundan haritaya taşıyor, portreli başlık açıklamanın üstüne biniyordu, satırların yeri bilinmediği için neden
+    /// bulunamıyordu. Kart bulunmadığında da başlık ve cümle satırı birlikteyse (kart adayı) yazılır; öbür okumalarda nil.
+    /// Satır metninin yalnız ilk `traceText` karakteri. Kutular `place` verilirse önce kareye taşınır. Windows
+    /// (MissionCard.Trace) ve Android (MissionCard.trace) aynı biçim.
+    static func trace(_ lines: [TextLine], cards: [Card], groups: [ScreenTranslation.Group], place: TextBox? = nil) -> String? {
+        guard !lines.isEmpty, lines.allSatisfy({ $0.box != nil }) else { return nil }
+        if cards.isEmpty && !(lines.contains { isTitle($0.text) } && lines.contains { isSentence($0.text) }) { return nil }
+        func placed(_ box: TextBox) -> TextBox { place.map(box.placed) ?? box }
+        func box(_ b: TextBox) -> String { boxText(b) }
+        func short(_ text: String) -> String {
+            let plain = IconText.plain(text).replacingOccurrences(of: "\"", with: "'").trimmingCharacters(in: .whitespaces)
+            guard plain.count > traceText else { return plain }
+            var cut = String(plain.prefix(traceText))
+            while cut.last == " " { cut.removeLast() }
+            return cut
+        }
+        let lines = cards.reduce(lines) { $1.applied(to: $0) }
+        var roles = Array(repeating: "-", count: lines.count)
+        for card in cards {
+            for i in card.title { roles[i] = "B" }
+            for i in card.subtitles { roles[i] = "A" }
+            for i in card.body { roles[i] = "G" }
+            for i in card.details { roles[i] = "Y" }
+        }
+        let order = lines.indices.sorted { lines[$0].box!.top < lines[$1].box!.top }
+        let head = cards.first.map { lines[$0.title[0]].text }
+            ?? order.map { lines[$0].text }.first(where: isTitle) ?? lines[order[0]].text
+        let state = cards.isEmpty ? "kart tanınmadı"
+            : "kart tanındı ×\(cards.count)\(cards.contains { $0.place } ? " (konum kartı)" : "")"
+        let rows = order.prefix(traceRows).map { "\(roles[$0]) \"\(short(lines[$0].text))\" \(box(placed(lines[$0].box!)))" }
+            .joined(separator: " | ")
+        let more = order.count > traceRows ? " | +\(order.count - traceRows)" : ""
+        let blocks = groups.isEmpty ? "" : ": " + groups.prefix(traceRows).map { box(placed($0.box)) }.joined(separator: " | ")
+            + (groups.count > traceRows ? " | +\(groups.count - traceRows)" : "")
+        return "kart izi \"\(short(head))\": \(state); satırlar \(lines.count): \(rows)\(more); bloklar \(groups.count)\(blocks)"
+    }
+
     /// Kartın kutusu yardım kutularının durduğu sol üst köşede mi (oradaki başlıklı kutu bir ipucudur, görev kartı değil).
     static func inHelpCorner(_ box: TextBox) -> Bool { box.left < 0.25 && box.top < 0.3 }
 
@@ -223,6 +419,7 @@ enum MissionCard {
 
     /// Kartın çeviri grupları: başlık (sarılmışsa tek parça), alt başlıklar ve ayrıntılar tek tek, açıklama paragraflarıyla.
     static func groups(_ card: Card, _ lines: [TextLine]) -> [ScreenTranslation.Group] {
+        let lines = card.applied(to: lines)
         func group(_ indices: [Int], joined: Bool) -> ScreenTranslation.Group {
             let own = indices.map { lines[$0] }
             let boxes = own.map(\.box!)

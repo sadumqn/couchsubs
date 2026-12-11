@@ -181,6 +181,26 @@ public static class TranslationEngines
         };
     }
 
+    /// <summary>
+    /// Kaydedilen yapay zekâ anahtarının denemesi hatayla bittiyse anahtarın altındaki not: anahtar yine kaydedilir (kota
+    /// geçici olabilir) ama kullanıcı sorunu çeviri başlamadan görür (X @rithimfall: yeni Gemini anahtarı 429 aldı). Kota:
+    /// Gemini'de proje/ücretsiz kullanım, diğerlerinde bakiye; model reddi: diğer model; dakikalık sınır: meşgul. Diğer
+    /// durumlarda null. Mac/iPhone: OnlineIssueText.keySavedNote, Android: keySavedNote ile aynı.
+    /// </summary>
+    public static string? KeySavedNote(this OnlineKeyState state, TranslationEngine engine, Localizer text)
+    {
+        if (engine is TranslationEngine.Local or TranslationEngine.DeepL or TranslationEngine.Free) return null;
+        return state switch
+        {
+            OnlineKeyState.QuotaExceeded when engine == TranslationEngine.Gemini =>
+                text["Google returned a quota error for this key. The daily free limit may be used up, or free use may not be enabled for this project; check the key's project in Google AI Studio."],
+            OnlineKeyState.QuotaExceeded => text["The account has no credit left or has reached its limit."],
+            OnlineKeyState.ModelRejected => text["The selected model can't be used with this key; try the other model."],
+            OnlineKeyState.Busy => text["The service is busy right now; it will be tried again shortly."],
+            _ => null,
+        };
+    }
+
     /// <summary>Yerel model sunucusunun (Ollama, LM Studio) hatası; sunucunun türüne göre ne yapılacağı söylenir (Mac ile aynı).</summary>
     public static string DescribeLocal(this OnlineKeyState state, LocalAiServer? server, Localizer text)
     {
@@ -957,6 +977,12 @@ public interface IAppServices
     /// TV ağda yeniden aranır; adresi değişmiş TV'de "geliştirici modu kapalı" ya da "Key Server kapalı" denmez.
     /// </summary>
     Task<bool> TvRespondsAsync(string host, TvBrand brand) => Task.FromResult(true);
+    /// <summary>
+    /// Kayıtlı Android TV'nin adresi dışından TV uygulaması bağlandı: aynı Android TV yeni adrese mi geçmiş
+    /// (<see cref="AndroidTvFollow.FindAsync(LgTv, string)"/>; kayıtlı adreste ADB kapalı, bağlanan adres Android TV). Taşınacak
+    /// kayıt ve nasıl tanındığı; değilse null (#1757).
+    /// </summary>
+    Task<(LgTv Tv, TvMatch How)?> FindMovedAndroidTvAsync(LgTv saved, string reporter) => Task.FromResult<(LgTv Tv, TvMatch How)?>(null);
     Task<string> FetchDevKeyAsync(string host, string passphrase);
     /// <summary>TV'deki sürüm; TV'de CouchSubs'ın kimliğiyle başka bir uygulama varsa DevModeError.ForeignApp fırlatır.</summary>
     Task<string?> InstalledTvAppVersionAsync(string host, string devKey);

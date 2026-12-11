@@ -19,6 +19,46 @@ public class PhoneSteadyTests
         ["Ok"] = "Tamam",
     };
 
+    /// <summary>
+    /// #1385 (CS-3XU7G3): aynı haber makalesi bir okumada kartlar, sonrakinde tek dev balon sayılıyordu; kartlı sayfanın
+    /// tek balon okunuşu DegradedTurns okuma sürmeden düzeni değiştirmez, başka sayfaya geçiş KindTurns ile (Mac ve Android ile aynı).
+    /// </summary>
+    [Fact]
+    public void ArticleReadAsOneBubbleNeedsTheDegradedTurnsToReplaceItsCards()
+    {
+        const string shown = "Police are being accused of slow walking the case The robberies were carried out by a masked duo";
+        Assert.Equal(PhoneSteady.PageKind.Cards, PhoneSteady.KindOf([ScreenPhoneCard.Role.Card, ScreenPhoneCard.Role.Card]));
+        Assert.Equal(PhoneSteady.PageKind.Other, PhoneSteady.KindOf([ScreenPhoneCard.Role.Message]));
+        Assert.Equal(PhoneSteady.PageKind.List, PhoneSteady.KindOf([ScreenPhoneCard.Role.Contact, ScreenPhoneCard.Role.Preview]));
+        Assert.True(PhoneSteady.SamePage(shown, "Police are being accused of slow walking the case robberies"));
+        Assert.False(PhoneSteady.SamePage(shown, "Hey are you coming to the party tonight or not"));
+        Assert.Equal(PhoneSteady.DegradedTurns, PhoneSteady.TurnsToChange(PhoneSteady.PageKind.Cards, PhoneSteady.PageKind.Other,
+            shown, "Police are being accused of slow walking the case"));
+        Assert.Equal(1, PhoneSteady.TurnsToChange(PhoneSteady.PageKind.Cards, PhoneSteady.PageKind.Other,
+            shown, "Hey are you coming to the party tonight"));
+        Assert.Equal(1, PhoneSteady.TurnsToChange(PhoneSteady.PageKind.Other, PhoneSteady.PageKind.Cards, shown, shown));
+        Assert.Equal(PhoneSteady.KindTurns, PhoneSteady.TurnsToChange(PhoneSteady.PageKind.List, PhoneSteady.PageKind.Other, shown, shown));
+        Assert.Equal(PhoneSteady.DegradedTurns, PhoneSteady.TurnsToChange(PhoneSteady.PageKind.List, PhoneSteady.PageKind.Cards, shown, ""));
+    }
+
+    /// <summary>
+    /// CS-J2BUG2 (Android beta.126): kısmi gönderiden sonra okuma tek ana ekran bileşeni verdi, sohbet paneli hemen silindi.
+    /// Tek bileşen okuması gösterilen tam düzeni LoneWidgetTurns okuma sürmeden değiştirmez (Mac/iPhone ve Android aynı).
+    /// </summary>
+    [Fact]
+    public void LoneWidgetReadDoesNotReplaceTheShownLayoutAtOnce()
+    {
+        Assert.True(PhoneSteady.LoneWidget([ScreenPhoneCard.Role.Widget],
+            [ScreenPhoneCard.Role.Incoming, ScreenPhoneCard.Role.Message, ScreenPhoneCard.Role.Outgoing]));
+        Assert.True(PhoneSteady.LoneWidget([ScreenPhoneCard.Role.Widget], [ScreenPhoneCard.Role.Contact, ScreenPhoneCard.Role.Preview]));
+        Assert.False(PhoneSteady.LoneWidget([ScreenPhoneCard.Role.Widget], [ScreenPhoneCard.Role.Widget]));
+        Assert.False(PhoneSteady.LoneWidget([ScreenPhoneCard.Role.Widget], [ScreenPhoneCard.Role.Message]));
+        Assert.False(PhoneSteady.LoneWidget([ScreenPhoneCard.Role.Widget, ScreenPhoneCard.Role.Home],
+            [ScreenPhoneCard.Role.Incoming, ScreenPhoneCard.Role.Message]));
+        Assert.False(PhoneSteady.LoneWidget([ScreenPhoneCard.Role.Message], [ScreenPhoneCard.Role.Incoming, ScreenPhoneCard.Role.Message]));
+        Assert.Equal(3, PhoneSteady.LoneWidgetTurns);
+    }
+
     [Fact]
     public void SameMessageReadSlightlyDifferentlyKeepsItsTranslation()
     {

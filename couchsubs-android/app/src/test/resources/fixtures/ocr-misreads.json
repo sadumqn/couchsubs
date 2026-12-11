@@ -1,5 +1,5 @@
 {
-  "about": "Yazı tanımanın altyazıda yaptığı iki okuma hatası (GTA 6 kayıtlarından): Latin satırda tek tük Kiril/Yunan harf (\"Cop: С'mon…\", С = Kiril; paket anahtarı tutmuyor, satır motora gidiyordu) ve altyazı değişirken iki kez okunan konuşan adı (\"Dunk: You Dunk: You gotta…\"; TV'de \"Dunk: You Dunk: Uyuklarsam…\" görünüyordu). Mac/iPhone OcrMisreadTests.swift, Windows OcrMisreadTests.cs ve Android OcrMisreadTest.kt bu dosyayı okur. latin: LatinLookalikes.fold (harflerin çoğu Latinse görünüşü aynı Kiril/Yunan harfler Latin karşılığına çevrilir; Rusça/Yunanca altyazıya dokunulmaz); repeatedName: SpeakerPrefix.collapsingRepeatedName; pipeline: altyazı hattına okunan satır ve çevirmene giden cümle. letters: OcrLetters.repair (#1576 beta.121 GTA 6 ve Mortal Shell II: cümle sonundaki ünlemin kesme okunuşu \"!\" olur, söyleyiş kesmesi ve açılmış alıntı kalır; sözcük başındaki \"VV\" \"W\"; büyük harfli yazıda \"-r HE\" \"THE\"; satır başında bölünmüş \"Y o\"/\"Y up\" birleşir).",
+  "about": "Yazı tanımanın altyazıda yaptığı iki okuma hatası (GTA 6 kayıtlarından): Latin satırda tek tük Kiril/Yunan harf (\"Cop: С'mon…\", С = Kiril; paket anahtarı tutmuyor, satır motora gidiyordu) ve altyazı değişirken iki kez okunan konuşan adı (\"Dunk: You Dunk: You gotta…\"; TV'de \"Dunk: You Dunk: Uyuklarsam…\" görünüyordu). Mac/iPhone OcrMisreadTests.swift, Windows OcrMisreadTests.cs ve Android OcrMisreadTest.kt bu dosyayı okur. latin: LatinLookalikes.fold (harflerin çoğu Latinse görünüşü aynı Kiril/Yunan harfler Latin karşılığına çevrilir; Rusça/Yunanca altyazıya dokunulmaz); repeatedName: SpeakerPrefix.collapsingRepeatedName; pipeline: altyazı hattına okunan satır ve çevirmene giden cümle. letters: OcrLetters.repair (#1576 beta.121 GTA 6 ve Mortal Shell II: cümle sonundaki ünlemin kesme okunuşu \"!\" olur, söyleyiş kesmesi ve açılmış alıntı kalır; sözcük başındaki \"VV\" \"W\"; büyük harfli yazıda \"-r HE\" \"THE\"; satır başında bölünmüş \"Y o\"/\"Y up\" birleşir). letters ayrıca ince yazı tipinde harf karışmasını (rn→m, ri→n, cl→d, li→h; GTA 5, CS-5EVH2Y) sınar: OcrLetters.repairWords; variants: aynı yerde art arda okunan satırlar, hat yalnız requested satırlarını çevirmene gönderir (az önce çevrilen satırın bozuk okunuşu yeniden çevrilmez; Rereads.isMisreadVariant).",
   "latin": [
     { "in": "Cop: С'mon, move it!", "out": "Cop: C'mon, move it!" },
     { "in": "Lucia: Gоt it.", "out": "Lucia: Got it." },
@@ -28,10 +28,24 @@
     { "read": "Cop: С'mon, move it!", "requested": "C'mon, move it!" },
     { "read": "You Fucking tree hugger'", "requested": "You Fucking tree hugger!" },
     { "read": "SHE FEARED ALL HER OVA VVERE GONE.", "requested": "SHE FEARED ALL HER OVA WERE GONE." },
-    { "read": "UNTIL -r HE UNDERMETHER ARRIVED.", "requested": "UNTIL THE UNDERMETHER ARRIVED." }
+    { "read": "UNTIL -r HE UNDERMETHER ARRIVED.", "requested": "UNTIL THE UNDERMETHER ARRIVED." },
+    { "read": "5 Estus Flask..I would hate to harm you af ter death...So, go now..", "requested": "...I would hate to harm you af ter death...So, go now..." },
+    { "read": "..Now I must bid farewell..", "requested": "...Now I must bid farewell..." }
   ],
   "letters": [
+    { "in": "Freddie: Y o... listen up.", "out": "Freddie: Yo... listen up." },
+    { "in": "Lucia: Y is the letter.", "out": "Lucia: Y is the letter." },
+    { "in": "..Now I must bid farewell..", "out": "...Now I must bid farewell..." },
+    { "in": "...So, go now...", "out": "...So, go now..." },
+    { "in": "Wait.... what?", "out": "Wait.... what?" },
+    { "in": "Hey…", "out": "Hey…" },
     { "in": "Rest at site ot grace", "out": "Rest at site of grace" },
+    { "in": "Jason; Here go.", "out": "Jason: Here go." },
+    { "in": "Tyrone; Y'all solid, you know that?", "out": "Tyrone: Y'all solid, you know that?" },
+    { "in": "Okay; let's go.", "out": "Okay; let's go." },
+    { "in": "We wait; they move.", "out": "We wait; they move." },
+    { "in": "Hey,.. you got a smoke?", "out": "Hey... you got a smoke?" },
+    { "in": "Shit.-. who the fuck are you?", "out": "Shit... who the fuck are you?" },
     { "in": "One ot the best.", "out": "One of the best." },
     { "in": "Elliot ot Ot is here", "out": "Elliot ot Ot is here" },
     { "in": "Shayna: Fuck you'", "out": "Shayna: Fuck you!" },
@@ -69,6 +83,52 @@
     { "in": "I M HERE, WHO S THERE?", "out": "I'M HERE, WHO'S THERE?" },
     { "in": "THE S CLASS AND PLAN B", "out": "THE S CLASS AND PLAN B" },
     { "in": "You re late.", "out": "You re late." },
-    { "in": "Şimdi gidiyoruz.", "out": "Şimdi gidiyoruz." }
-  ]
+    { "in": "Şimdi gidiyoruz.", "out": "Şimdi gidiyoruz." },
+    { "in": "He's dead to rie, alright?", "out": "He's dead to me, alright?" },
+    { "in": "At's awaste of tirne, All the way to Nor", "out": "At's awaste of time, All the way to Nor" },
+    { "in": "Corme on, Come on. Let's yo.", "out": "Come on, Come on. Let's yo." },
+    { "in": "This is rriy mission, dog Wsre goirng.", "out": "This is my mission, dog Wsre going." },
+    { "in": "This is riy rissiori, clog. We're going.", "out": "This is my mission, dog. We're going." },
+    { "in": "We rg wornen, hear our shout.", "out": "We rg women, hear our shout." },
+    { "in": "Hlel's deacl to ne, alrigh?", "out": "Hlel's dead to ne, alrigh?" },
+    { "in": "Pass the corn, I'll burn it.", "out": "Pass the corn, I'll burn it." },
+    { "in": "Clear the area. Don't lie to me.", "out": "Clear the area. Don't lie to me." },
+    { "in": "Clay and Maria started a riot.", "out": "Clay and Maria started a riot." },
+    { "in": "THIS IS RRIY MISSION", "out": "THIS IS RRIY MISSION" },
+    { "in": "Pm going home.", "out": "I'm going home." },
+    { "in": "César: Pm not going back.", "out": "César: I'm not going back." },
+    { "in": "Okay. Pm done.", "out": "Okay. I'm done." },
+    { "in": "See you at 5 Pm tomorrow.", "out": "See you at 5 Pm tomorrow." },
+    { "in": "I-ley, wait up!", "out": "Hey, wait up!" },
+    { "in": "Lucia: I-ley.", "out": "Lucia: Hey." }
+  ],
+  "variants": [
+    { "reads": ["He's dead to rie, alright?", "Hlel's deacl to ne, alrigh?"], "requested": ["He's dead to me, alright?"] },
+    { "reads": ["Corme on, Come on. Let's yo.", "Conmion. Corns on Lers gjo."], "requested": ["Come on, Come on. Let's yo."] },
+    { "reads": ["Come on, let's go.", "We need to get out of here."], "requested": ["Come on, let's go.", "We need to get out of here."] }
+  ],
+  "accents": {
+    "about": "#1735 g1033 (Windows beta.125, GTA 6): adlardaki aksanlı harf (César, Andrés, José) OCR izi sayılıp temiz satır 800 ms bekletiliyordu. clean: bozuk okuma sayılmaz (Rereads.looksMisread / SubtitlePipeline.LooksMisread yanlış) ve bekletilip atılmaz; damaged: gerçek OCR çöpü, bozuk sayılır.",
+    "clean": [
+      "César: Okay.",
+      "César: What?",
+      "Andrés: Listen man, I don't wanna play that card,",
+      "But César, like, dealt with that.",
+      "José's gonna be there.",
+      "Tell Andrés I said hi."
+    ],
+    "damaged": ["Yasmåfii?", "I(öä", "(bö td", "Gét dovvn!", "Dre'Quan: Alight, a)ght,"]
+  },
+  "foreign": {
+    "about": "#1735 g1118 (Windows beta.126, GTA 6): okunur İspanyolca karışık ya da kısa ünlemli replik bozuk okuma sayılıp bekletiliyor, yerine yeni satır gelince çevrilmeden atılıyordu. clean: küçük harfli sözcükteki aksan iz değil, bozuk okuma sayılmaz. kept: bozuk sayılabilir (Windows yazım denetimi ya da işaretli harf) ama atılmaz (Rereads.discards / SubtitlePipeline.Discards yanlış). dropped: gerçek çöp atılır.",
+    "clean": ["Okay, okay, one second, mi amor, espérate.", "No, mamá, sí."],
+    "kept": ["Okay, okay, one second, mi amor, espérate.", "Cabrön! What's your deal?", "Chase: Gimme a boop!", "Apex: Furrité!"],
+    "dropped": ["Yasmåfii?", "Gét dovvn!", "Dre'Quan: Alight, a)ght,", "Gb tb f.he.", "IYie«t."]
+  },
+  "missionReplies": {
+    "about": "#1735 g1118 (Windows beta.126, GTA 6): konuşmanın altına gelen kısa, cümle sonu imli yanıt görev yazısı sanılıp (StickyRows eklenen satır kuralı) okumadan çıkarılıyor, 3 sn dolmadan kalkınca hiç çevrilmiyordu. Her durumda dialogue 0. ms'de okunur, 1500. ms'de altına reply gelir: reply altyazıda kalmalı. objective (noktasız görev) yine çıkarılır.",
+    "dialogue": "Now look, if I was to knock yo' ass out, I'm gonna be wrong, right?",
+    "replies": ["My ass?", "Here.", "Hey, what the fuck?", "Dispatch, I'm on scene!"],
+    "objective": "Follow John"
+  }
 }

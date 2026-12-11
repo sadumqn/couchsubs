@@ -60,6 +60,7 @@ public enum SubtitleCorners
 /// <param name="NameOnly">Konuşan rengi yalnız adı boyar (yeni arayüz). TV'ye <c>nameOnly</c>.</param>
 /// <param name="HdmiInput">Kurulumda seçilen TV girişi (1–4); yoksa null. TV'ye <c>hdmiInput</c>.</param>
 /// <param name="Corners">Kutunun köşeleri. TV'ye <c>corners</c> ("round"/"square"); eski TV uygulamaları tanımaz, yuvarlak çizer.</param>
+/// <param name="OverlayZoom">Katmanda TV resmi büyütüyor mu (Ayarlar › TV görüntüyü büyütüyor mu). TV'ye <c>overlayZoom</c>.</param>
 public sealed record SubtitleStyle(
     int FontSize = 46,
     int BottomPercent = 7,
@@ -77,7 +78,8 @@ public sealed record SubtitleStyle(
     IReadOnlyDictionary<string, string>? CharacterColors = null,
     bool NameOnly = false,
     int? HdmiInput = null,
-    SubtitleCorners Corners = SubtitleCorners.Round)
+    SubtitleCorners Corners = SubtitleCorners.Round,
+    TvOverlayZoom OverlayZoom = TvOverlayZoom.Auto)
 {
     public const string DefaultBackgroundColor = "#101014";
 
@@ -93,6 +95,22 @@ public sealed record SubtitleStyle(
 
     /// <summary>Zeminin rengi ("#RRGGBB"); bozuk kayıtta varsayılan.</summary>
     public string BackgroundRgb => Hex(BackgroundColor) ?? DefaultBackgroundColor;
+}
+
+/// <summary>
+/// Android TV katmanında TV'nin HDMI resmini büyütüp büyütmediği (Mac/iPhone TVOverlayZoom, Android TvOverlayZoom ile
+/// aynı). Çoğu TV resmi %5'e kadar büyütür (#473), bazısı büyütmez. Bilinmezken örtü satırın iki olası yerini birlikte
+/// kapatır, en küçük puntoda İngilizce satırın ~2,5 katı boyda kalıyordu. Kullanıcı "TV'de test et" ile görüp seçer.
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter<TvOverlayZoom>))]
+public enum TvOverlayZoom
+{
+    /// <summary>Bilinmiyor: iki yer birlikte örtülür (eski TV uygulaması alanı tanımaz, böyle davranır).</summary>
+    [JsonStringEnumMemberName("auto")] Auto,
+    /// <summary>TV resmi büyütmüyor: örtü karedeki yerde.</summary>
+    [JsonStringEnumMemberName("none")] None,
+    /// <summary>TV resmi büyütüyor: örtü büyütülmüş yerde.</summary>
+    [JsonStringEnumMemberName("zoomed")] Zoomed,
 }
 
 /// <summary>Altyazı Görünümü › Karakter Adı (Mac NameColorMode ile aynı değerler).</summary>
@@ -144,6 +162,12 @@ public interface ISubtitleSender
 
     /// <summary>Ekrandaki görev satırının karedeki yeri (yoksa null): altyazı kutusu onu örtmez, üstüne kayar (<see cref="MissionLine.Clearance"/>).</summary>
     void SendObjective(TextBox? box) { }
+
+    /// <summary>
+    /// Çevirisi beklenen yeni satırın karedeki yeri: TV "Üstünü örtsün" örtüsünü çeviri gelmeden yeni İngilizce satıra büyütür
+    /// (<see cref="SubtitleServer.SendSubtitleBox"/>).
+    /// </summary>
+    void SendSubtitleBox(TextBox box) { }
 }
 
 /// <summary>
@@ -344,6 +368,12 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
     /// </summary>
     public event Action<SubtitleEvent>? EventSent;
 
+    /// <summary>
+    /// "Ekranı çevir"in bütün çevirileri özgün yazı ekrandan kalktığı için kalktı (<see cref="ScreenPresence"/>; çağıranın
+    /// iş parçacığında). Uygulama ekran çevirisini bitmiş sayar (Mac: SubtitleServer.onScreenGone, Android aynı).
+    /// </summary>
+    public event Action? ScreenGone;
+
     /// <summary>false ise altyazı olayları TV'lere gitmez (altyazı yalnız bilgisayar ekranında); OBS katmanı almaya devam eder.</summary>
     public bool SendsToTv { get; set; } = true;
 
@@ -362,6 +392,9 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
     {
         get { lock (gate) return TvCount(); }
     }
+
+    /// <summary>TV uygulaması bağlı ya da eşleştirme onayını bekliyor (bir TV eşleştirme istedi, onay ya da süre dolması bekleniyor). Samsung bekçisi buna bakar: eşleşme sürerken uygulama kapatılıp açılmasın (#1709). Mac, iPhone ve Android ile aynı.</summary>
+    public bool TvConnectedOrPairing => ConnectedClients > 0 || Pairing.Pending is not null;
 
     private int TvCount() => clients.Count(c => !c.Viewer);
 
@@ -445,11 +478,56 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         return memory.ToArray();
     }
 
-    /// <summary>Sunucuyu başlatır ve dinlenen portu döner (<c>port: 0</c> ise rastgele seçilen port).</summary>
+    /// <summary>TV uygulamasının ağda aradığı port.</summary>
+    public const int DefaultPort = 8787;
+
+    /// <summary>
+    /// 8787 başka bir uygulamadaysa sırayla denenen yedek portlar (#1709). TV uygulaması (0.9.140) adres verilmeden ararken
+    /// bunları da sorar; eskiden sunucu rastgele bir porta düşüyor, TV onu hiç bulamıyordu. Mac/iPhone
+    /// (AppIdentity.serverFallbackPorts), Android ve TV uygulamasındaki listeyle aynı.
+    /// </summary>
+    public static readonly IReadOnlyList<int> FallbackPorts = [8790, 8791];
+
+    /// <summary>İstenen port doluysa denenecek portlar; testler kendi listesini verir.</summary>
+    public IReadOnlyList<int>? FallbackPortsOverride { get; init; }
+
+    /// <summary>
+    /// İstenen port başka bir uygulamada olduğu için yedek porta geçildiyse istenen port; ana ekran uyarısı ve günlük için
+    /// (#1709).
+    /// </summary>
+    public int? BusyPort { get; private set; }
+
+    /// <summary>Her oturumda günlüğe yazılan port satırı (#1709; Mac/iPhone ve Android'deki satırla aynı).</summary>
+    public static string PortLogLine(int listening, int? busy) => busy is { } taken
+        ? $"Altyazı sunucusu {listening} portunda dinliyor; {taken} başka bir uygulamada (TV adres verilmeden bulamayabilir)"
+        : $"Altyazı sunucusu {listening} portunda dinliyor";
+
+    /// <summary>
+    /// Sunucuyu başlatır ve dinlenen portu döner (<c>port: 0</c> ise rastgele seçilen port). İstenen port başka bir
+    /// uygulamadaysa yedek portlar (8787 için <see cref="FallbackPorts"/>) sırayla denenir; hepsi doluysa
+    /// <see cref="SocketException"/> (çağıran rastgele porta geçer).
+    /// </summary>
     public Task<int> StartAsync()
     {
-        var listener = new TcpListener(IPAddress.Any, port);
-        listener.Start();
+        var fallbacks = FallbackPortsOverride ?? (port == DefaultPort ? FallbackPorts : []);
+        TcpListener? listener = null;
+        SocketException? busy = null;
+        foreach (var candidate in new[] { port }.Concat(fallbacks))
+        {
+            var attempt = new TcpListener(IPAddress.Any, candidate);
+            try
+            {
+                attempt.Start();
+                listener = attempt;
+                break;
+            }
+            catch (SocketException error) when (error.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied)
+            {
+                busy = error;
+            }
+        }
+        BusyPort = listener is not null && busy is null ? null : port;
+        if (listener is null) throw busy!;
         this.listener = listener;
         _ = AcceptLoop(listener);
         var every = pingInterval ?? TimeSpan.FromSeconds(15);
@@ -540,6 +618,22 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         if (box is { } b) json["box"] = BoxJson(b);
         Broadcast(Frame("objective", json), subtitle: true);
     }
+
+    /// <summary>
+    /// Çevirisi beklenen yeni altyazı satırının karedeki yeri (SubtitlePipeline.AnnounceBox). TV "Üstünü örtsün"de gösterdiği
+    /// Türkçenin örtüsünü hemen bu satıra büyütür; çeviri gelince her zamanki gibi yerleşir. Eski TV uygulaması olayı yok sayar.
+    /// Mac/iPhone ve Android aynı olayı gönderir.
+    /// </summary>
+    public void SendSubtitleBox(TextBox box) =>
+        Broadcast(Frame("subtitle-box", new SortedDictionary<string, object> { ["box"] = BoxJson(box) }), subtitle: true);
+
+    /// <summary>
+    /// "TV'de test et" (Ayarlar › TV görüntüyü büyütüyor mu): TV örtüyü <paramref name="durationMs"/> boyunca saydam yapar,
+    /// İngilizce satırın iki olası yerini çerçeveler (kırmızı: büyütme yok, yeşil: %5 büyütülmüş). Eski TV yok sayar.
+    /// Mac/iPhone ve Android aynı.
+    /// </summary>
+    public void SendZoomTest(int durationMs = 60000) =>
+        Broadcast(Frame("zoom-test", new SortedDictionary<string, object> { ["duration"] = durationMs }));
 
     public void Clear()
     {
@@ -711,7 +805,7 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
     /// <summary>Ekrandaki çeviriler ve özgün yazılarının takibi (<see cref="ScreenPresence"/>).</summary>
     private readonly ScreenPresence presence = new();
     /// <summary><see cref="ScreenPresence"/>'ın kaldırma ve geri getirme kararları altyazı günlüğüne (<see cref="DropLog"/>; sınırlı, tekrarsız).</summary>
-    private readonly DropLog presenceDrops = new();
+    internal DropLog PresenceDrops { get; set; } = new();
     private (IReadOnlyList<ScreenTranslation.Item> Items, long Until)? screenShown;
     /// <summary>
     /// Her <see cref="SendScreen"/> ve <see cref="ClearScreen"/> bir üst numara verir. <c>Observe</c> değişikliği kilidin
@@ -728,17 +822,21 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
     /// <summary>
     /// Her karede çağrılır: çevirisi gösterilen yazılar hâlâ yerinde mi (<see cref="ScreenPresence"/>). Özgün yazısı kalkan öğe
     /// TV'den ve masaüstünden aynı karede kalkar; geri gelirse yeniden gösterilir (Mac: SubtitleServer.observe).
+    /// <paramref name="capturedAt"/>: karenin zamanı (<see cref="Environment.TickCount64"/>; yoksa şimdi):
+    /// <see cref="ScreenPresence"/> bekleme sürelerini kare sayısıyla değil bununla ölçer (CS-5NXRMB).
     /// </summary>
-    public void Observe(Frame frame) => Observe(box => ScreenPresence.Patch(frame, box));
+    public void Observe(Frame frame, long? capturedAt = null) => Observe(box => ScreenPresence.Patch(frame, box), capturedAt);
 
-    internal void Observe(Func<TextBox, IReadOnlyList<int>?> patch)
+    internal void Observe(Func<TextBox, IReadOnlyList<int>?> patch, long? time = null)
     {
         var now = Environment.TickCount64;
+        var frameTime = time ?? now;
         List<ScreenTranslation.Item>? screenChange = null;
         var regionChanges = new List<(string Id, RegionSent Sent, List<ScreenTranslation.Item> Kept)>();
         long until;
-        var flips = new List<(string Source, bool Visible)>();
+        var flips = new List<(string Source, bool Visible, string Why)>();
         long epoch;
+        var screenGone = false;
         lock (screenStyle)
         {
             epoch = screenEpoch;
@@ -747,13 +845,24 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
             var regions = regionShown.ToList();
             var all = screen.Concat(regions.SelectMany(r => r.Value.Blocks)).ToList();
             if (!all.Any(ScreenPresence.Tracks) && screenVisible.Count == 0 && regionVisible.Count == 0) return;
-            var visible = presence.Visible(all, patch);
+            var visible = presence.Visible(all, patch, frameTime, oneShot: screen.Count);
+            var reasons = presence.Reasons;
+            string Why(int index) => reasons.TryGetValue(index, out var why) ? why : "";
             var flags = visible.Take(screen.Count).ToList();
             var before = screenVisible.Count == 0 ? [.. screen.Select(_ => true)] : screenVisible;
             if (screen.Count > 0 && !flags.SequenceEqual(before)) screenChange = [.. screen.Where((_, i) => flags[i])];
-            // Kaldırma ya da geri getirme kararı günlüğe (DropLog): periyodik kopmalarda hangi yazının izinin kaçtığı görünsün.
-            for (var i = 0; i < screen.Count && i < before.Count; i++) if (before[i] != flags[i]) flips.Add((screen[i].Source, flags[i]));
-            screenVisible = screen.Count == 0 ? [] : flags;
+            // Kaldırma ya da geri getirme kararı günlüğe (DropLog) nedeniyle (anlık/yerleşik/çoğunluk, ilinti, iz sapması):
+            // periyodik kopmalarda hangi yazının izinin kaçtığı görünsün.
+            for (var i = 0; i < screen.Count && i < before.Count; i++) if (before[i] != flags[i]) flips.Add((screen[i].Source, flags[i], Why(i)));
+            // "Ekranı çevir"in bütün öğeleri kalktı (sayfa değişti): çeviri biter (ScreenGone), yazı geri gelse de eski çeviri
+            // dönmez; önceden sonraki basış yalnız eski çevirileri kaldırıyordu (CS-K8SY6V, Mac ile aynı).
+            screenGone = screenChange is { Count: 0 };
+            if (screenGone)
+            {
+                screenEpoch++;
+                screenShown = null;
+            }
+            screenVisible = screen.Count == 0 || screenGone ? [] : flags;
             var offset = screen.Count;
             var previous = new Dictionary<string, List<bool>>(regionVisible);
             regionVisible.Clear();
@@ -763,15 +872,25 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
                 offset += sent.Blocks.Count;
                 var old = previous.TryGetValue(id, out var seen) ? seen : [.. sent.Blocks.Select(_ => true)];
                 regionVisible[id] = part;
-                for (var i = 0; i < sent.Blocks.Count && i < old.Count; i++) if (old[i] != part[i]) flips.Add((sent.Blocks[i].Source, part[i]));
+                for (var i = 0; i < sent.Blocks.Count && i < old.Count; i++)
+                    if (old[i] != part[i]) flips.Add((sent.Blocks[i].Source, part[i], Why(offset - sent.Blocks.Count + i)));
                 if (!part.SequenceEqual(old)) regionChanges.Add((id, sent, [.. sent.Blocks.Where((_, i) => part[i])]));
             }
             until = screenShown?.Until ?? now;
         }
-        foreach (var (source, shown) in flips)
-            presenceDrops.Note("ScreenPresence",
-                shown ? "özgün yazı geri geldi, çeviri yeniden gösterildi" : "özgün yazının izi kaçtı, çeviri kaldırıldı", source);
-        if (screenChange is not null)
+        foreach (var (source, shown, why) in flips) PresenceDrops.Note("ScreenPresence", PresenceReason(shown, why), source);
+        if (screenGone)
+        {
+            // Kuşak kilit altında ilerletildi; arada yeni SendScreen gelmediyse kalkış gönderilir.
+            bool current;
+            lock (screenStyle) current = screenEpoch == epoch + 1;
+            if (current)
+            {
+                EmitScreen([], 1);
+                ScreenGone?.Invoke();
+            }
+        }
+        else if (screenChange is not null)
         {
             bool current;
             lock (screenStyle) current = screenEpoch == epoch;
@@ -779,6 +898,16 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         }
         foreach (var (id, sent, kept) in regionChanges)
             EmitRegion(id, kept.Count == 0 ? "" : sent.Text, sent.Box, sent.LineHeight, sent.Icons, kept.Count == 0 ? null : kept);
+    }
+
+    /// <summary>
+    /// <see cref="ScreenPresence"/> günlük satırının nedeni: "özgün yazının izi kaçtı, çeviri kaldırıldı (çoğunluk 3/3, 5 kare;
+    /// ilinti 0,12, iz sapması 3,4)" (Mac/Android aynı).
+    /// </summary>
+    internal static string PresenceReason(bool visible, string why)
+    {
+        var text = visible ? "özgün yazı geri geldi, çeviri yeniden gösterildi" : "özgün yazının izi kaçtı, çeviri kaldırıldı";
+        return why.Length == 0 ? text : $"{text} ({why})";
     }
 
     internal IReadOnlyList<ScreenTranslation.Item> Steadied(IReadOnlyList<ScreenTranslation.Item> items)
@@ -1374,6 +1503,12 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
                 _ => "inApp",
             },
             ["fontSize"] = style.FontSize,
+            ["overlayZoom"] = style.OverlayZoom switch
+            {
+                TvOverlayZoom.None => "none",
+                TvOverlayZoom.Zoomed => "zoomed",
+                _ => "auto",
+            },
             ["placement"] = style.Placement.ToString().ToLowerInvariant(),
             ["setApart"] = setApart,
             ["stackPrevious"] = style.StackPrevious,

@@ -25,7 +25,7 @@ CATALOG = ROOT / "mac" / "CouchSubs" / "Resources" / "Localizable.xcstrings"
 WIN_SETTINGS = ROOT / "windows" / "src" / "CouchSubs.Shell" / "Contracts.cs"
 CORE_SETTINGS = ROOT / "core" / "Sources" / "CouchSubsCore" / "Pipeline" / "AppSettings.swift"
 IOS_SCREENS = [ROOT / "couchsubs-ios" / "CouchSubs" / "UI" / name for name in ("Profile.swift", "SettingsPages.swift", "DubbingTile.swift", "LocalAISection.swift")] + [
-    ROOT / "mac" / "CouchSubs" / "UI" / name for name in ("DubbingVoiceText.swift", "LocalAIText.swift", "Yeni/SubtitlePalette.swift")]
+    ROOT / "mac" / "CouchSubs" / "UI" / name for name in ("DubbingVoiceText.swift", "LocalAIText.swift", "KeySavedNoteText.swift", "Yeni/SubtitlePalette.swift")]
 ANDROID_SCREENS = [ROOT / "couchsubs-android" / "app" / "src" / "main" / "java" / "com" / "couchsubs" / "mobile" / "ui" / name
                    for name in ("ProfileScreens.kt", "SettingsPages.kt", "DubbingTile.kt", "LocalAiSection.kt", "PairedTvCard.kt")]
 CORE_STYLE = ROOT / "core" / "Sources" / "CouchSubsCore" / "SubtitleServer.swift"
@@ -509,6 +509,14 @@ CAPABILITIES = {
         ("windows", _WIN_TESTS + "OcrMisreadTests.cs", r"void LetterMisreadsAreRepaired"),
         ("android", _DROID_TESTS + "OcrMisreadTest.kt", r"fun letterMisreadsAreRepaired"),
     ],
+    "Bozuk okunmuş konuşan adı etiketi (\"I .utia:\", \"Aru t-es:\", \"res:\", \"At Adréq•\") atılır; iki noktası okunmamış ad (\"Andre, Hey easy…\") az önceki replikse yeniden çevrilmez (#1735; speaker-mark.json clean, prefixedReread)": [
+        ("mac", _CORE + "OcrNoise.swift", r"static func garbledLabel\("),
+        ("windows", _WIN + "OcrNoise.cs", r"internal static int GarbledLabel\("),
+        ("android", _DROID + "OcrNoise.kt", r"internal fun garbledLabel\("),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"private static func isBareName\("),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"private static bool IsBareName\("),
+        ("android", _DROID + "SubtitlePipeline.kt", r"private fun isBareName\("),
+    ],
     "Başına çöp ya da bozuk ad okunmuş aynı replik yeniden çevrilmez; \"):\" ad ayracıdır (#1443; speaker-mark.json prefixedReread, speaker)": [
         ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"static func isPrefixedReread\("),
         ("windows", _WIN + "SubtitlePipeline.cs", r"internal static bool IsPrefixedReread\("),
@@ -522,6 +530,17 @@ CAPABILITIES = {
         ("mac", _CORE_TESTS + "SpeakerMarkTests.swift", r"func testPrefixedReadingIsTranslatedOnce"),
         ("windows", _WIN_TESTS + "SpeakerMarkTests.cs", r"Task PrefixedReadingIsTranslatedOnce"),
         ("android", _DROID_TESTS + "SpeakerMarkTest.kt", r"fun prefixedReadingIsTranslatedOnce"),
+    ],
+    "Satır sonundaki eşsiz kapanış imi (\"You in?)\", \"Yen!)\", \" |\") atılır; eşli parantez ve gülen yüz kalır (#1735; speaker-mark.json trailing)": [
+        ("mac", _CORE + "OcrNoise.swift", r"static func withoutTrailingMark\("),
+        ("windows", _WIN + "OcrNoise.cs", r"public static string WithoutTrailingMark\("),
+        ("android", _DROID + "OcrNoise.kt", r"fun withoutTrailingMark\("),
+        ("mac", _CORE + "Reading.swift", r"cleaned\.withoutTrailingMarks\(\)"),
+        ("windows", _WIN + "Reading.cs", r"cleaned\.WithoutTrailingMarks\(\)"),
+        ("android", _DROID + "Reading.kt", r"cleaned\.withoutTrailingMarks\(\)"),
+        ("mac", _CORE_TESTS + "SpeakerMarkTests.swift", r"func testReadingDropsTrailingCloser"),
+        ("windows", _WIN_TESTS + "SpeakerMarkTests.cs", r"void ReadingDropsTrailingCloser"),
+        ("android", _DROID_TESTS + "SpeakerMarkTest.kt", r"fun readingDropsTrailingCloser"),
     ],
     # beta.89 (Mac, PS5 Türkçe ana ekranı): harfleri düz okunan Türkçe menü satırı paketle eşleşip çevriliyor, bozuk
     # parçası ("One [Ikan Ipufl") TV'de altyazı oluyor, döngü değişmeyen ekranda her 2,5 sn'de bir yineleniyordu.
@@ -690,9 +709,9 @@ CAPABILITIES = {
         ("mac", _CORE + "ScreenPresence.swift", r"mutating func visible\("),
         ("windows", _WIN + "ScreenPresence.cs", r"public IReadOnlyList<bool> Visible\("),
         ("android", _DROID + "ScreenPresence.kt", r"fun visible\("),
-        ("mac", "mac/CouchSubs/AppModel.swift", r"server\.observe\(frame\)"),
-        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"server\.observe\(frame\)"),
-        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"server\.Observe\(frame\)"),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"server\.observe\(frame\b"),
+        ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"server\.observe\(frame\b"),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"server\.Observe\(frame\b"),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"live\.observe"),
         ("mac", _CORE_TESTS + "ScreenPresenceTests.swift", r"screen-presence\.json"),
         ("windows", _WIN_TESTS + "ScreenPresenceTests.cs", r"screen-presence\.json"),
@@ -961,6 +980,24 @@ CAPABILITIES = {
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/android/AndroidTvInstaller.kt", r"fun pairOnly\(\)"),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/AndroidTvInstallScreen.kt", r"AdbMode\.resolvePort\("),
         ("android", "couchsubs-android/app/src/test/java/com/couchsubs/mobile/tv/android/AdbDiscoveryTest.kt", r"fun sharedMdnsCases"),
+    ],
+    # #1757 (CS-JQE8YD, CS-DS23XU): TV yeniden başlayınca kablosuz hata ayıklamanın portu değişiyor; kayıtlı port
+    # reddedince bekçi ve kurulum aynı adreste mDNS ile yeni portu bulup kullanıyor, kaydı güncelliyor.
+    "Android TV kablosuz hata ayıklama: kayıtlı port reddedince yeni port ağda (mDNS) bulunur, kayıt güncellenir (#1757)": [
+        ("windows", "windows/src/CouchSubs.TvInstall/Android/AdbWireless.cs", r"public static async Task<int\?> FollowPortAsync\("),
+        ("windows", "windows/src/CouchSubs.TvInstall/Android/AndroidTvInstaller.cs", r"AdbWireless\.PortForAsync\(host, keyDirectory, TimeSpan\.FromSeconds\(2\), log\)"),
+        ("windows", "windows/tests/CouchSubs.TvInstall.Tests/AdbPairingTests.cs", r"Task ChangedWirelessPortIsFoundOnTheNetworkAndRemembered"),
+        ("mac", "windows/src/CouchSubs.TvHelper/Program.cs", r"AdbWireless\.PortForAsync\(host, keyDirectory, log: log\.Write\)"),
+        ("mac", "mac/CouchSubs/TVInstall/AndroidTVKeeper.swift", r'"--log", TVInstallLog\.file\.path\]'),
+        ("mac", _CORE + "LGTV/AdbDiscovery.swift", r"public static func followPort\("),
+        ("mac", _CORE_TESTS + "AdbDiscoveryTests.swift", r"func testChangedWirelessPortIsFollowedOnlyWhenItIsNewAndAnswers"),
+        ("ios", "couchsubs-ios/CouchSubs/TVInstall/AndroidTvInstall.swift", r"static let followPortOnNetwork"),
+        ("ios", "couchsubs-ios/CouchSubs/UI/TVInstallScreen.swift", r"AndroidTVKeeper\.followPortOnNetwork\("),
+        ("ios", "couchsubs-ios/CouchSubsTests/AndroidTVKeeperTests.swift", r"func testFollowsTheChangedWirelessDebuggingPort"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/android/AdbMode.kt", r"fun followPort\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/TvSessionLauncher.kt", r"internal fun followAdbPort\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/AndroidTvInstallScreen.kt", r"AdbMode\.followPort\("),
+        ("android", "couchsubs-android/app/src/test/java/com/couchsubs/mobile/tv/TvSessionLauncherTest.kt", r"fun androidTvKeeperFollowsTheChangedWirelessDebuggingPort"),
     ],
     "Eşli TV kartı: kendiliğinden yeniden bulma, Yeniden Ara, IP Adresi Gir, Eşleşmeyi Kaldır": [
         ("mac", "mac/CouchSubs/AppModel.swift", r"func checkTVReachable\(\)"),

@@ -28,6 +28,13 @@ enum class TvDisplayMode { AUTO, IN_APP_ONLY, OVERLAY }
 
 enum class SubtitleTextColor { WHITE, YELLOW }
 
+/**
+ * Android TV katmanında TV'nin HDMI resmini büyütüp büyütmediği (Mac/iPhone TVOverlayZoom, Windows TvOverlayZoom ile aynı).
+ * Çoğu TV resmi %5'e kadar büyütür (#473), bazısı büyütmez. Bilinmezken (AUTO) örtü satırın iki olası yerini birlikte kapatır,
+ * en küçük puntoda İngilizce satırın ~2,5 katı boyda kalıyordu. TV'ye `overlayZoom`: "auto", "none", "zoomed".
+ */
+enum class TvOverlayZoom { AUTO, NONE, ZOOMED }
+
 /** Altyazı kutusunun kapladığı alan: yazı kadar ya da tam genişlikte bant (eski TV uygulamaları alanı tanımaz, FIT gibi davranır). */
 enum class SubtitleBackgroundShape { FIT, BAND }
 
@@ -76,6 +83,8 @@ data class SubtitleStyle(
     val nameOnly: Boolean = false,
     /** Kurulumda seçilen TV girişi (HDMI 1–4); TV uygulaması değer değişince o girişi açar. TV'ye `hdmiInput`. */
     val hdmiInput: Int? = null,
+    /** Katmanda TV resmi büyütüyor mu (Ayarlar › TV görüntüyü büyütüyor mu). TV'ye `overlayZoom`. */
+    val overlayZoom: TvOverlayZoom = TvOverlayZoom.AUTO,
 ) {
     companion object {
         const val DEFAULT_BACKGROUND_COLOR = "#101014"
@@ -105,6 +114,12 @@ interface SubtitleSender {
 
     /** Ekrandaki görev satırının karedeki yeri (yoksa null): altyazı kutusu onu örtmez, üstüne kayar ([MissionLine.clearance]). */
     fun sendObjective(box: TextBox?) {}
+
+    /**
+     * Çevirisi beklenen yeni satırın karedeki yeri: TV "Üstünü örtsün" örtüsünü çeviri gelmeden yeni İngilizce satıra büyütür
+     * ([SubtitleServer.sendSubtitleBox]).
+     */
+    fun sendSubtitleBox(box: TextBox) {}
 }
 
 /** Sunucudan geçen ve telefon ekranındaki altyazı görünümünün de gösterdiği olay. */
@@ -172,6 +187,17 @@ class SubtitleServer(
     }
     companion object {
         const val DEFAULT_PORT = 8787
+
+        /**
+         * 8787 başka bir uygulamadaysa sırayla denenen yedek portlar (#1709). TV uygulaması (0.9.140) adres verilmeden
+         * ararken bunları da sorar. Mac/iPhone (AppIdentity.serverFallbackPorts), Windows ve TV uygulamasıyla aynı.
+         */
+        val FALLBACK_PORTS = listOf(8790, 8791)
+
+        /** Her oturumda günlüğe yazılan port satırı (#1709; Mac/iPhone ve Windows'taki satırla aynı). */
+        fun portLogLine(listening: Int, busy: Int?): String =
+            if (busy == null) "Altyazı sunucusu $listening portunda dinliyor"
+            else "Altyazı sunucusu $listening portunda dinliyor; $busy başka bir uygulamada (TV adres verilmeden bulamayabilir)"
 
         /** Oyun içi telefonun çevirisini taşıyan ek alanın kimliği (Mac/iPhone ve Windows ile aynı). */
         const val GAME_PHONE_ID = "game-phone"
@@ -496,6 +522,7 @@ class SubtitleServer(
                     TvDisplayMode.AUTO -> "inApp"
                 },
                 "fontSize" to style.fontSize,
+                "overlayZoom" to style.overlayZoom.name.lowercase(Locale.ROOT),
                 "placement" to style.placement.name.lowercase(Locale.ROOT),
                 "setApart" to setApart,
                 "stackPrevious" to style.stackPrevious,
@@ -576,12 +603,21 @@ class SubtitleServer(
     /** Altyazı ve temizleme olayları gönderildiği anda buraya da verilir (telefon ekranındaki görünüm için). */
     @Volatile var onEvent: ((SubtitleEvent) -> Unit)? = null
 
+    /**
+     * "Ekranı çevir"in bütün çevirileri özgün yazı ekrandan kalktığı için kalktı ([ScreenPresence]; çağıranın iş
+     * parçacığında). Uygulama ekran çevirisini bitmiş sayar, düğme yeniden "Ekranı çevir" olur (Mac/Windows aynı).
+     */
+    @Volatile var onScreenGone: (() -> Unit)? = null
+
     /** false ise altyazı olayları TV'lere gitmez (altyazı yalnız telefon ekranında). */
     @Volatile var sendsToTv: Boolean = true
     /** "Konuşan adını renklendir": altyazı olayına konuşanların renkleri eklenir (`speakerNames`). */
     @Volatile var speakerColors: Boolean = false
 
     val connectedClients: Int get() = synchronized(lock) { clients.count { !it.viewer } }
+
+    /** TV uygulaması bağlı ya da eşleştirme onayını bekliyor (bir TV eşleştirme istedi, onay ya da süre dolması bekleniyor). Samsung bekçisi buna bakar: eşleşme sürerken uygulama kapatılıp açılmasın (#1709). Windows, Mac ve iPhone ile aynı. */
+    val tvConnectedOrPairing: Boolean get() = connectedClients > 0 || pairing.pending != null
 
     /**
      * TV uygulamasının gösterdiği HDMI girişi (1-4): altyazı akışına bağlanırken `/events?hdmi=2` ile bildirir. Bağlantı
@@ -610,11 +646,40 @@ class SubtitleServer(
      */
     @Volatile var latestTvAppVersion: String? = null
 
-    /** Sunucuyu başlatır ve dinlenen portu döner (port 0 ise rastgele seçilen). */
+    /** İstenen port doluysa denenecek portlar (null: 8787 için [FALLBACK_PORTS]); testler kendi listesini verir. */
+    @Volatile var fallbackPorts: List<Int>? = null
+
+    /**
+     * İstenen port başka bir uygulamada olduğu için başka porta geçildiyse istenen port; ana ekran uyarısı ve günlük için
+     * (#1709). Mac/iPhone ve Windows'taki busyPort/BusyPort ile aynı.
+     */
+    @Volatile var busyPort: Int? = null
+        private set
+
+    /**
+     * Sunucuyu başlatır ve dinlenen portu döner (port 0 ise rastgele seçilen). İstenen port başka bir uygulamadaysa sabit
+     * yedek portlar (8787 için [FALLBACK_PORTS]; TV uygulaması adres verilmeden ararken onları da sorar), onlar da doluysa
+     * rastgele bir port denenir (TV'ye adres zaten bildirilir; iPhone ile aynı). Eskiden 8787 doluysa sunucu hiç açılmıyordu.
+     */
     fun start(): Int {
-        val socket = ServerSocket()
-        socket.reuseAddress = true
-        socket.bind(InetSocketAddress(port))
+        val fallbacks = fallbackPorts ?: if (port == DEFAULT_PORT) FALLBACK_PORTS else emptyList()
+        val candidates = (listOf(port) + fallbacks + if (port != 0) listOf(0) else emptyList()).distinct()
+        var socket: ServerSocket? = null
+        var failure: IOException? = null
+        for (candidate in candidates) {
+            val attempt = ServerSocket()
+            try {
+                attempt.reuseAddress = true
+                attempt.bind(InetSocketAddress(candidate))
+                socket = attempt
+                break
+            } catch (error: IOException) {
+                runCatching { attempt.close() }
+                failure = error
+            }
+        }
+        busyPort = if (socket != null && failure == null) null else port
+        if (socket == null) throw failure ?: IOException("altyazı sunucusu açılamadı")
         listener = socket
         thread(name = "CouchSubs SSE accept", isDaemon = true) { acceptLoop(socket) }
         pinger = Executors.newSingleThreadScheduledExecutor { runnable -> Thread(runnable, "CouchSubs SSE ping").apply { isDaemon = true } }
@@ -660,6 +725,12 @@ class SubtitleServer(
         onEvent?.invoke(SubtitleEvent.Subtitle(text, durationMs, replaces, box))
     }
 
+    /**
+     * "TV'de test et" (Ayarlar › TV görüntüyü büyütüyor mu): TV örtüyü [durationMs] boyunca saydam yapar, İngilizce satırın iki
+     * olası yerini çerçeveler (kırmızı: büyütme yok, yeşil: %5 büyütülmüş). Eski TV yok sayar. Mac/iPhone ve Windows aynı.
+     */
+    fun sendZoomTest(durationMs: Int = 60000) = broadcast(frame("zoom-test", mapOf("duration" to durationMs)))
+
     private var objective: TextBox? = null
 
     /**
@@ -674,6 +745,14 @@ class SubtitleServer(
         }
         broadcast(frame("objective", if (box != null) mapOf("box" to boxJson(box)) else emptyMap()), subtitle = true)
     }
+
+    /**
+     * Çevirisi beklenen yeni altyazı satırının karedeki yeri ([SubtitlePipeline.announceBox]). TV "Üstünü örtsün"de gösterdiği
+     * Türkçenin örtüsünü hemen bu satıra büyütür; çeviri gelince her zamanki gibi yerleşir. Eski TV uygulaması olayı yok
+     * sayar. Mac/iPhone ve Windows aynı olayı gönderir.
+     */
+    override fun sendSubtitleBox(box: TextBox) =
+        broadcast(frame("subtitle-box", mapOf("box" to boxJson(box))), subtitle = true)
 
     override fun clear() {
         val frame = clearFrame()
@@ -782,7 +861,7 @@ class SubtitleServer(
     /** Ekrandaki çeviriler ve özgün yazılarının takibi ([ScreenPresence]). */
     private val presence = ScreenPresence()
     /** [ScreenPresence]'ın kaldırma ve geri getirme kararları altyazı günlüğüne ([DropLog]; sınırlı, tekrarsız). */
-    private val presenceDrops = DropLog()
+    internal var presenceDrops = DropLog()
     private var screenShown: Pair<List<ScreenTranslation.Item>, Long>? = null
     /**
      * Her [sendScreen] ve [clearScreen] bir üst numara verir. [observe] değişikliği kilidin dışında gönderir; arada
@@ -800,15 +879,18 @@ class SubtitleServer(
     /**
      * Her karede çağrılır: çevirisi gösterilen yazılar hâlâ yerinde mi ([ScreenPresence]). Özgün yazısı kalkan öğe TV'den ve
      * telefon ekranından aynı karede kalkar; geri gelirse yeniden gösterilir (Mac: SubtitleServer.observe, Windows:
-     * SubtitleServer.Observe). [patch]: kutunun bu karedeki izi ([ScreenPresence.patch]).
+     * SubtitleServer.Observe). [patch]: kutunun bu karedeki izi ([ScreenPresence.patch]). [time]: karenin zamanı
+     * ([monotonicClock] saati; yoksa şimdi): [ScreenPresence] bekleme sürelerini kare sayısıyla değil bununla ölçer (CS-5NXRMB).
      */
-    fun observe(patch: (TextBox) -> List<Int>?) {
+    fun observe(time: Long? = null, patch: (TextBox) -> List<Int>?) {
         val now = monotonicClock()
+        val frameTime = time ?: now
         var screenChange: List<ScreenTranslation.Item>? = null
         val regionChanges = mutableListOf<Triple<String, RegionSent, List<ScreenTranslation.Item>>>()
         var until = now
-        val flips = mutableListOf<Pair<String, Boolean>>()
+        val flips = mutableListOf<Triple<String, Boolean, String>>()
         var epoch = 0L
+        var screenGone = false
         synchronized(screenStyle) {
             epoch = screenEpoch
             screenShown?.let { if (it.second <= now) screenShown = null }
@@ -816,13 +898,24 @@ class SubtitleServer(
             val regions = regionShown.entries.map { it.key to it.value }
             val all = screen + regions.flatMap { it.second.blocks }
             if (all.none { ScreenPresence.tracks(it) } && screenVisible.isEmpty() && regionVisible.isEmpty()) return
-            val visible = presence.visible(all, patch)
+            val visible = presence.visible(all, screen.size, frameTime, patch)
+            val reasons = presence.reasons
             val flags = visible.take(screen.size)
             val before = if (screenVisible.isEmpty()) screen.map { true } else screenVisible
             if (screen.isNotEmpty() && flags != before) screenChange = screen.filterIndexed { i, _ -> flags[i] }
-            // Kaldırma ya da geri getirme kararı günlüğe ([DropLog]): periyodik kopmalarda hangi yazının izinin kaçtığı görünsün.
-            for (i in screen.indices) if (i < before.size && before[i] != flags[i]) flips.add(screen[i].source to flags[i])
-            screenVisible = if (screen.isEmpty()) emptyList() else flags
+            // Kaldırma ya da geri getirme kararı günlüğe ([DropLog]) nedeniyle (anlık/yerleşik/çoğunluk, ilinti, iz sapması):
+            // periyodik kopmalarda hangi yazının izinin kaçtığı görünsün.
+            for (i in screen.indices) {
+                if (i < before.size && before[i] != flags[i]) flips.add(Triple(screen[i].source, flags[i], reasons[i] ?: ""))
+            }
+            // "Ekranı çevir"in bütün öğeleri kalktı (sayfa değişti): çeviri biter ([onScreenGone]), yazı geri gelse de eski
+            // çeviri dönmez; önceden düğme "Çevirileri kaldır"da kalıyordu (CS-K8SY6V, Mac ile aynı).
+            screenGone = screenChange?.isEmpty() == true
+            if (screenGone) {
+                screenEpoch += 1
+                screenShown = null
+            }
+            screenVisible = if (screen.isEmpty() || screenGone) emptyList() else flags
             var offset = screen.size
             val previous = regionVisible.toMap()
             regionVisible.clear()
@@ -831,23 +924,41 @@ class SubtitleServer(
                 offset += sent.blocks.size
                 regionVisible[id] = part
                 val was = previous[id] ?: sent.blocks.map { true }
-                for (i in sent.blocks.indices) if (i < was.size && was[i] != part[i]) flips.add(sent.blocks[i].source to part[i])
+                for (i in sent.blocks.indices) {
+                    if (i < was.size && was[i] != part[i]) {
+                        flips.add(Triple(sent.blocks[i].source, part[i], reasons[offset - sent.blocks.size + i] ?: ""))
+                    }
+                }
                 if (part != was) {
                     regionChanges.add(Triple(id, sent, sent.blocks.filterIndexed { i, _ -> part[i] }))
                 }
             }
             until = screenShown?.second ?: now
         }
-        for ((source, shown) in flips) {
-            presenceDrops.note("ScreenPresence",
-                if (shown) "özgün yazı geri geldi, çeviri yeniden gösterildi" else "özgün yazının izi kaçtı, çeviri kaldırıldı", source)
-        }
-        screenChange?.let { items ->
-            if (synchronized(screenStyle) { screenEpoch == epoch }) emitScreen(items, maxOf(1L, until - now).toInt())
+        for ((source, shown, why) in flips) presenceDrops.note("ScreenPresence", presenceReason(shown, why), source)
+        if (screenGone) {
+            // Kuşak kilit altında ilerletildi; arada yeni sendScreen gelmediyse kalkış gönderilir.
+            if (synchronized(screenStyle) { screenEpoch == epoch + 1 }) {
+                emitScreen(emptyList(), 1)
+                onScreenGone?.invoke()
+            }
+        } else {
+            screenChange?.let { items ->
+                if (synchronized(screenStyle) { screenEpoch == epoch }) emitScreen(items, maxOf(1L, until - now).toInt())
+            }
         }
         for ((id, sent, kept) in regionChanges) {
             emitRegion(id, if (kept.isEmpty()) "" else sent.text, sent.box, sent.lineHeight, sent.icons, kept.ifEmpty { null })
         }
+    }
+
+    /**
+     * [ScreenPresence] günlük satırının nedeni: "özgün yazının izi kaçtı, çeviri kaldırıldı (çoğunluk 3/3, 5 kare; ilinti 0,12,
+     * iz sapması 3,4)" (Mac/Windows aynı).
+     */
+    internal fun presenceReason(visible: Boolean, why: String): String {
+        val text = if (visible) "özgün yazı geri geldi, çeviri yeniden gösterildi" else "özgün yazının izi kaçtı, çeviri kaldırıldı"
+        return if (why.isEmpty()) text else "$text ($why)"
     }
 
     /** "Ekranı çevir" sonuçlarını TV'ye (ve telefon ekranına) gönderir. */
