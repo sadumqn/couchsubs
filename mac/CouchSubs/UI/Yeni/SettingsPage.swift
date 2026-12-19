@@ -461,9 +461,15 @@ private struct TranslationSettings: View {
                 if pace.wrappedValue == nil {
                     Text("Custom (Your Earlier Setting)").font(.dsBodyStrong).foregroundStyle(Color.dsText)
                 }
-                DSSelectRow(title: "Game Language", selection: $model.settings.sourceLanguage,
-                            options: [("en", String(localized: "English")), ("ja", String(localized: "Japanese")), ("de", String(localized: "German")), ("fr", String(localized: "French")), ("es", String(localized: "Spanish"))],
-                            hint: "Translated into Turkish.")
+                // Oyun dili İngilizce değilken paketler hiç kullanılmaz (CS-23K2TN); iPhone, Windows ve Android'de aynı not.
+                VStack(alignment: .leading, spacing: DS.unitHintGap) {
+                    DSSelectRow(title: "Game Language", selection: $model.settings.sourceLanguage,
+                                options: [("en", String(localized: "English")), ("ja", String(localized: "Japanese")), ("de", String(localized: "German")), ("fr", String(localized: "French")), ("es", String(localized: "Spanish"))],
+                                hint: "Translated into Turkish.")
+                    if model.settings.sourceLanguage != "en" {
+                        Text("Game packs are only used for English games.").dsMuted()
+                    }
+                }
             }
             DSCard(scrolls: false) {
                 DSCardHeader("Game Packs")
@@ -637,6 +643,15 @@ private struct PlacementCard: View {
                     model.settings.style.placement = value
                     model.sendTestSubtitle()
                 }), items: [(SubtitlePlacement.cover, LocalizedStringKey("Cover")), (.above, "Above"), (.below, "Below"), (.fixed, "Fixed")])
+            }
+            // "Sıkı örtü" yalnız Örtsün'de (OverlayCover.tightCoverShown; iPhone, Windows, Android ile aynı).
+            if OverlayCover.tightCoverShown(placement: style.placement) {
+                DSSwitchRow(title: "Tight cover (no padding)",
+                            subtitle: "The box fits the English line exactly; the text sits close to the edge.",
+                            isOn: Binding(get: { model.settings.style.tightCover }, set: { value in
+                                model.settings.style.tightCover = value
+                                model.sendTestSubtitle()
+                            }))
             }
             if style.placement == .fixed {
                 DSSliderRow(title: "Height", valueText: percentText(Double(style.bottomPercent)),

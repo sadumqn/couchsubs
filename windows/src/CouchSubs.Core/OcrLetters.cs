@@ -58,6 +58,55 @@ public static partial class OcrLetters
     [GeneratedRegex(@"(?<![\p{L}'’])I-ley(?!\p{L})")]
     private static partial Regex DashedHey();
 
+    /// <summary>
+    /// İspanyolca "señor" (#1782, Indiana Jones): yazı tanıma "ñ"yi "ö", "h", "fi", "fl", "ri" ya da "n" okuyor ("seöor",
+    /// "Sehor", "sefior"); çeviri motoru bozuk sözcüğü olduğu gibi taşıyordu ("seör"). İngilizcede bu biçimlerde sözcük yok;
+    /// "señora", "señorita", "señores" de. Ardından "Adi, señor" ("Adiós" sonundaki "ós" okunmamış; motor "Adi efendi"
+    /// çeviriyordu) "Adiós" olur. Mac ve Android aynı.
+    /// </summary>
+    [GeneratedRegex(@"(?<![\p{L}'’])([Ss])e(?:ö|ő|ô|õ|ó|ò|h|fi|fl|ri|rl|ii|n)(?=or(?:a|ita|es|as)?(?![\p{L}]))")]
+    private static partial Regex Senor();
+
+    [GeneratedRegex(@"(?<![\p{L}'’])Adi(?:o|ö|ó)?s?(?=[,.!]? [Ss]eñor)")]
+    private static partial Regex Adios();
+
+    /// <summary>
+    /// Cümle sonundaki "?" tek "0"/"O" okunur ("These guys didn't think of that 0"; #1735 g1212, Windows beta.126 GTA 6): aynı
+    /// replik "?"li ve "0"lı iki satır sayılıp ikinci kez çevriliyor, TV'de çevirinin sonunda "0" görünüyordu. İlk kural yalnız
+    /// kapalı bir sözcük listesinden ("that", "it", "you"…) sonra uyguluyordu; "Rocco, the celebrity drug dog 0", "…, Jay 0",
+    /// "Yo, whaddup 0" (#1735 g1219, beta.127) kaçıyordu. Artık satırın sonundaki tek "0" ardından sayı gelebilecek bir
+    /// sözcükten (<see cref="NumberWords"/>: "level", "is", "at", "room"…) sonra gelmiyorsa ve satırda başka rakam yoksa "?"
+    /// olur; "O" yalnız küçük harfli sözcükten sonra ("Big O" kalır). "level 0", "is 10", "2 or 0" dokunulmaz. Mac/iPhone ve
+    /// Android aynı (ortak deneme ocr-misreads.json "letters").
+    /// </summary>
+    internal static string WithStrayQuestion(string text)
+    {
+        if (!(text.EndsWith(" 0", StringComparison.Ordinal) || text.EndsWith(" O", StringComparison.Ordinal)) || text.Count(char.IsDigit) > 1)
+            return text;
+        var tokens = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length < 2) return text;
+        var word = tokens[^2];
+        if (word.Count(char.IsLetter) < 2 || !word.All(c => char.IsLetter(c) || c is '\'' or '’') || !char.IsLetter(word[0])
+            || NumberWords.Contains(word.ToLowerInvariant())) return text;
+        if (tokens[^1] == "O" && !char.IsLower(word[0])) return text;
+        return text[..^1].TrimEnd() + "?";
+    }
+
+    /// <summary>Ardından sayı gelebilen sözcükler: bunlardan sonraki sondaki "0" gerçek sayıdır ("level 0", "Room 0", "is 0").</summary>
+    internal static readonly HashSet<string> NumberWords =
+    [
+        "level", "lvl", "chapter", "round", "wave", "floor", "page", "number", "no", "num", "score", "rank", "tier", "stage",
+        "act", "part", "episode", "ep", "mission", "room", "gate", "platform", "track", "code", "channel", "zone", "sector",
+        "area", "lap", "day", "days", "week", "year", "version", "phase", "step", "count", "counter", "countdown", "total",
+        "ammo", "health", "is", "was", "are", "were", "be", "been", "at", "to", "of", "from", "by", "plus", "minus", "times",
+        "equals", "and", "or", "than", "about", "under", "over", "below", "above", "with", "x", "agent", "player", "team",
+        "squad", "unit", "group", "box", "slot", "item", "line", "row", "column", "grade", "class", "type", "model", "mark",
+        "degree", "degrees", "percent", "point", "points", "kills", "deaths", "hits", "heat", "wanted", "star", "stars",
+        "speed", "gear", "vs", "versus", "only", "just", "exactly", "nearly", "almost", "around", "zero", "into", "down",
+        "up", "out", "back", "the", "a", "an", "dial", "press", "hit", "set", "reset", "rated", "seconds", "minutes", "hours",
+        "sec", "min", "am", "pm", "ch", "pin", "tag", "noon",
+    ];
+
     /// <summary>Kesmeli sözcük sonu ve ardından satır sonu ya da büyük harfle başlayan sözcük ("hands'", "honking' You").</summary>
     [GeneratedRegex(@"(?<=[\p{L}.!?])['’](?=$|\s+[""“]?\p{Lu})")]
     private static partial Regex ClosingMark();
@@ -78,11 +127,17 @@ public static partial class OcrLetters
     /// <summary>Satırın harf hataları düzeltilmiş hali.</summary>
     public static string Repair(string line)
     {
-        var text = RepairWords(RepairCaps(line));
+        var text = RepairWords(RepairCaps(RepairItalic(line)));
         if (text.StartsWith("Y ", StringComparison.Ordinal) || text.Contains(": Y ", StringComparison.Ordinal))
             text = SplitYo().Replace(text, "${1}Y");
         if (text.Contains("Pm ", StringComparison.Ordinal)) text = PmIm().Replace(text, m => m.Groups[1].Value + "I'm ");
         if (text.Contains("I-ley", StringComparison.Ordinal)) text = DashedHey().Replace(text, "Hey");
+        if (text.Contains("se", StringComparison.OrdinalIgnoreCase))
+        {
+            text = Senor().Replace(text, "${1}eñ");
+            if (text.Contains("Adi", StringComparison.Ordinal)) text = Adios().Replace(text, "Adiós");
+        }
+        text = WithStrayQuestion(text);
         if (text.Contains('\'') || text.Contains('’')) text = Exclamations(text);
         if (text.Contains(';')) text = SemicolonName().Replace(text, m =>
             NotSpeakers.Contains(m.Groups[1].Value.ToLowerInvariant()) ? m.Value : m.Groups[1].Value + ": ");
@@ -90,6 +145,193 @@ public static partial class OcrLetters
             text = MixedDots().Replace(text, "...");
         if (text.Contains("..", StringComparison.Ordinal)) text = TwoDots().Replace(text, "...");
         return text;
+    }
+
+    /// <summary>
+    /// İtalik yazı tipi (GitHub #1882, Windows beta.130, Stranger Than Heaven demosu): yazı tanıma eğik "l"yi ve "I"yı "/"
+    /// okuyor, kesmenin önüne boşluk koyuyor, "t"yi "f" okuyor ("Where the he// did he go!?", "/ gotta eat something...",
+    /// "/t's not even…", "/'// give you that.", "Why don 'f you fry looking for the ac/ua/ ki//er?", "gettin '", "fo remind").
+    /// Tek başına "/" ardından küçük harfli sözcük (ya da "/") gelince "I" ("press / to" dokunulmaz); harfe değen "//" "ll";
+    /// sözcükteki tek "/" "l"/"t" (başta "I") okunuşlarından bilinen sözcük listesinde tek sözcük çıkıyorsa o (aynı sözcükte
+    /// "f" "t" sayılabilir); çıkmazsa sözcük başındaki "/" küçük harften önce "l", bilinen sözcüğün sonundaki "/" satır sonunda
+    /// "!"; "and/or", "1/2", "km/h" dokunulmaz. Kesmenin önündeki boşluk atılır ("don 't", "YOU 're", "gettin '"); "don'f"
+    /// "don't"; tek başına "fo" "to" olur. Mac (OcrLetters.swift) ve Android (OcrLetters.kt) aynı; ocr-misreads.json "letters".
+    /// </summary>
+    public static string RepairItalic(string line)
+    {
+        var text = line;
+        if (text.Contains('/'))
+        {
+            text = LoneSlash().Replace(text, "I");
+            text = RepairSlashWords(text);
+        }
+        if (text.Contains('\'') || text.Contains('’'))
+        {
+            text = SpacedMark().Replace(text, m =>
+            {
+                string head = m.Groups[1].Value, mark = m.Groups[2].Value, tail = m.Groups[3].Value;
+                var lower = head.ToLowerInvariant();
+                if ((tail == "t" || tail == "f") && Negations.Contains(lower)) return head + mark + "t";
+                if (tail != "t" && tail != "f" && Pronouns.Contains(lower)) return head + mark + tail;
+                return m.Value;
+            });
+            text = StuckNegation().Replace(text, m =>
+                Negations.Contains(m.Groups[1].Value.ToLowerInvariant()) ? m.Groups[1].Value + m.Groups[2].Value + "t" : m.Value);
+            text = DroppedG().Replace(text, "$1");
+        }
+        if (text.Contains("fo ", StringComparison.Ordinal)) text = FoTo().Replace(text, "to");
+        return text;
+    }
+
+    [GeneratedRegex(@"(?<![^\s])/(?=\s+(?:/|(?!to(?!\p{L}))\p{Ll}{2}))")]
+    private static partial Regex LoneSlash();
+
+    [GeneratedRegex(@"(?<![\p{L}'’])(\p{L}+) (['’])(t|f|re|ll|ve|m|d|s)(?![\p{L}'’])")]
+    private static partial Regex SpacedMark();
+
+    [GeneratedRegex(@"(?<![\p{L}'’])(\p{L}+)(['’])f(?![\p{L}'’])")]
+    private static partial Regex StuckNegation();
+
+    [GeneratedRegex(@"(?<=\p{Ll}in) (['’])(?=$|[\s.,!?])")]
+    private static partial Regex DroppedG();
+
+    [GeneratedRegex(@"(?<![\p{L}'’/])fo(?= \p{L})")]
+    private static partial Regex FoTo();
+
+    [GeneratedRegex(@"^(?:\s*$|\s+[""“\p{Lu}])")]
+    private static partial Regex LineEndAfter();
+
+    /// <summary>Olumsuzluk kısaltmalarının kökleri ("don't", "wasn't") ve kesmeyle kısalan zamirler ("you're", "I've").</summary>
+    internal static readonly HashSet<string> Negations =
+    [
+        "don", "can", "won", "didn", "doesn", "isn", "aren", "wasn", "weren", "haven", "hasn", "hadn", "shouldn", "wouldn",
+        "couldn", "ain", "mustn", "needn",
+    ];
+    internal static readonly HashSet<string> Pronouns = ["i", "you", "we", "they", "he", "she", "it", "that", "there", "what", "who", "let"];
+    private static readonly HashSet<string> ContractionTails = ["t", "re", "ll", "ve", "m", "d", "s"];
+
+    private static bool IsRunChar(char c) => char.IsAsciiLetter(c) || c == '/' || c == '\'' || c == '’';
+
+    private static string RepairSlashWords(string text)
+    {
+        var result = new System.Text.StringBuilder(text.Length);
+        var index = 0;
+        while (index < text.Length)
+        {
+            if (!IsRunChar(text[index])) { result.Append(text[index]); index++; continue; }
+            var end = index;
+            while (end < text.Length && IsRunChar(text[end])) end++;
+            var run = text[index..end];
+            var beforeDigit = index > 0 && char.IsDigit(text[index - 1]);
+            var afterDigit = end < text.Length && char.IsDigit(text[end]);
+            // "/'//" ("I'll") harfsiz olsa da kesmeli kısaltmadır.
+            string? fixedRun = null;
+            if (run.Contains('/') && run.Any(c => char.IsAsciiLetter(c) || c == '\'' || c == '’') && !beforeDigit && !afterDigit)
+                fixedRun = RepairedSlashRun(run, text[end..]);
+            result.Append(fixedRun ?? run);
+            index = end;
+        }
+        return result.ToString();
+    }
+
+    private static string? RepairedSlashRun(string run, string rest)
+    {
+        // Baştaki ve sondaki kesme ("'em", alıntı) dokunulmadan kalır.
+        var start = 0;
+        var stop = run.Length;
+        while (start < stop && (run[start] == '\'' || run[start] == '’')) start++;
+        while (stop > start && (run[stop - 1] == '\'' || run[stop - 1] == '’')) stop--;
+        string lead = run[..start], trail = run[stop..], body = run[start..stop];
+        var marks = body.Count(c => c == '\'' || c == '’');
+        if (marks > 1) return null;
+        if (marks == 1)
+        {
+            var at = body.IndexOfAny(['\'', '’']);
+            string head = body[..at], tail = body[(at + 1)..];
+            var realTail = tail.Replace('/', 'l');
+            if (!ContractionTails.Contains(realTail.ToLowerInvariant())) return null;
+            var fixedTail = realTail.Length > 1 && realTail.All(char.IsUpper) ? realTail.ToUpperInvariant() : realTail.ToLowerInvariant();
+            string fixedHead;
+            if (head == "/") fixedHead = "I";
+            else if (head.Contains('/'))
+            {
+                var word = RepairedSlashWord(head, lineEnd: false);
+                if (word is null) return null;
+                fixedHead = word;
+            }
+            else fixedHead = head;
+            if (fixedHead.Length == 0) return null;
+            return lead + fixedHead + body[at] + fixedTail + trail;
+        }
+        var lineEnd = trail.Length == 0 && LineEndAfter().IsMatch(rest);
+        var repaired = RepairedSlashWord(body, lineEnd);
+        return repaired is null ? null : lead + repaired + trail;
+    }
+
+    /// <summary>"/" içeren tek sözcük (kesmesiz).</summary>
+    internal static string? RepairedSlashWord(string word, bool lineEnd)
+    {
+        var letters = new string(word.Where(char.IsAsciiLetter).ToArray());
+        if (letters.Length == 0 || !word.All(c => char.IsAsciiLetter(c) || c == '/')) return null;
+        var parts = word.Split('/');
+        if (parts.Length == 2 && parts.All(p => p.Length >= 2 && KnownWords.Contains(p.ToLowerInvariant()))) return null;
+        var upper = letters.Length >= 2 && letters.All(char.IsUpper);
+        var lower = word.ToLowerInvariant().ToCharArray();
+        // Harfe değen "//" "ll".
+        for (var i = 0; i + 1 < lower.Length;)
+        {
+            if (lower[i] == '/' && lower[i + 1] == '/' && ((i > 0 && char.IsLetter(lower[i - 1])) || (i + 2 < lower.Length && char.IsLetter(lower[i + 2]))))
+            {
+                lower[i] = 'l'; lower[i + 1] = 'l'; i += 2;
+            }
+            else i++;
+        }
+        var slashes = Enumerable.Range(0, lower.Length).Where(i => lower[i] == '/').ToArray();
+        string? result = null;
+        if (slashes.Length == 0) result = new string(lower);
+        else
+        {
+            // Tek harfin ardındaki "/" ("I/ uh," virgül okunuşu) sözcük sayılmaz.
+            if (slashes.Length > 3 || (slashes[0] != 0 && letters.Length < 2)) return null;
+            var fs = Enumerable.Range(0, lower.Length).Where(i => lower[i] == 'f').Take(2).ToArray();
+            var hits = new Dictionary<string, int>(StringComparer.Ordinal);
+            void Visit(char[] chars, int k, int ls)
+            {
+                if (k == slashes.Length)
+                {
+                    var candidate = new string(chars);
+                    if (KnownWords.Contains(candidate)) hits[candidate] = Math.Max(hits.GetValueOrDefault(candidate, -1), ls);
+                    return;
+                }
+                var at = slashes[k];
+                foreach (var letter in at == 0 ? "lti" : "lt")
+                {
+                    var next = (char[])chars.Clone();
+                    next[at] = letter;
+                    Visit(next, k + 1, ls + (letter == 'l' ? 1 : 0));
+                }
+            }
+            for (var mask = 0; mask < 1 << fs.Length; mask++)
+            {
+                var chars = (char[])lower.Clone();
+                for (var bit = 0; bit < fs.Length; bit++) if ((mask & (1 << bit)) != 0) chars[fs[bit]] = 't';
+                Visit(chars, 0, 0);
+            }
+            var ranked = hits.OrderByDescending(h => h.Value).ThenBy(h => h.Key, StringComparer.Ordinal).ToList();
+            if (ranked.Count > 0 && (ranked.Count == 1 || ranked[1].Value < ranked[0].Value)) result = ranked[0].Key;
+            else if (ranked.Count == 0)
+            {
+                var stem = new string(lower, 0, lower.Length - 1);
+                if (slashes.Length == 1 && slashes[0] == lower.Length - 1 && lineEnd && KnownWords.Contains(stem))
+                    return (char.IsUpper(word[0]) ? char.ToUpperInvariant(stem[0]) + stem[1..] : stem) + "!";
+                if (slashes.Length == 1 && slashes[0] == 0 && lower.Length >= 3 && lower.Skip(1).All(char.IsLetter) && word.Skip(1).All(char.IsLower))
+                    result = "l" + new string(lower, 1, lower.Length - 1);
+            }
+        }
+        if (result is null) return null;
+        if (upper) return result.ToUpperInvariant();
+        if (char.IsUpper(word[0]) || (word[0] == '/' && result[0] == 'i')) return char.ToUpperInvariant(result[0]) + result[1..];
+        return result;
     }
 
     /// <summary>

@@ -115,4 +115,68 @@ class LgHdPackageTest {
             assertArrayEquals(ipk, tv.uploaded)
         }
     }
+
+    /** #1098 CS-MDNR92: luna yanıtı boşken TV uygulamasının kendi ekran satırı karar verir. */
+    @Test
+    fun theTvAppsOwnScreenLineDecidesWhenLunaSaysNothing() {
+        val cases = fixture.getJSONArray("reported")
+        for (i in 0 until cases.length()) {
+            val item = cases.getJSONObject(i)
+            val screen = LgHdPackage.screenOfReported(item.getString("line"))
+            val note = item.getString("note")
+            assertEquals(note, if (item.isNull("hd")) null else item.getBoolean("hd"), screen?.hd)
+            assertEquals(note, if (item.isNull("model")) null else item.getString("model"), screen?.model)
+        }
+        val line = cases.getJSONObject(0).getString("line")
+        assertEquals("43LH590V-ZD, UHD false, sdk 05.70.50 → 1280x720 (TV uygulamasının bildirdiği)", LgHdPackage.screen("", line).summary)
+        val info = fixture.getJSONArray("systemInfo")
+        val oled = (0 until info.length()).map { info.getJSONObject(it) }
+            .first { !it.isNull("model") && it.getString("model") == "OLED55C24LA" }.getString("reply")
+        assertFalse(LgHdPackage.screen(oled, line).hd)
+        assertFalse(LgHdPackage.screen("", null).hd)
+        assertFalse(LgHdPackage.screen("", "hdmi open 1 (start)").hd)
+        assertEquals("boş", LgHdPackage.replyExcerpt(" \n"))
+    }
+
+    @Test
+    fun onlyScreenLinesAreRememberedPerTv() {
+        LgHdPackage.forgetReports()
+        val line = "tv webOS 05.70.50 43LH590V-ZD cr38 dev 1920x1080 · mode in-app · scr 1280x720"
+        LgHdPackage.remember("192.168.1.8", line)
+        LgHdPackage.remember("192.168.1.8", "hdmi open 1 (start)")
+        LgHdPackage.remember("", "tv webOS 4.1.0 43LK5900PLA cr53")
+        assertEquals(line, LgHdPackage.reported("192.168.1.8"))
+        assertNull(LgHdPackage.reported("192.168.1.9"))
+        LgHdPackage.forgetReports()
+    }
+
+    /**
+     * #1098 CS-PAPP76: kurulum çeviriden önce yapıldı, TV'deki CouchSubs ekran satırını ancak çeviri başlayınca gönderdi;
+     * önceki günlerin satırı uygulama yeniden açılınca silinmişti. Satır kalıcı: yeniden açılışta da okunur.
+     */
+    @Test
+    fun reportedScreenLineSurvivesAnAppRestart() {
+        val file = java.io.File.createTempFile("lg-screens", ".txt").also { it.delete() }
+        try {
+            LgHdPackage.storeFile = file
+            val line = "tv webOS 05.70.50 43LH590V-ZD cr38 dev 1920x1080 · mode in-app · scr 1280x720 dpr 1 vp device z 0.6667"
+            LgHdPackage.remember("192.168.1.8", line)
+            LgHdPackage.storeFile = file // uygulama yeniden açıldı: bellek boş, satır dosyadan
+            assertEquals(line, LgHdPackage.reported("192.168.1.8"))
+            assertTrue(LgHdPackage.screen("", LgHdPackage.reported("192.168.1.8")).hd)
+        } finally {
+            LgHdPackage.storeFile = null
+            file.delete()
+        }
+    }
+
+    @Test
+    fun silentLunaUsesTheReportedScreenLineOfThatTv() {
+        LgHdPackage.forgetReports()
+        LgHdPackage.remember("192.168.1.8", fixture.getJSONArray("reported").getJSONObject(0).getString("line"))
+        val tv = FakeTv("")
+        LgInstaller(tv, pollIntervalMs = 1, host = "192.168.1.8").install(ipk, "com.couchsubs.tv_0.9.122_all.ipk", "0.9.122")
+        assertEquals(fixture.getString("adaptedAppInfo"), files(tv.uploaded!!)[appInfo])
+        LgHdPackage.forgetReports()
+    }
 }

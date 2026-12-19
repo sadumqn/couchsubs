@@ -557,6 +557,15 @@ class TranslationService : Service() {
         Log.i(TAG, line)
         diagnostics.accept(line, com.couchsubs.mobile.core.monotonicClock())?.let { com.couchsubs.mobile.translation.TranslationLog.write(it) }
     }
+    /**
+     * Altyazı hattının telefon aramasının aralık katsayısı: bellek sınırdayken ([com.couchsubs.mobile.core.MemoryGuard.phoneFactor])
+     * ya da ısı yüksekken telefon ve aday yokken ([com.couchsubs.mobile.core.ReadPace.phoneSearchFactor], CS-3KAQR6) seyrek.
+     * İzleyicinin near'sız aramasının ([com.couchsubs.mobile.core.GamePhoneTracker.unaided]) en çok bu aralık kadar eski
+     * sonucu kullanılır.
+     */
+    private fun subtitlePhoneFactor(now: Long): Int = maxOf(memoryGuard.phoneFactor(now),
+        com.couchsubs.mobile.core.ReadPace.phoneSearchFactor(thermal, subtitlePhone != null || subtitlePhoneCandidate != null))
+
     /** Altyazı okumasının gördüğü telefon (ekranındaki satırlar altyazı sayılmaz) ve en son ne zaman arandığı. */
     @Volatile private var subtitlePhone: com.couchsubs.mobile.core.ScreenPhoneCard.Handset? = null
     private var subtitlePhoneAt = Long.MIN_VALUE / 2
@@ -712,6 +721,14 @@ class TranslationService : Service() {
             if (autoAreas.isNotEmpty()) resetScreenText()
             return
         }
+        // Çözücü kareleri reddederken bulucu seyrekleşir (#1803): örnek kare iş parçacığında alınır ve çözücüyü yavaşlatır.
+        val pace = if (session?.decoderStrained == true) com.couchsubs.mobile.core.ScreenTextDetector.STRAINED_PACE else 1
+        if (detector.pace != pace) {
+            detector.pace = pace
+            val line = com.couchsubs.mobile.core.ScreenTextDetector.paceLine(pace > 1)
+            Log.i(TAG, line)
+            com.couchsubs.mobile.translation.TranslationLog.write(line)
+        }
         if (!detector.begin()) return
         val sample = try {
             val buffer = frame.buffer
@@ -858,7 +875,9 @@ class TranslationService : Service() {
         // Hizmetin sınır/kota/red yanıtının özeti kalıcı ceviri.log'a da gider; logcat tamponu bunu tutmuyordu (#1461).
         com.couchsubs.mobile.translation.TranslationLog.file = File(filesDir, com.couchsubs.mobile.translation.TranslationLog.FILE_NAME)
         // Süreç ölürse sonraki açılıştaki "önceki oturum beklenmedik bitti" satırının son satırı en az bu olur.
-        com.couchsubs.mobile.translation.TranslationLog.write("oturum başladı")
+        // Ayar ve paket özeti kalıcı günlüğe de (CS-23K2TN: oyun dili ve paketlerin durumu ceviri.log'da görünmüyordu).
+        com.couchsubs.mobile.translation.TranslationLog.write("oturum başladı: " +
+            com.couchsubs.mobile.settings.SessionLogSummary.of(settings))
         // breadcrumb kalıcı ceviri.log'a da yazar.
         com.couchsubs.mobile.translation.SentenceTranslator.responseLog = Backend::breadcrumb
         startedAt = System.currentTimeMillis()
@@ -1030,6 +1049,8 @@ class TranslationService : Service() {
         pipeline =SubtitlePipeline(translator, held).apply {
             // GTA 6'nın altyazısı beyazdır: telefon bulunamasa da sohbet balonları (açık zeminde koyu yazı) altyazı olmaz.
             lightInkGame = playsGta6
+            // Paketler hiç kullanılmıyorsa nedeni kaynak özetinde bir kez (oyun dili İngilizce değil, ayar kapalı; CS-23K2TN).
+            packsUnusedReason = if (demo) null else com.couchsubs.mobile.core.PackLogSummary.unusedReason(settings.sourceLanguage, settings.packsEnabled)
             // Altyazı alanında konuşan adıyla satır okundu: ekranda menü yok (#1240).
             onDialogue = { detector.noteDialogue() }
             // Altyazı alanında menünün geçmiş listesi okundu: menü sürer, listeden bekletilen satır gönderilmez.
@@ -1116,11 +1137,11 @@ class TranslationService : Service() {
         // Ön okuma, bulut kotasını tüketmemeli veya paketin son eşleşmesini (oyun tanıma) değiştirmemeli.
         val areaTranslator = engineTranslator(free.separate())
         val earlyTranslator = if (settings.engine == EngineChoice.FREE && packTitles == null) engineTranslator(free.separate()) else null
-        regionWatcher = com.couchsubs.mobile.core.RegionWatcher({ crop -> areaReader.read(crop.pixels as RegionPixels) },
+        regionWatcher = com.couchsubs.mobile.core.RegionWatcher({ crop -> (regionReader ?: areaReader).read(crop.pixels as RegionPixels) },
             areaTranslator, subtitleServer,
             prefetchWork = regionPrefetch,
             prefetchTranslator = earlyTranslator ?: areaTranslator,
-            readPhone = { flat -> areaReader.read(RegionPixels(flat.nv21, flat.width, flat.height, 0L)) }).apply {
+            readPhone = { flat -> (regionReader ?: areaReader).read(RegionPixels(flat.nv21, flat.width, flat.height, 0L)) }).apply {
             prefetchesTranslations = earlyTranslator != null
             // Kendi ek alandaki tuş çubuğu da arayüz sözlüğünden (#1606; Mac/iPhone ve Windows gibi, hedef dil Türkçe).
             translatesUiCommands = settings.sourceLanguage == "en" && settings.targetLanguage == "tr"
@@ -1186,7 +1207,22 @@ class TranslationService : Service() {
             // (iPhone ile aynı; #1488, #1490, #1492, #1494). Çeviri kesilmez.
             val memory = memoryGuard.frame(now) { memoryNow() }
             memory.flush?.let { trimMemory(it) }
+            // Bellek sınırın %80'ini geçtiyse okuma hattı yeniden kurulur, en çok 10 dk'da bir; 5 sn sonra önce/sonra
+            // günlüğe (CS-ESXRNP; iPhone ile aynı).
+            when (val rebuild = memoryGuard.rebuild(now) { memoryNow() }) {
+                is com.couchsubs.mobile.core.MemoryGuard.Rebuild.Now -> rebuildForMemory(rebuild.beforeMb)
+                is com.couchsubs.mobile.core.MemoryGuard.Rebuild.Settled -> {
+                    val line = com.couchsubs.mobile.core.MemoryGuard.rebuildLine(rebuild.beforeMb, rebuild.afterMb)
+                    Log.i(TAG, "sağlık: $line")
+                    Backend.breadcrumb("sağlık: $line")
+                    com.couchsubs.mobile.translation.TranslationLog.write(line)
+                }
+                null -> Unit
+            }
             phoneTracker.slowdown = memoryGuard.phoneFactor(now)
+            // Isı yüksekken telefon kapalıyken GTA 6 telefon araması seyrekleşir ([com.couchsubs.mobile.core.ReadPace.phoneSearchFactor],
+            // CS-3KAQR6; iPhone ile aynı).
+            phoneTracker.thermal = thermal
             if (!memory.takes) return@onFrame
             if (screenRequested.compareAndSet(true, false)) startScreen(frame)
             else if (screenRefreshRequested.compareAndSet(true, false)) startScreen(frame, refresh = true)
@@ -1227,14 +1263,14 @@ class TranslationService : Service() {
                     subtitlePhoneMisses = 0
                     subtitlePhoneGlow.reset()
                     subtitlePhoneCandidate = null
-                } else if (now - subtitlePhoneAt >= com.couchsubs.mobile.core.GamePhoneTracker.INTERVAL_MS * memoryGuard.phoneFactor(now) ||
+                } else if (now - subtitlePhoneAt >= com.couchsubs.mobile.core.GamePhoneTracker.INTERVAL_MS * subtitlePhoneFactor(now) ||
                     now < subtitlePhoneAt) {
                     subtitlePhoneAt = now
                     // Doğrulanmamış adayın yerinde de gevşek doğrulama denenir (#1251).
                     val near = subtitlePhone ?: subtitlePhoneCandidate
                     // Telefon ve aday yokken izleyicinin bu aralıktaki near'sız araması kullanılır (aynı kare, aynı arama).
                     val unaided = if (near == null) phoneTracker.unaided(com.couchsubs.mobile.core.monotonicClock(),
-                        com.couchsubs.mobile.core.GamePhoneTracker.INTERVAL_MS * memoryGuard.phoneFactor(now))
+                        com.couchsubs.mobile.core.GamePhoneTracker.INTERVAL_MS * subtitlePhoneFactor(now))
                         ?.takeIf { it.width == frame.width && it.height == frame.height } else null
                     val looked = if (unaided != null) {
                         com.couchsubs.mobile.core.ScreenPhoneCard.search(unaided.search, unaided.width, unaided.height)
@@ -1415,7 +1451,7 @@ class TranslationService : Service() {
             val generation = ++sourceGeneration
             val stateOf: (SessionState) -> Unit = { state -> if (generation == sourceGeneration) onState(state) }
             replacement?.create(this, onFrame, stateOf)
-                ?: xboxConsole?.let { XboxStreamSession(this, Services.xboxAuth, it, onFrame, stateOf, ::describeXbox,
+                ?: xboxConsole?.let { XboxStreamSession(this, Services.xboxAuth, Services.xboxOpenSession, it, onFrame, stateOf, ::describeXbox,
                     playAudio = settings.xboxAudioOnDevice) }
                 ?: StreamSession(settings.console ?: console!!, accountId!!, onFrame, stateOf,
                     onConsoleMoved = { moved -> settings.console = moved }, loginPasscode = settings.loginPasscode)
@@ -1522,6 +1558,30 @@ class TranslationService : Service() {
     }
 
     /**
+     * Bellek koruması, ikinci kademe (CS-ESXRNP; iPhone `rebuildForMemory` ile aynı): önbellek boşaltma belleği düşürmüyor,
+     * sınırın %80'i geçildi. Altyazı hattının hafızaları, ek alan izleyicisi, ekran yazısı bulucusu ve telefon izi bırakılır;
+     * altyazı ve ek alan okuyucuları (ML Kit) yenisiyle değiştirilir, eskileri süren okuma bitsin diye 10 sn sonra kapatılır.
+     * Gösterilen çeviriler ve PS5/Xbox oturumu kalır.
+     */
+    private fun rebuildForMemory(beforeMb: Long) {
+        val line = "bellek koruması: $beforeMb MB, okuma hattı yeniden kuruluyor"
+        Log.i(TAG, "sağlık: $line")
+        Backend.breadcrumb("sağlık: $line")
+        com.couchsubs.mobile.translation.TranslationLog.write(line)
+        trimMemory(beforeMb)
+        pipeline?.reset()
+        resetGamePhone()
+        regionWatcher?.reset()
+        resetScreenText()
+        val old = listOfNotNull(reader, regionReader)
+        if (reader != null) reader = SubtitleReader(settings.sourceLanguage)
+        if (regionReader != null) regionReader = SubtitleReader(settings.sourceLanguage)
+        if (old.isNotEmpty()) runCatching {
+            background.schedule({ old.forEach { runCatching { it.close() } } }, 10, TimeUnit.SECONDS)
+        }
+    }
+
+    /**
      * Telefon uygulaması uzun oyunda (40-45 dk) kendiliğinden kapanıyordu, iz kalmıyordu. On dakikada bir (ve bellek
      * uyarısında) bellek, ısı ve süre Crashlytics izine yazılır ve saklanır; süreç ölürse sonraki açılışta kapanış
      * nedeniyle birlikte raporlanır (iPhone ile aynı).
@@ -1556,7 +1616,12 @@ class TranslationService : Service() {
         try {
             val info = android.os.Debug.MemoryInfo()
             android.os.Debug.getMemoryInfo(info)
-            com.couchsubs.mobile.translation.TranslationLog.write(SessionHealth.breakdownLine(info.memoryStats))
+            // Uygulamanın kendi hafızaları ve ML Kit okumaları (CS-ESXRNP; iPhone ile aynı adlar).
+            val counts = (pipeline?.memoryCounts ?: emptyList()) + (regionWatcher?.memoryCounts ?: emptyList()) +
+                listOf("ekran yazısı adayı" to detector.trackedCount) +
+                listOfNotNull(server?.let { "TV ek alanı" to it.liveRegionCount })
+            com.couchsubs.mobile.translation.TranslationLog.write(
+                SessionHealth.breakdownLine(info.memoryStats, SubtitleReader.Reads.snapshot(), counts))
         } catch (error: RuntimeException) {
             Log.w(TAG, "memory breakdown", error)
         }

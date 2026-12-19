@@ -9,10 +9,15 @@ namespace CouchSubs.Shell;
 public static class StoreKeys
 {
     public const string SubtitleAccessKey = "subtitleAccessKey";
+    /// <summary>OBS katmanı ya da ikinci ekran bu kurulumda en az bir kez bağlandı: altyazı sunucusu uygulama açılınca açılır
+    /// (CS-JVARMM). Mac: StoreKey.viewerSeen.</summary>
+    public const string ViewerSeen = "viewerSeen";
     public const string ConsoleKind = "consoleKind";
     public const string ConsoleKindLocked = "consoleKindLocked";
     public const string XboxToken = "xboxToken";
     public const string XboxConsole = "xboxConsole";
+    /// <summary>Xbox'ta açık olan oturumun kimliği (bkz. <see cref="CouchSubs.Shell.XboxOpenSession"/>).</summary>
+    public const string XboxOpenSession = "xboxOpenSession";
     public const string AccountId = "accountId";
     public const string Console = "console";
     public const string Tv = "tv";
@@ -355,6 +360,16 @@ public static class SessionSummary
             + $"yardım {On(settings.ScreenTextHelp)}, menü {On(settings.ScreenTextMenus)}, diğer {On(settings.ScreenTextOther)}, "
             + $"menülerde yanına yaz: {On(settings.ScreenTextBeside)}";
     }
+
+    /// <summary>
+    /// Paket özeti (oyun dili, paketlerin durumu, yüklü paketler, seçili oyun; <see cref="PackLogSummary"/>, CS-23K2TN).
+    /// "oturum başladı" satırının ve günlük paylaşımının başlığının sonu; Mac/iPhone SubtitleLog.settingsSummary ve Android
+    /// SessionLogSummary.of aynı.
+    /// </summary>
+    public static string Packs(UserSettings settings) => PackLogSummary.Line(settings.SourceLanguage, settings.GamePacks);
+
+    /// <summary>Günlük paylaşımının ayar satırı: <see cref="ScreenText"/>, <see cref="ScreenTextKinds"/> ve <see cref="Packs"/>.</summary>
+    public static string Header(UserSettings settings) => $"{ScreenText(settings)}, {ScreenTextKinds(settings)}, {Packs(settings)}";
 }
 
 public sealed record UserSettings
@@ -899,6 +914,8 @@ public interface IXboxService
 {
     event Action<string>? TokenUpdated;
     void Clear();
+    /// <summary>Güncelleme yardımcı süreçleri kapatmadan önce açık oturum kapatılır (en çok <see cref="XboxCloseWait.ExitLimit"/>).</summary>
+    void CloseSessionsForUpdate() { }
     Task<XboxLoginChallenge> BeginLoginAsync();
     Task<string> CompleteLoginAsync();
     Task<IReadOnlyList<XboxConsole>> DiscoverAsync(string token);
@@ -983,6 +1000,30 @@ public interface IAppServices
     /// kayıt ve nasıl tanındığı; değilse null (#1757).
     /// </summary>
     Task<(LgTv Tv, TvMatch How)?> FindMovedAndroidTvAsync(LgTv saved, string reporter) => Task.FromResult<(LgTv Tv, TvMatch How)?>(null);
+    /// <summary>
+    /// Kayıtlı Samsung TV'nin adresi dışından TV uygulaması bağlandı: aynı Samsung TV yeni adrese mi geçmiş
+    /// (<see cref="SamsungTvFollow.FindAsync(LgTv, string)"/>; kayıtlı adreste kayıtlı TV yok, bağlanan adres 8001'de Samsung).
+    /// Taşınacak kayıt ve nasıl tanındığı; değilse null (#1862).
+    /// </summary>
+    Task<(LgTv Tv, TvMatch How)?> FindMovedSamsungTvAsync(LgTv saved, string reporter) => Task.FromResult<(LgTv Tv, TvMatch How)?>(null);
+    /// <summary>
+    /// <see cref="FindMovedSamsungTvAsync"/> ile aynı; taşınmazsa nedeni (<see cref="SamsungTvFollow.ExamineAsync(LgTv, string)"/>;
+    /// günlükte "Samsung TV yeni adreste değil" satırı, CS-WPZ6CY).
+    /// </summary>
+    async Task<SamsungTvOutcome> ExamineSamsungTvAsync(LgTv saved, string reporter) =>
+        await FindMovedSamsungTvAsync(saved, reporter) is { } moved
+            ? SamsungTvOutcome.MovedTo(moved.Tv, moved.How)
+            : SamsungTvOutcome.Refused(SamsungTvRefusal.ReporterNotSamsung);
+    /// <summary>Kayıtlı TV Samsung değilken bağlanan adres 8001'de Samsung mu (yalnız günlük satırı için).</summary>
+    Task<bool> ReporterIsSamsungTvAsync(string reporter) => Task.FromResult(false);
+    /// <summary>
+    /// Kayıtlı TV Android TV iken bağlanan TV uygulaması Samsung'daysa kayıt Samsung'a çevrilmeli mi (#1862, CS-3C4DQ9;
+    /// <see cref="TvBrandRepair.ExamineAsync(LgTv, string, IReadOnlySet{string})"/>). Varsayılan onarmaz: bağlanan Samsung ise
+    /// nedeni "Tizen bildirmedi" olur.
+    /// </summary>
+    async Task<TvBrandRepairOutcome> RepairTvBrandAsync(LgTv saved, string reporter, IReadOnlySet<string> recentOthers) =>
+        TvBrandRepairOutcome.Refused(await ReporterIsSamsungTvAsync(reporter)
+            ? TvBrandRepairRefusal.NotTizen(null) : TvBrandRepairRefusal.ReporterNotSamsung);
     Task<string> FetchDevKeyAsync(string host, string passphrase);
     /// <summary>TV'deki sürüm; TV'de CouchSubs'ın kimliğiyle başka bir uygulama varsa DevModeError.ForeignApp fırlatır.</summary>
     Task<string?> InstalledTvAppVersionAsync(string host, string devKey);

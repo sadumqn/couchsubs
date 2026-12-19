@@ -46,6 +46,7 @@ public partial class SettingsView : UserControl
         GeminiPaidTier.IsChecked = settings.GeminiPaidTier;
         Position.Value = settings.Style.BottomPercent;
         ShowPlacement(settings.Style.Placement);
+        TightCover.IsChecked = settings.Style.TightCover;
         BackgroundShape.SelectedItem = BackgroundShape.Items.Cast<ComboBoxItem>().First(item => (string)item.Tag == settings.Style.BackgroundShape.ToString());
         StackPrevious.IsChecked = settings.Style.StackPrevious;
         MisreadWait.Value = settings.MisreadWaitMs / 1000.0;
@@ -62,6 +63,7 @@ public partial class SettingsView : UserControl
             GameLanguageOnly.Visibility = Visibility.Visible;
             GameLanguageOnly.Text = GameLanguage.Items.Count == 1 ? (string)((ComboBoxItem)GameLanguage.Items[0]).Content : text["English"];
         }
+        ShowPacksLanguageNote(settings.SourceLanguage);
         (settings.FreeAreaTarget switch { ResultTarget.Pc => FreePc, ResultTarget.Both => FreeBoth, _ => FreeTv }).IsChecked = true;
         ShowPicture();
         ObsAddress.Text = controller.ObsAddress;
@@ -982,7 +984,7 @@ public partial class SettingsView : UserControl
         // Kaç satır kabul edildi, kaçı neden atlandı (#1355).
         SubtitleLog.Write(preview.LogLine(Path.GetFileName(sourcePath)));
         if (IsLoaded && new GamePackImportWindow(preview, sourcePath) { Owner = Host }.ShowDialog() == true)
-            controller.ReloadGamePacks();
+            _ = controller.ReloadGamePacks();
     }
 
     private void OnSharePool(object sender, RoutedEventArgs e) => Update(s => s with { SharePool = SharePool.IsChecked == true });
@@ -1915,6 +1917,14 @@ public partial class SettingsView : UserControl
             _ => "The Turkish line covers the English subtitle.",
         }];
         FixedPanel.Visibility = placement == SubtitlePlacement.Fixed ? Visibility.Visible : Visibility.Collapsed;
+        TightCover.Visibility = OverlayPlacement.TightCoverShown(placement) ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>Türkçenin Yeri › Örtsün › Sıkı örtü (iç boşluksuz): TV ve OBS'te örtüde yazının dikey iç boşluğu yok.</summary>
+    private void OnTightCover(object sender, RoutedEventArgs e)
+    {
+        if (loading) return;
+        Update(s => s with { Style = s.Style with { TightCover = TightCover.IsChecked == true } });
     }
 
     private void OnBackgroundShape(object sender, SelectionChangedEventArgs e)
@@ -1965,7 +1975,17 @@ public partial class SettingsView : UserControl
 
     private void OnLanguage(object sender, SelectionChangedEventArgs e)
     {
-        if (GameLanguage.SelectedItem is ComboBoxItem { Tag: string code }) Update(s => s with { SourceLanguage = code });
+        if (GameLanguage.SelectedItem is not ComboBoxItem { Tag: string code }) return;
+        Update(s => s with { SourceLanguage = code });
+        ShowPacksLanguageNote(code);
+    }
+
+    /// <summary>Oyun dili İngilizce değilken paketler hiç kullanılmaz; altında not (CS-23K2TN).</summary>
+    private void ShowPacksLanguageNote(string language)
+    {
+        // OnLanguage InitializeComponent sırasında (öğe seçilince) not oluşmadan çağrılabilir.
+        if (PacksEnglishOnly is null) return;
+        PacksEnglishOnly.Visibility = language == "en" ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>

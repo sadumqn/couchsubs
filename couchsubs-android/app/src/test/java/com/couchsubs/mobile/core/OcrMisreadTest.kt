@@ -48,6 +48,22 @@ class OcrMisreadTest {
         for (i in 0 until damaged.length()) org.junit.Assert.assertTrue(damaged.getString(i), Rereads.looksMisread(damaged.getString(i)))
     }
 
+    /**
+     * Küçük harfli sözcükteki aksan okunurlukta iz değil (#1816) ama bulanık paket aramasında izdir: OCR'ın aksanlı okuduğu
+     * İngilizce satır ("issüés") beta.126'daki gibi gevşek eşikle pakette bulunur (beta.127 gerilemesi).
+     */
+    @Test fun accentedMisreadsStayDamagedForPackSearch() {
+        fun lines(section: String, name: String) =
+            root.getJSONObject(section).getJSONArray(name).let { array -> (0 until array.length()).map { array.getString(it) } }
+        for (line in lines("fuzzySearch", "lines")) {
+            org.junit.Assert.assertFalse(line, PackFuzzy.damaged(line))
+            org.junit.Assert.assertTrue(line, PackFuzzy.searchDamaged(line))
+        }
+        for (line in lines("foreign", "clean")) org.junit.Assert.assertTrue(line, PackFuzzy.searchDamaged(line))
+        for (line in lines("accents", "clean")) org.junit.Assert.assertFalse(line, PackFuzzy.searchDamaged(line))
+        for (line in lines("accents", "damaged")) org.junit.Assert.assertTrue(line, PackFuzzy.searchDamaged(line))
+    }
+
     @Test fun strayLookalikeLettersBecomeLatin() {
         for (vector in objects("latin")) {
             assertEquals(vector.getString("in"), vector.getString("out"), LatinLookalikes.fold(vector.getString("in")))
@@ -99,14 +115,14 @@ class OcrMisreadTest {
 
     /** Aynı yerde art arda gelen bozuk okunuş az önce çevrilen satırın yerine yeniden çevrilmez (GTA 5, CS-5EVH2Y). */
     @Test fun misreadVariantIsNotTranslatedAgain() {
-        for (vector in objects("variants")) {
+        for (hold in listOf(false, true)) for (vector in objects("variants")) {
             val reads = vector.getJSONArray("reads").let { array -> (0 until array.length()).map { array.getString(it) } }
             val requested = vector.getJSONArray("requested").let { array -> (0 until array.length()).map { array.getString(it) } }
-            assertEquals(reads.joinToString(" | "), requested, translate(reads.flatMap { read -> List(4) { read } }))
+            assertEquals("$hold: " + reads.joinToString(" | "), requested, translate(reads.flatMap { read -> List(4) { read } }, hold))
         }
     }
 
-    private fun translate(frames: List<String>): List<String> {
+    private fun translate(frames: List<String>, hold: Boolean = false): List<String> {
         val executor = Executors.newSingleThreadExecutor()
         val requested = Collections.synchronizedList(mutableListOf<String>())
         val translator = object : TextTranslator {
@@ -120,10 +136,12 @@ class OcrMisreadTest {
             override fun clear() {}
         }
         var time = 0L
-        val pipeline = SubtitlePipeline(translator, sender, { time }, executor)
+        val pipeline = SubtitlePipeline(translator, sender, { time }, executor).also { it.holdReadings = hold }
         try {
             for (frame in frames) {
-                pipeline.process(Reading(listOf(TextLine(frame, TextBox(0.30, 0.85, 0.70, 0.90)))), TextBox(0.0, 0.0, 1.0, 1.0))
+                // Ortalanmış altyazı gibi: kutu yazının uzunluğuyla genişler (kısa satır tam satırın kutusunu kaplamaz).
+                val half = minOf(0.4, frame.length * 0.0075)
+                pipeline.process(Reading(listOf(TextLine(frame, TextBox(0.5 - half, 0.85, 0.5 + half, 0.90)))), TextBox(0.0, 0.0, 1.0, 1.0))
                 executor.submit {}.get(5, TimeUnit.SECONDS)
                 time += 150
             }

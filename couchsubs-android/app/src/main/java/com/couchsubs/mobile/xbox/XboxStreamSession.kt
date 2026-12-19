@@ -40,6 +40,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class XboxStreamSession(
     context: Context,
     private val auth: XboxAuth,
+    /** Açık oturumun kalıcı kaydı: uygulama çökse ya da öldürülse de sonraki açılışta kapatılır (#1876). */
+    private val openSession: XboxOpenSession,
     private val console: XboxConsole,
     private val onFrame: (VideoFrame) -> Unit,
     private val onState: (SessionState) -> Unit,
@@ -131,6 +133,8 @@ class XboxStreamSession(
     private val acks = XboxFrameAckQueue()
     @Volatile private var acking = false
     @Volatile private var ackSequence = 0
+    /** Boşta atmaya karşı kumanda dokunuşlarının zamanı (#1599, #1826); yalnız [timers] iş parçacığında kullanılır. */
+    private val idleGuard = XboxIdleGuard()
     @Volatile private var acksSent = 0L
     @Volatile private var ackTask: ScheduledFuture<*>? = null
     /** Onay paketlerindeki anların sıfırı (oynatıcıdaki performance.now() gibi). */
@@ -209,13 +213,18 @@ class XboxStreamSession(
             try {
                 // Önceki oturum (eski nesne, "Yeniden bağlan") kapanırken yenisi açılmaz: Xbox eskisini açık sayıyordu.
                 closeGate.waitForPending()?.let { log(it.line) }
-                for (stale in closeGate.takeStale()) {
+                val staleIds = closeGate.takeStale()
+                for (stale in staleIds) {
                     log("önceki oturum Xbox'ta açık kalmış olabilir: yeni oturumdan önce kapatılıyor (${stale.take(8)}…)")
                     closeRemote(stale)
                 }
+                openSession.leftover?.takeIf { it !in staleIds }?.let { leftover ->
+                    log("önceki çalıştırmadan kalan oturum: yeni oturumdan önce kapatılıyor (${leftover.take(8)}…)")
+                    closeRemote(leftover, leftover = true)
+                }
                 if (stopped.get()) break
                 log("oturum açılıyor: ${console.name}")
-                sessionId = home.play(console.id)
+                sessionId = home.play(console.id).also { openSession.opened(it) }
                 log("play yanıtı: oturum ${sessionId?.take(8)}…")
                 action = machine.played()
                 loop@ while (!stopped.get()) {
@@ -346,9 +355,10 @@ class XboxStreamSession(
 
     /**
      * Oturumu Xbox hizmetinde kapatır (birkaç deneme). Kapanmazsa bir sonraki `play`dan önce yeniden denenir; sonuç
-     * günlüğe yazılır (eskiden hata sessizce yutuluyordu).
+     * günlüğe yazılır (eskiden hata sessizce yutuluyordu). [leftover]: kalıcı kayıttan gelen oturum; kapanmazsa kaydı yeni
+     * oturum açılana dek kalır, süreç boyunca yeniden denenmez.
      */
-    private fun closeRemote(id: String) {
+    private fun closeRemote(id: String, leftover: Boolean = false) {
         val error = try {
             home.close(id)
         } catch (interrupted: InterruptedException) {
@@ -356,7 +366,12 @@ class XboxStreamSession(
             "kesildi"
         }
         if (error == null) {
+            openSession.closed(id)
             log("oturum kapatıldı: ${id.take(8)}…")
+            return
+        }
+        if (leftover) {
+            log("önceki çalıştırmadan kalan oturum kapatılamadı: ${XboxSessionMachine.shortReason(error, "?")}")
             return
         }
         closeGate.addStale(id)
@@ -616,6 +631,16 @@ class XboxStreamSession(
             }
             val text = String(bytes, Charsets.UTF_8)
             if (name == "message") XboxChannels.serverNotice(text)?.let { answer(it) }
+            if (name == "message") XboxChannels.titleFocus(text)?.let { focused ->
+                runCatching {
+                    timers.execute {
+                        if (idleGuard.focus(focused, SystemClock.elapsedRealtime().toDouble())) {
+                            log("boşta uyarısının ardından oyun odağı gitti: kumanda dokunuşu yinelendi")
+                            idlePulse()
+                        }
+                    }
+                }
+            }
             if (name != "message" || !XboxChannels.isHandshakeAck(text)) {
                 // Xbox'ın kapatma bildirimi gibi iletiler (ör. TransactionStart) burada görünür.
                 log("kanal $name: ${text.take(300)}")
@@ -626,6 +651,7 @@ class XboxStreamSession(
             sendText("control", XboxChannels.GAMEPAD_ADDED)
             send("input", XboxChannels.clientMetadataPacket(0, (SystemClock.elapsedRealtime() - clockStart).toDouble()), binary = true)
             XboxChannels.configurationMessages().forEach { sendText("message", it) }
+            runCatching { timers.execute { idleGuard.start(SystemClock.elapsedRealtime().toDouble()) } }
             startAcks()
         }
     }
@@ -642,9 +668,16 @@ class XboxStreamSession(
         if (!notice.isIdleWarning) return
         // Kare onaylarıyla aynı iş parçacığı ve sıra numarası: Xbox input kanalındaki paketleri sıra numarasıyla izler.
         runCatching {
-            timers.execute { sendGamepad(XboxChannels.IDLE_PULSE_LEFT_THUMB_X) }
-            timers.schedule({ sendGamepad(0) }, XboxChannels.IDLE_RECENTER_MS, TimeUnit.MILLISECONDS)
+            timers.execute {
+                if (idleGuard.warning(SystemClock.elapsedRealtime().toDouble(), notice.secondsUntilKick)) idlePulse()
+            }
         }
+    }
+
+    /** [timers] iş parçacığında: sol çubukta ölü bölgede kalan küçük bir itiş, [XboxChannels.IDLE_RECENTER_MS] sonra ortaya dönüş. */
+    private fun idlePulse() {
+        sendGamepad(XboxChannels.IDLE_PULSE_LEFT_THUMB_X)
+        runCatching { timers.schedule({ sendGamepad(0) }, XboxChannels.IDLE_RECENTER_MS, TimeUnit.MILLISECONDS) }
     }
 
     private fun sendGamepad(leftThumbX: Short) {
@@ -669,6 +702,9 @@ class XboxStreamSession(
             val tick = System.nanoTime()
             pipeStats.ackTick(tick - previous)
             previous = tick
+            // Boşta koruması: önleyici ve geri sayımdaki dokunuşlar (#1826).
+            // (Hata döngüyü durdurmasın: scheduleWithFixedDelay ilk hatada biter.)
+            runCatching { if (acking && idleGuard.tick(SystemClock.elapsedRealtime().toDouble())) idlePulse() }
             try {
                 val frames = acks.drain()
                 if (frames.isEmpty()) return@scheduleWithFixedDelay

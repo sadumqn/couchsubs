@@ -232,6 +232,11 @@ public sealed class LiveServices : IAppServices
 
     public Task<bool> TvRespondsAsync(string host, TvBrand brand) => TvReach.RespondsAsync(host, brand);
     public Task<(LgTv Tv, TvMatch How)?> FindMovedAndroidTvAsync(LgTv saved, string reporter) => AndroidTvFollow.FindAsync(saved, reporter);
+    public Task<(LgTv Tv, TvMatch How)?> FindMovedSamsungTvAsync(LgTv saved, string reporter) => SamsungTvFollow.FindAsync(saved, reporter);
+    public Task<SamsungTvOutcome> ExamineSamsungTvAsync(LgTv saved, string reporter) => SamsungTvFollow.ExamineAsync(saved, reporter);
+    public Task<bool> ReporterIsSamsungTvAsync(string reporter) => SamsungTvFollow.ReporterIsSamsungAsync(reporter);
+    public Task<TvBrandRepairOutcome> RepairTvBrandAsync(LgTv saved, string reporter, IReadOnlySet<string> recentOthers) =>
+        TvBrandRepair.ExamineAsync(saved, reporter, recentOthers);
 
     // LG kurulumunun adımları da tvinstall.log'a telefonlardaki satırlarla yazılır (LgInstallLog); önceden yalnız Samsung
     // ve Android TV kurulumu günlük tutuyordu.
@@ -446,8 +451,8 @@ public sealed class LiveServices : IAppServices
             OnApprovalNeeded = Approve,
             LaunchParams = launchParams,
             ReplaceForeign = replaceForeign,
-            // CouchSubs TV Play'de ve TV'de Play Store varsa TV'de Play sayfası açılır (PlayStoreRedirect.cs).
-            PlayListed = AndroidTvInstaller.IsListedOnPlayAsync,
+            // TV'de Play sayfası açılmaz (PlayListed verilmez): Play'deki sürüm geride, Play kopyası başka anahtarla
+            // imzalı; Play'den kurulunca TV eski sürümde kalıp hep "güncelle" deniyordu (16 Ara). APK ile kurulur.
             OnPlayOpened = () => onEvent(new TvInstallEvent(TvInstallEventKind.Progress, Step: "play")),
         };
         try

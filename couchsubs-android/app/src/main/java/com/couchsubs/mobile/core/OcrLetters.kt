@@ -40,6 +40,49 @@ object OcrLetters {
     private val pmIm = Regex("""(^(?:\p{Lu}\p{Ll}+: )?|[.!?] )Pm (?=\p{L})""")
     /** "Hey" "I-ley" okunur (H'nin iki dikmesi "I-l"; #1735 g1033). */
     private val dashedHey = Regex("""(?<![\p{L}'’])I-ley(?!\p{L})""")
+    /**
+     * İspanyolca "señor" (#1782, Indiana Jones): yazı tanıma "ñ"yi "ö", "h", "fi", "fl", "ri" ya da "n" okuyor ("seöor",
+     * "Sehor", "sefior"); çeviri motoru bozuk sözcüğü olduğu gibi taşıyordu ("seör"). İngilizcede bu biçimlerde sözcük yok;
+     * "señora", "señorita", "señores" de. Ardından "Adi, señor" ("Adiós" sonundaki "ós" okunmamış; motor "Adi efendi"
+     * çeviriyordu) "Adiós" olur. Windows ve Mac aynı.
+     */
+    private val senor = Regex("""(?<![\p{L}'’])([Ss])e(?:ö|ő|ô|õ|ó|ò|h|fi|fl|ri|rl|ii|n)(?=or(?:a|ita|es|as)?(?![\p{L}]))""")
+    private val adios = Regex("""(?<![\p{L}'’])Adi(?:o|ö|ó)?s?(?=[,.!]? [Ss]eñor)""")
+
+    /**
+     * Cümle sonundaki "?" tek "0"/"O" okunur ("These guys didn't think of that 0"; #1735 g1212, Windows beta.126 GTA 6): aynı
+     * replik "?"li ve "0"lı iki satır sayılıp ikinci kez çevriliyor, TV'de çevirinin sonunda "0" görünüyordu. İlk kural yalnız
+     * kapalı bir sözcük listesinden ("that", "it", "you"…) sonra uyguluyordu; "Rocco, the celebrity drug dog 0", "…, Jay 0",
+     * "Yo, whaddup 0" (#1735 g1219, beta.127) kaçıyordu. Artık satırın sonundaki tek "0" ardından sayı gelebilecek bir
+     * sözcükten ([numberWords]: "level", "is", "at", "room"…) sonra gelmiyorsa ve satırda başka rakam yoksa "?" olur; "O"
+     * yalnız küçük harfli sözcükten sonra ("Big O" kalır). "level 0", "is 10", "2 or 0" dokunulmaz. Windows ve Mac/iPhone aynı
+     * (ortak deneme ocr-misreads.json "letters").
+     */
+    internal fun withStrayQuestion(text: String): String {
+        if (!(text.endsWith(" 0") || text.endsWith(" O")) || text.count { it.isDigit() } > 1) return text
+        val tokens = text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.size < 2) return text
+        val word = tokens[tokens.size - 2]
+        if (word.count { it.isLetter() } < 2 || !word.all { it.isLetter() || it == '\'' || it == '’' } || !word[0].isLetter() ||
+            word.lowercase(java.util.Locale.ROOT) in numberWords
+        ) return text
+        if (tokens.last() == "O" && !word[0].isLowerCase()) return text
+        return text.dropLast(1).trimEnd() + "?"
+    }
+
+    /** Ardından sayı gelebilen sözcükler: bunlardan sonraki sondaki "0" gerçek sayıdır ("level 0", "Room 0", "is 0"). */
+    internal val numberWords = setOf(
+        "level", "lvl", "chapter", "round", "wave", "floor", "page", "number", "no", "num", "score", "rank", "tier", "stage",
+        "act", "part", "episode", "ep", "mission", "room", "gate", "platform", "track", "code", "channel", "zone", "sector",
+        "area", "lap", "day", "days", "week", "year", "version", "phase", "step", "count", "counter", "countdown", "total",
+        "ammo", "health", "is", "was", "are", "were", "be", "been", "at", "to", "of", "from", "by", "plus", "minus", "times",
+        "equals", "and", "or", "than", "about", "under", "over", "below", "above", "with", "x", "agent", "player", "team",
+        "squad", "unit", "group", "box", "slot", "item", "line", "row", "column", "grade", "class", "type", "model", "mark",
+        "degree", "degrees", "percent", "point", "points", "kills", "deaths", "hits", "heat", "wanted", "star", "stars",
+        "speed", "gear", "vs", "versus", "only", "just", "exactly", "nearly", "almost", "around", "zero", "into", "down",
+        "up", "out", "back", "the", "a", "an", "dial", "press", "hit", "set", "reset", "rated", "seconds", "minutes", "hours",
+        "sec", "min", "am", "pm", "ch", "pin", "tag", "noon",
+    )
 
     /** Kesmeli sözcük sonu ve ardından satır sonu ya da büyük harfle başlayan sözcük ("hands'", "honking' You"). */
     private val closingMark = Regex("""(?<=[\p{L}.!?])['’](?=$|\s+["“]?\p{Lu})""")
@@ -55,10 +98,15 @@ object OcrLetters {
 
     /** Satırın harf hataları düzeltilmiş hali. */
     fun repair(line: String): String {
-        var text = repairWords(repairCaps(line))
+        var text = repairWords(repairCaps(repairItalic(line)))
         if (text.startsWith("Y ") || text.contains(": Y ")) text = splitYo.replace(text, "\$1Y")
         if ("Pm " in text) text = pmIm.replace(text) { m -> m.groupValues[1] + "I'm " }
         if ("I-ley" in text) text = dashedHey.replace(text, "Hey")
+        if (text.contains("se", ignoreCase = true)) {
+            text = senor.replace(text, "\$1eñ")
+            if ("Adi" in text) text = adios.replace(text, "Adiós")
+        }
+        text = withStrayQuestion(text)
         if ('\'' in text || '’' in text) text = exclamations(text)
         if (';' in text) text = semicolonName.replace(text) { m ->
             if (m.groupValues[1].lowercase() in notSpeakers) m.value else m.groupValues[1] + ": "
@@ -66,6 +114,173 @@ object OcrLetters {
         if (",.." in text || ".-." in text) text = mixedDots.replace(text, "...")
         if (".." in text) text = twoDots.replace(text, "...")
         return text
+    }
+
+    /**
+     * İtalik yazı tipi (GitHub #1882, Windows beta.130, Stranger Than Heaven demosu): yazı tanıma eğik "l"yi ve "I"yı "/"
+     * okuyor, kesmenin önüne boşluk koyuyor, "t"yi "f" okuyor ("Where the he// did he go!?", "/ gotta eat something...",
+     * "/t's not even…", "/'// give you that.", "Why don 'f you fry looking for the ac/ua/ ki//er?", "gettin '", "fo remind").
+     * Tek başına "/" ardından küçük harfli sözcük (ya da "/") gelince "I" ("press / to" dokunulmaz); harfe değen "//" "ll";
+     * sözcükteki tek "/" "l"/"t" (başta "I") okunuşlarından bilinen sözcük listesinde tek sözcük çıkıyorsa o (aynı sözcükte
+     * "f" "t" sayılabilir); çıkmazsa sözcük başındaki "/" küçük harften önce "l", bilinen sözcüğün sonundaki "/" satır sonunda
+     * "!"; "and/or", "1/2", "km/h" dokunulmaz. Kesmenin önündeki boşluk atılır ("don 't", "YOU 're", "gettin '"); "don'f"
+     * "don't"; tek başına "fo" "to" olur. Mac (OcrLetters.swift) ve Windows (OcrLetters.cs) aynı; ocr-misreads.json "letters".
+     */
+    fun repairItalic(line: String): String {
+        var text = line
+        if ('/' in text) {
+            text = loneSlash.replace(text, "I")
+            text = repairSlashWords(text)
+        }
+        if ('\'' in text || '’' in text) {
+            text = spacedMark.replace(text) { m ->
+                val head = m.groupValues[1]
+                val mark = m.groupValues[2]
+                val tail = m.groupValues[3]
+                val lower = head.lowercase()
+                when {
+                    (tail == "t" || tail == "f") && lower in negations -> head + mark + "t"
+                    tail != "t" && tail != "f" && lower in pronouns -> head + mark + tail
+                    else -> m.value
+                }
+            }
+            text = stuckNegation.replace(text) { m ->
+                if (m.groupValues[1].lowercase() in negations) m.groupValues[1] + m.groupValues[2] + "t" else m.value
+            }
+            text = droppedG.replace(text, "\$1")
+        }
+        if ("fo " in text) text = foTo.replace(text, "to")
+        return text
+    }
+
+    private val loneSlash = Regex("""(?<![^\s])/(?=\s+(?:/|(?!to(?!\p{L}))\p{Ll}{2}))""")
+    private val spacedMark = Regex("""(?<![\p{L}'’])(\p{L}+) (['’])(t|f|re|ll|ve|m|d|s)(?![\p{L}'’])""")
+    private val stuckNegation = Regex("""(?<![\p{L}'’])(\p{L}+)(['’])f(?![\p{L}'’])""")
+    private val droppedG = Regex("""(?<=\p{Ll}in) (['’])(?=$|[\s.,!?])""")
+    private val foTo = Regex("""(?<![\p{L}'’/])fo(?= \p{L})""")
+    private val lineEndAfter = Regex("""^(?:\s*$|\s+["“\p{Lu}])""")
+
+    /** Olumsuzluk kısaltmalarının kökleri ("don't", "wasn't") ve kesmeyle kısalan zamirler ("you're", "I've"). */
+    internal val negations = setOf(
+        "don", "can", "won", "didn", "doesn", "isn", "aren", "wasn", "weren", "haven", "hasn", "hadn", "shouldn", "wouldn",
+        "couldn", "ain", "mustn", "needn",
+    )
+    internal val pronouns = setOf("i", "you", "we", "they", "he", "she", "it", "that", "there", "what", "who", "let")
+    private val contractionTails = setOf("t", "re", "ll", "ve", "m", "d", "s")
+
+    private fun isAsciiLetter(c: Char) = c in 'a'..'z' || c in 'A'..'Z'
+    private fun isRunChar(c: Char) = isAsciiLetter(c) || c == '/' || c == '\'' || c == '’'
+    private fun isMark(c: Char) = c == '\'' || c == '’'
+
+    private fun repairSlashWords(text: String): String {
+        val result = StringBuilder(text.length)
+        var index = 0
+        while (index < text.length) {
+            if (!isRunChar(text[index])) { result.append(text[index]); index++; continue }
+            var end = index
+            while (end < text.length && isRunChar(text[end])) end++
+            val run = text.substring(index, end)
+            val beforeDigit = index > 0 && text[index - 1].isDigit()
+            val afterDigit = end < text.length && text[end].isDigit()
+            // "/'//" ("I'll") harfsiz olsa da kesmeli kısaltmadır.
+            val fixed = if ('/' in run && run.any { isAsciiLetter(it) || isMark(it) } && !beforeDigit && !afterDigit) {
+                repairedSlashRun(run, text.substring(end))
+            } else null
+            result.append(fixed ?: run)
+            index = end
+        }
+        return result.toString()
+    }
+
+    private fun repairedSlashRun(run: String, rest: String): String? {
+        // Baştaki ve sondaki kesme ("'em", alıntı) dokunulmadan kalır.
+        var start = 0
+        var stop = run.length
+        while (start < stop && isMark(run[start])) start++
+        while (stop > start && isMark(run[stop - 1])) stop--
+        val lead = run.substring(0, start)
+        val trail = run.substring(stop)
+        val body = run.substring(start, stop)
+        val marks = body.count { isMark(it) }
+        if (marks > 1) return null
+        if (marks == 1) {
+            val at = body.indexOfFirst { isMark(it) }
+            val head = body.substring(0, at)
+            val realTail = body.substring(at + 1).replace('/', 'l')
+            if (realTail.lowercase() !in contractionTails) return null
+            val fixedTail = if (realTail.length > 1 && realTail.all { it.isUpperCase() }) realTail.uppercase() else realTail.lowercase()
+            val fixedHead = when {
+                head == "/" -> "I"
+                '/' in head -> repairedSlashWord(head, lineEnd = false) ?: return null
+                else -> head
+            }
+            if (fixedHead.isEmpty()) return null
+            return lead + fixedHead + body[at] + fixedTail + trail
+        }
+        val lineEnd = trail.isEmpty() && lineEndAfter.containsMatchIn(rest)
+        val repaired = repairedSlashWord(body, lineEnd) ?: return null
+        return lead + repaired + trail
+    }
+
+    /** "/" içeren tek sözcük (kesmesiz). */
+    internal fun repairedSlashWord(word: String, lineEnd: Boolean): String? {
+        val letters = word.filter { isAsciiLetter(it) }
+        if (letters.isEmpty() || !word.all { isAsciiLetter(it) || it == '/' }) return null
+        val parts = word.split('/')
+        if (parts.size == 2 && parts.all { it.length >= 2 && it.lowercase() in knownWords }) return null
+        val upper = letters.length >= 2 && letters.all { it.isUpperCase() }
+        val lower = word.lowercase().toCharArray()
+        // Harfe değen "//" "ll".
+        var i = 0
+        while (i + 1 < lower.size) {
+            if (lower[i] == '/' && lower[i + 1] == '/' && ((i > 0 && lower[i - 1].isLetter()) || (i + 2 < lower.size && lower[i + 2].isLetter()))) {
+                lower[i] = 'l'; lower[i + 1] = 'l'; i += 2
+            } else i++
+        }
+        val slashes = lower.indices.filter { lower[it] == '/' }
+        var result: String? = null
+        if (slashes.isEmpty()) {
+            result = String(lower)
+        } else {
+            // Tek harfin ardındaki "/" ("I/ uh," virgül okunuşu) sözcük sayılmaz.
+            if (slashes.size > 3 || (slashes[0] != 0 && letters.length < 2)) return null
+            val fs = lower.indices.filter { lower[it] == 'f' }.take(2)
+            val hits = HashMap<String, Int>()
+            fun visit(chars: CharArray, k: Int, ls: Int) {
+                if (k == slashes.size) {
+                    val candidate = String(chars)
+                    if (candidate in knownWords) hits[candidate] = maxOf(hits[candidate] ?: -1, ls)
+                    return
+                }
+                val at = slashes[k]
+                for (letter in if (at == 0) "lti" else "lt") {
+                    val next = chars.copyOf()
+                    next[at] = letter
+                    visit(next, k + 1, ls + if (letter == 'l') 1 else 0)
+                }
+            }
+            for (mask in 0 until (1 shl fs.size)) {
+                val chars = lower.copyOf()
+                fs.forEachIndexed { bit, at -> if (mask and (1 shl bit) != 0) chars[at] = 't' }
+                visit(chars, 0, 0)
+            }
+            val ranked = hits.entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            if (ranked.isNotEmpty() && (ranked.size == 1 || ranked[1].value < ranked[0].value)) {
+                result = ranked[0].key
+            } else if (ranked.isEmpty()) {
+                val stem = String(lower, 0, lower.size - 1)
+                if (slashes == listOf(lower.size - 1) && lineEnd && stem in knownWords) {
+                    return (if (word[0].isUpperCase()) stem[0].uppercaseChar() + stem.substring(1) else stem) + "!"
+                }
+                if (slashes == listOf(0) && lower.size >= 3 && lower.drop(1).all { it.isLetter() } && word.drop(1).all { it.isLowerCase() }) {
+                    result = "l" + String(lower, 1, lower.size - 1)
+                }
+            }
+        }
+        val fixed = result ?: return null
+        if (upper) return fixed.uppercase()
+        if (word[0].isUpperCase() || (word[0] == '/' && fixed[0] == 'i')) return fixed[0].uppercaseChar() + fixed.substring(1)
+        return fixed
     }
 
     /** Konuşan adının iki noktası noktalı virgül okunur ("Jason; Here go.", "Tyrone; Y'all…", GitHub #1735 GTA 6): satırın başındaki tek büyük harfli sözcükten sonraki "; " iki nokta olur (sık sözcükler "Okay;", "Well;" dokunulmaz). Üç noktanın arasına virgül ya da tire karışır ("Hey,.. you", "Shit.-. who"): üç nokta olur. Windows ve Mac aynı. */

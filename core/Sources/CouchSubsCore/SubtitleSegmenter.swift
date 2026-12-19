@@ -102,8 +102,9 @@ public enum SubtitleSegmenter {
     public static func speakerLabel(in line: String) -> String? {
         guard let found = match(label, in: line) else { return nil }
         let name = found.trimmingCharacters(in: .whitespaces).dropLast()
-        // Tek sözcüklü başlıklar ("Note:", "Objective:") ad değildir.
+        // Tek sözcüklü başlıklar ("Note:", "Objective:") ve dil notu ("In Italian:"; #1735) ad değildir.
         if !name.contains(" "), notNames.contains(name.lowercased()) { return nil }
+        if SpeakerNames.isLanguageNote(String(name)) { return nil }
         return found
     }
 
@@ -223,8 +224,9 @@ public final class SpeakerNames: @unchecked Sendable {
     /// Çeviriden korunacak adlar, cümlede beklenen yazılışla ("PRICE" etiketi → "Price").
     public var protected: Set<String> { lock.withLock { kept } }
 
-    /// Görev ve tür sözcükleri: etikette geçse de ad sayılmaz, cümle içinde korunmaz ("SOLDIER:", "OLD MAN:").
-    public static let notNames: Set<String> = [
+    /// Görev ve tür sözcükleri: etikette geçse de ad sayılmaz, cümle içinde korunmaz ("SOLDIER:", "OLD MAN:"). Zamir,
+    /// ünlem ve sık sözcükler (`SpeakerLabels.plainWords`; "It: Oh, fuck." #1677) de ad değildir.
+    public static let notNames: Set<String> = Set<String>([
         "soldier", "soldiers", "guard", "guards", "man", "men", "woman", "women", "boy", "girl", "kid", "child",
         "radio", "pilot", "copilot", "officer", "enemy", "enemies", "narrator", "voice", "announcer", "intercom",
         "speaker", "operator", "driver", "gunner", "sniper", "medic", "civilian", "hostage", "prisoner", "militia",
@@ -234,18 +236,22 @@ public final class SpeakerNames: @unchecked Sendable {
         "squad", "leader", "hq", "command", "control", "player", "you", "the", "a", "an", "of", "and", "friendly",
         "hostile", "female", "male", "tv", "news", "reporter", "crowd", "villager", "worker", "scientist", "nurse",
         "cop", "police",
-        // Bozuk okunan renkli ad ("It: Oh, fuck."; #1677 beta.122) zamir ya da sık sözcük olur: ad değildir, korunsaydı
-        // cümle içindeki her "It" DeepL'e çevrilmeden gidiyordu ("It's fine." → "It iyi.").
-        "it", "it's", "its", "he", "she", "we", "they", "him", "her", "his", "us", "them", "me", "my", "our", "your",
-        "this", "that", "these", "those", "there", "here", "what", "who", "why", "how", "when", "where", "yes", "yeah",
-        "no", "not", "oh", "hey", "ok", "okay", "so", "go", "do", "is", "are", "was", "be", "in", "on", "at", "to",
-        "up", "or", "if", "but", "now", "then", "well", "just", "with", "for", "from", "get", "got", "let's",
-    ]
+    ]).union(SpeakerLabels.plainWords)
+
+    /// Dil notu ("In Italian", "In Spanish"; GTA 6'da "Giorgio: In Italian: Wait."): konuşan adı değildir. Adı okunmayan
+    /// satırda ("In Italian: Hey guys…") etiket sayılınca not İngilizce kalıyor, "Italian" ad sanılıp sonraki her
+    /// "Giorgio: In Italian: …" satırında DeepL'e çevrilmeden gidiyordu (#1735). Windows (SpeakerNameGuard.IsLanguageNote)
+    /// ve Android (SubtitleSegmenter.isLanguageNote) aynı; ortak deneme language-note.json.
+    public static func isLanguageNote(_ name: String) -> Bool {
+        let words = name.split(separator: " ")
+        return words.count == 2 && words[0].lowercased() == "in" && words[1].count >= 3 && words[1].allSatisfy(\.isLetter)
+    }
 
     /// Etiketteki addan korunacak sözcükler: en az iki harf, yalnız harf/kesme/tire, görev sözcüğü değil. Tümü büyük
     /// harfli sözcük cümle düzeninde beklenir ("PRICE" → "Price"); küçük harfle başlayan sözcük alınmaz.
     public static func protectable(fromLabel name: String) -> [String] {
-        name.split(separator: " ").compactMap { part -> String? in
+        if isLanguageNote(name) { return [] }
+        return name.split(separator: " ").compactMap { part -> String? in
             let word = String(part)
             guard word.filter(\.isLetter).count >= 2,
                   word.allSatisfy({ $0.isLetter || "'’-".contains($0) }),

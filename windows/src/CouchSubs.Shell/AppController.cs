@@ -102,6 +102,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private IReadOnlyList<GamePackLibrary.Info> installedPacks = [];
     private Timer? poolTimer;
     private Timer? usageTimer;
+    /// <summary>On dakikada bir bellek dökümü (<see cref="MemoryBreakdown"/>, CS-ESXRNP); yalnız çeviri sürerken yazar.</summary>
+    private Timer? memoryTimer;
     /// <summary>Bu çeviri oturumunun kullanım verisi sayımı; çeviri yokken null.</summary>
     private UsageSession? usageSession;
     /// <summary>Bağlıyken iki dakikada bir PS5'e çalışan oyunu sorar (havuza giden satırlar oyunla gider).</summary>
@@ -218,6 +220,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         server.TvAppVersionReported += OnTvAppVersion;
         server.PairingRequested += OnPairingRequest;
         server.TvStale += OnTvStale;
+        server.ViewerConnected += OnViewerConnected;
         server.SendsToTv = settings.Output.ShowsOnTv();
         server.SpeakerColors = settings.SpeakerColors;
         server.SetApart = settings.SetTextApart;
@@ -233,6 +236,40 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         server.TvAppVersionReported -= OnTvAppVersion;
         server.PairingRequested -= OnPairingRequest;
         server.TvStale -= OnTvStale;
+        server.ViewerConnected -= OnViewerConnected;
+    }
+
+    /// <summary>OBS katmanı ya da ikinci ekran bağlandı: bir kez kaydedilir, sonraki açılışta sunucu hemen açılır
+    /// (<see cref="StartServerForViewersAsync"/>).</summary>
+    private void OnViewerConnected(string kind) => post(() =>
+    {
+        if (store.Load<bool?>(StoreKeys.ViewerSeen) == true) return;
+        store.Save(StoreKeys.ViewerSeen, true);
+    });
+
+    /// <summary>
+    /// Altyazı OBS'e gidiyorsa ya da OBS / ikinci ekran daha önce bağlandıysa sunucu uygulama açılınca açılır (CS-JVARMM).
+    /// Sunucu eskiden yalnız ilk "Başlat"ta ya da bir TV işleminde açılıyordu; OBS tarayıcı kaynağı ondan önce yüklenirse
+    /// <c>/obs</c> sayfası hiç gelmiyor, OBS de kendiliğinden yeniden denemiyordu: kaynak elle yenilenene dek altyazı
+    /// yoktu. Port, erişim anahtarı ve erişim süzgeçleri aynıdır (yalnız açılma anı değişti). Mac ile aynı; telefonlarda
+    /// sunucu çeviriyle açılır (pil, ısı).
+    /// </summary>
+    /// <summary>Altyazı sunucusu açık mı (testler).</summary>
+    internal bool ServerStarted => serverStarted;
+
+    public async Task StartServerForViewersAsync()
+    {
+        if (serverStarted) return;
+        if (!ViewerLinkLog.StartsServerAtLaunch(settings.Output == SubtitleOutput.Obs, store.Load<bool?>(StoreKeys.ViewerSeen) == true)) return;
+        try
+        {
+            await StartServerAsync();
+            SubtitleLog.Write($"{PortLogLine()} (uygulama açılınca; OBS / izleyici için)");
+        }
+        catch (SocketException error)
+        {
+            SubtitleLog.Write($"Altyazı sunucusu açılışta açılamadı ({error.SocketErrorCode}); Başlat'ta yeniden denenecek");
+        }
     }
 
     public event Action<SubtitlePairing.Ticket>? TvPairingRequested;
@@ -367,6 +404,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             lastOtherTvReport = host;
             // Android TV yeni adres almış olabilir: aynı TV ise kayıt taşınır, bildirim yeniden işlenir (#1757).
             _ = FollowAndroidTvAsync(host, version);
+            // Samsung TV yeni adres almış olabilir (#1862, CS-KR3ECF): aynı TV ise kayıt taşınır, bildirim yeniden işlenir.
+            _ = FollowSamsungTvAsync(host, version);
             return;
         }
         if (tv?.Brand == TvBrand.Lg && LgRunningReported(version)) return;
@@ -423,6 +462,112 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         {
             SubtitleLog.Write($"Android TV yeni adres denetimi olmadı: {error.Message}");
         }
+    }
+
+    /// <summary>Kayıtsız adreslerden bağlanan TV uygulamalarının izi (Samsung TV'nin yeni adresi; #1862).</summary>
+    private readonly AndroidTvFollow.Tracker samsungTvFollow = new();
+
+    /// <summary>
+    /// Kayıtlı Samsung TV'nin adresi dışından TV uygulaması bağlandı (#1862, CS-KR3ECF: modem TV'ye her gün yeni adres
+    /// veriyordu, ağ aramasıyla yeniden bulma TV'yi bulamıyordu; TV uygulaması 3 hafta eski sürümde kaldı, güncelleme hiç
+    /// önerilmedi). Son dakikalarda kayıtsız tek adresten bağlantı geldiyse ve aynı Samsung TV olduğu doğrulanırsa kayıt o
+    /// adrese taşınır (sdb ile açma ve güncelleme önerisi yeni adresi kullanır), bekçi yeni adresle yeniden kurulur. Mac,
+    /// iPhone ve Android ile aynı kural (<see cref="SamsungTvFollow"/>).
+    /// </summary>
+    private async Task FollowSamsungTvAsync(string host, string version)
+    {
+        host = host.Trim();
+        var now = Clock();
+        var saved = tv;
+        var others = samsungTvFollow.Note(host, now);
+        var precheck = SamsungTvFollow.Precheck(saved, host, others);
+        if (precheck.Kind == SamsungTvPrecheckKind.Skip || saved is null) return;
+        try
+        {
+            // Kayıt Android TV, TV ise Samsung olabilir (#1862, CS-3C4DQ9: #1868'den önceki Android ağ araması Samsung'u Android TV
+            // sayıyordu): koşullar tutarsa kayıt Samsung'a çevrilir, ardından Samsung kuralı işler.
+            if (precheck.Refusal is { Kind: SamsungTvRefusalKind.SavedNotSamsung, Brand: TvBrand.AndroidTv } && TvBrandRepair.WorthChecking(saved, host))
+            {
+                if (!samsungTvFollow.Due(host, now)) return;
+                var repair = await services.RepairTvBrandAsync(saved, host, others);
+                if (repair.Repaired is not { } repaired)
+                {
+                    // Bağlanan Samsung değilse (Android TV'nin kendi uygulaması olabilir) satır yazılmaz.
+                    if (repair.Refusal is not { } why || why.Kind == TvBrandRepairRefusalKind.ReporterNotSamsung) return;
+                    SamsungTvRefused(precheck.Refusal, saved.Host, host);
+                    TvBrandRepairRefused(why, saved.Host, host);
+                    return;
+                }
+                // Arada kayıt değiştiyse (eşleşme kaldırıldı, başka TV seçildi) eski kayıt onarılmaz.
+                if (tv != saved)
+                {
+                    TvBrandRepairRefused(TvBrandRepairRefusal.RecordChanged, saved.Host, host);
+                    return;
+                }
+                var repairedLine = TvBrandRepair.RepairedLine(saved.Host);
+                services.WriteTvInstallLog(repairedLine);
+                SubtitleLog.Write(repairedLine);
+                TvMoved(repaired);
+                RestartKeeperForMovedTv();
+                saved = repaired;
+            }
+            else if (precheck.Refusal is { } early)
+            {
+                // Kayıtlı TV Samsung değil: yalnız bağlanan adres Samsung ise yazılır (CS-WPZ6CY'de kayıt Android TV görünüyordu).
+                if (early.Kind == SamsungTvRefusalKind.SavedNotSamsung
+                    && (!samsungTvFollow.Due(host, now) || !await services.ReporterIsSamsungTvAsync(host))) return;
+                SamsungTvRefused(early, saved.Host, host);
+                return;
+            }
+            else if (!samsungTvFollow.Due(host, now)) return;
+            var outcome = await services.ExamineSamsungTvAsync(saved, host);
+            if (outcome.Moved is not { } found)
+            {
+                if (outcome.Refusal is { } refusal) SamsungTvRefused(refusal, saved.Host, host);
+                return;
+            }
+            // Arada kayıt değiştiyse (eşleşme kaldırıldı, başka TV seçildi) eski kayıt için taşınmaz.
+            if (tv != saved)
+            {
+                SamsungTvRefused(SamsungTvRefusal.RecordChanged, saved.Host, host);
+                return;
+            }
+            var line = SamsungTvFollow.MovedLine(saved!.Host, found.Tv.Host, found.How);
+            services.WriteTvInstallLog(line);
+            SubtitleLog.Write(line);
+            TvMoved(found.Tv);
+            RestartKeeperForMovedTv();
+            TvNotResponding = false;
+            TvAppReported(version, host);
+        }
+        catch (Exception error)
+        {
+            SubtitleLog.Write($"Samsung TV yeni adres denetimi olmadı: {error.Message}");
+        }
+    }
+
+    /// <summary>"TV kaydı düzeltilmedi" satırlarının seyreltilmesi (aynı adres ve neden oturumda bir kez).</summary>
+    private readonly TvBrandRepair.RefusalLog tvBrandRepairRefusals = new();
+
+    /// <summary>Android TV kaydı Samsung'a çevrilmedi: nedeni günlüğe (aynı adres ve neden oturumda bir kez; Mac, iPhone, Android ile aynı).</summary>
+    private void TvBrandRepairRefused(TvBrandRepairRefusal refusal, string savedHost, string reporter)
+    {
+        if (!tvBrandRepairRefusals.ShouldWrite(reporter, refusal)) return;
+        var line = TvBrandRepair.RefusedLine(refusal, savedHost, reporter);
+        services.WriteTvInstallLog(line);
+        SubtitleLog.Write(line);
+    }
+
+    /// <summary>"Samsung TV yeni adreste değil" satırlarının seyreltilmesi (aynı adres ve neden oturumda bir kez).</summary>
+    private readonly SamsungTvFollow.RefusalLog samsungTvRefusals = new();
+
+    /// <summary>Samsung TV kaydı taşınmadı: nedeni günlüğe (aynı adres ve neden oturumda bir kez; Mac, iPhone, Android ile aynı).</summary>
+    private void SamsungTvRefused(SamsungTvRefusal refusal, string savedHost, string reporter)
+    {
+        if (!samsungTvRefusals.ShouldWrite(reporter, refusal)) return;
+        var line = SamsungTvFollow.RefusedLine(refusal, savedHost, reporter);
+        services.WriteTvInstallLog(line);
+        SubtitleLog.Write(line);
     }
 
     /// <summary>
@@ -1084,6 +1229,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             var old = settings;
             if (!Set(ref settings, value, [nameof(UsesFreeGemini)])) return;
             settingsStore.Save(value);
+            // Oyun dili kim değiştirirse değiştirsin günlükte görünsün (CS-23K2TN).
+            if (PackLogSummary.LanguageChange(old.SourceLanguage, value.SourceLanguage) is { } languageChange) SubtitleLog.Write(languageChange);
             server.SetApart = value.SetTextApart;
             server.SendStyle(value.Style);
             if (old.Output != value.Output) OutputChanged();
@@ -2943,10 +3090,10 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             MakePipeline();
             if (settings.Dubbing.Enabled && DubbingInstalled) MakeDubber()?.Prepare();
             SubtitleLog.Write($"oturum başladı: {settings.SourceLanguage}→{settings.TargetLanguage}, "
-                + $"motor: {(OnlineTranslationActive ? settings.OnlineEngine.ToString() : "ücretsiz")}, seçilen motor: {settings.Engine}, paketler: {(settings.GamePacks ? "açık" : "kapalı")}, "
+                + $"motor: {(OnlineTranslationActive ? settings.OnlineEngine.ToString() : "ücretsiz")}, seçilen motor: {settings.Engine}, "
                 + $"yalnızca oyun paketi: {(!demoMode && settings.UsesPackOnlySubtitles() ? "açık" : "kapalı")}, "
                 + $"görüntü: {(demoMode ? "deneme modu" : readsCapture ? IsXbox ? "seçilen pencere (Xbox, bağlanılmaz)" : "seçilen pencere" : IsXbox ? "Xbox" : readsWindow ? "Remote Play penceresi" : "PS5")}"
-                + $", {SessionSummary.ScreenText(settings)}, {SessionSummary.ScreenTextKinds(settings)}");
+                + $", {SessionSummary.ScreenText(settings)}, {SessionSummary.ScreenTextKinds(settings)}, {SessionSummary.Packs(settings)}");
             // Dinlenen port her oturumda günlüğe (#1709: 8787 başka uygulamadaydı, günlükte görünmüyordu).
             SubtitleLog.Write(serverStarted ? PortLogLine() : "Altyazı sunucusu açılamadı; TV bağlanamaz");
 
@@ -3051,6 +3198,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private void OutputChanged()
     {
         server.SendsToTv = ShowsOnTv;
+        // OBS seçildi: OBS kaynağı çeviri başlamadan da yüklenebilsin (CS-JVARMM).
+        if (settings.Output == SubtitleOutput.Obs) _ = StartServerForViewersAsync();
         if (!ShowsOnComputer)
         {
             OverlayAdjusting = false;
@@ -3491,6 +3640,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         poolTimer?.Dispose();
         packTimer?.Dispose();
         usageTimer?.Dispose();
+        memoryTimer?.Dispose();
         if (services.Usage is { } usage)
         {
             try { usage.FlushAsync().Wait(TimeSpan.FromSeconds(2)); }
@@ -3510,11 +3660,15 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     /// <summary>Ayarlarda listelenen paketler (açılışta arka planda yüklenince dolar).</summary>
     public IReadOnlyList<GamePackLibrary.Info> InstalledPacks { get => installedPacks; private set => Set(ref installedPacks, value); }
 
-    public void ReloadGamePacks()
+    /// <summary>Paketler arayüz iş parçacığının dışında yeniden okunur (bütün paketleri çözmek saniyeler sürebilir; CS-E4NP92).</summary>
+    public async Task ReloadGamePacks()
     {
         if (services.GamePacks is not { } packs) return;
-        packs.Reload();
-        InstalledPacks = packs.Packs;
+        InstalledPacks = await Task.Run(() =>
+        {
+            packs.Reload();
+            return packs.Packs;
+        });
     }
 
     /// <summary>Oynanan oyunun adı (bilinmiyorsa null): ana ekrandaki "Oynanan oyun: X · Değiştir".</summary>
@@ -3690,6 +3844,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     {
         var limit = gameSense.PackLimit;
         services.GamePacks?.LimitToGame(limit);
+        // Günlük başlığındaki seçili oyun ve paket sınırı (PackLogSummary; CS-23K2TN).
+        PackLogSummary.NoteGame(gameSense.Current?.Name, limit);
         var key = limit is null ? null : GameName.Key(limit);
         if (key == loggedPackLimit) return;
         loggedPackLimit = key;
@@ -3916,6 +4072,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             });
         StartPackUpdates();
         StartUsage();
+        memoryTimer = new Timer(_ => WriteMemoryBreakdown(), null, MemoryBreakdown.Interval, MemoryBreakdown.Interval);
         if (services.Pool is not { } pool) return;
         pool.SetEnabled(settings.SharePool);
         // Beş dakikada bir gönderilir; sunucuya ulaşılamazsa kuyruk diskte bekler, sonra yeniden denenir.
@@ -4114,6 +4271,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             PackOnly = !demoMode && settings.UsesPackOnlySubtitles(),
             ShowSpeakerNames = settings.ShowSpeakerNames,
             SkipsTurkish = settings.TargetLanguage == "tr",
+            // Paketler hiç kullanılmıyorsa nedeni kaynak özetinde bir kez (oyun dili İngilizce değil, ayar kapalı; CS-23K2TN).
+            PacksUnusedReason = demoMode ? null : PackLogSummary.UnusedReason(settings.SourceLanguage, settings.GamePacks),
             DropsScreenText = () => !demoMode && ScreenText.IsGta(gameSense.Current?.Name),
             Echo = SubtitleEcho,
             EchoPaused = sender.Poll,
@@ -4186,6 +4345,29 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
 
     /// <summary>Sürekli okunan ek bölgeleri okuyup çeviren; çeviri sürerken ve en az bir bölge sürekli okunurken var.</summary>
     private RegionWatcher? regionWatcher;
+
+    /// <summary>
+    /// Bellek dökümü (CS-ESXRNP; iPhone/Mac/Android'deki "bellek dökümü:" satırının karşılığı): çalışma kümesi, özel bellek,
+    /// yönetilen yığın, yazı tanıma okumaları ve hafıza sayıları altyazı günlüğüne. Zamanlayıcı iş parçacığında; davranış değişmez.
+    /// </summary>
+    private void WriteMemoryBreakdown()
+    {
+        if (pipeline is not { } current) return;
+        try
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            var counts = new List<(string Name, int Count)>(current.MemoryCounts);
+            if (regionWatcher is { } watcher) counts.AddRange(watcher.MemoryCounts);
+            if (screenText is { } detector) counts.Add(("ekran yazısı adayı", detector.TrackedCount));
+            counts.Add(("TV ek alanı", server.LiveRegionCount));
+            SubtitleLog.Write(MemoryBreakdown.Line(process.WorkingSet64 / 1_048_576, process.PrivateMemorySize64 / 1_048_576,
+                                                   GC.GetTotalMemory(false) / 1_048_576, MemoryBreakdown.TextReads, counts));
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            SubtitleLog.Write($"bellek dökümü alınamadı: {error.Message}");
+        }
+    }
     /// <summary>
     /// Altyazı hattının son satırları ve alanı: ekran yazısı (otomatik, hazır alanlar, görev satırı, "Ekranı çevir")
     /// altyazıyı ikinci kez çizmesin (bkz. <see cref="CouchSubs.Core.SubtitleEcho"/>). Uygulamada tek denetleyici, tek hat
@@ -4509,6 +4691,16 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             // "Menülerde Türkçeyi yanına yaz" kapalıyken (varsayılan) arayüz yazısı yerinde örtülür (Mac/iPhone ve Android aynı).
             if (regionWatcher is { } watching) watching.WritesBeside = settings.ScreenTextBeside;
             regionWatcher?.Offer(frame, watchedAreas);
+            // Çözücü kareleri reddederken bulucu seyrekleşir (#1803): kare işi çözücüyle aynı işlemciyi yoruyor.
+            if (screenText is { } paced)
+            {
+                var pace = session?.DecoderStrained == true ? ScreenTextDetector.StrainedPace : 1;
+                if (paced.Pace != pace)
+                {
+                    paced.Pace = pace;
+                    SubtitleLog.Write(ScreenTextDetector.PaceLine(pace != 1));
+                }
+            }
             if (screenText is { } detector && detector.Due(arrived) && Interlocked.CompareExchange(ref screenTextBusy, 1, 0) == 0)
             {
                 // Karo örneği kare iş parçacığını tutmaz: arka planda, tek uçuşta (sürerken gelen kare atlanır). Görünen
@@ -5322,7 +5514,11 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             // Çeviri sürüyorsa önce durur; uygulama güncellenip yeniden açılır.
             Stop();
             await updater.InstallAsync(new ImmediateProgress(value => post(() => UpdateProgress = value)),
-                () => { if (target is not null) updater.Attempts?.Record(target); });
+                () =>
+                {
+                    services.Xbox?.CloseSessionsForUpdate();
+                    if (target is not null) updater.Attempts?.Record(target);
+                });
         }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or IOException or InvalidOperationException
                                           or UnauthorizedAccessException)

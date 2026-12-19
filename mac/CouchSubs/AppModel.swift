@@ -220,6 +220,8 @@ protocol StreamControlling: AnyObject {
     func useCadence(_ cadence: FrameCadence)
     /// Görüntü çözücü kuyruğunda bekleyen kare (bellek dökümü, CS-U6WG2E); çözücüsü olmayan oturumda nil.
     var pendingDecodes: Int? { get }
+    /// Çözücü kareleri reddediyor (#1803): otomatik ekran yazısı bulucusu seyrekleşir.
+    var decoderStrained: Bool { get }
 }
 
 extension StreamControlling {
@@ -227,6 +229,7 @@ extension StreamControlling {
     var connectStep: ConnectStep? { nil }
     func useCadence(_ cadence: FrameCadence) {}
     var pendingDecodes: Int? { nil }
+    var decoderStrained: Bool { false }
 }
 
 /// TV uygulamasını açık tutan görevli (gerçekte `TVKeeper`).
@@ -791,6 +794,20 @@ final class AppModel: ObservableObject {
     private var androidTVFollow = AndroidTVFollow.Tracker()
     /// Android TV yeni adrese mi geçmiş (testlerde ağa çıkılmaz).
     var findMovedAndroidTV: @Sendable (LGTV, String) async -> (LGTV, TVIdentity.Match)? = { await AndroidTVFollow.find(saved: $0, reporter: $1) }
+    /// Kayıtsız adreslerden bağlanan TV uygulamalarının izi (Samsung TV'nin yeni adresi; #1862).
+    private var samsungTVFollow = SamsungTVFollow.Tracker()
+    /// Samsung TV yeni adrese mi geçmiş; taşınmazsa nedeni (testlerde ağa çıkılmaz).
+    var findMovedSamsungTV: @Sendable (LGTV, String) async -> SamsungTVFollow.Outcome = { await SamsungTVFollow.examine(saved: $0, reporter: $1) }
+    /// Kayıtlı TV Samsung değilken bağlanan adres 8001'de Samsung mu (yalnız günlük satırı için; testlerde ağa çıkılmaz).
+    var reporterIsSamsungTV: @Sendable (String) async -> Bool = { await SamsungTVFollow.reporterIsSamsung($0) }
+    /// "Samsung TV yeni adreste değil" satırlarının seyreltilmesi (aynı adres ve neden oturumda bir kez).
+    private let samsungTVRefusals = SamsungTVFollow.RefusalLog()
+    /// Android TV olarak kaydedilmiş Samsung TV'nin kaydı onarılmalı mı (#1862, CS-3C4DQ9; testlerde ağa çıkılmaz).
+    var repairTVBrand: @Sendable (LGTV, String, Set<String>) async -> TVBrandRepair.Outcome = {
+        await TVBrandRepair.examine(saved: $0, reporter: $1, recentOthers: $2)
+    }
+    /// "TV kaydı düzeltilmedi" satırlarının seyreltilmesi.
+    private let tvBrandRepairRefusals = TVBrandRepair.RefusalLog()
     /// LG geliştirici modunun kalan süresi (saat); CouchSubs uzattıktan sonra bilinir.
     @Published var devModeHoursLeft: Int?
     /// Son eşleşmede TV uygulaması açılamadı.
@@ -814,6 +831,10 @@ final class AppModel: ObservableObject {
         didSet {
             // Sıradan tercih; her kaydırıcı hareketinde Anahtarlık'a yazılmasın.
             if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: StoreKey.settings) }
+            // Oyun dili kim değiştirirse değiştirsin günlükte görünsün (CS-23K2TN).
+            if let change = PackLogSummary.languageChange(from: oldValue.sourceLanguage, to: settings.sourceLanguage) {
+                SubtitleLog.write(change)
+            }
             server.sendStyle(settings.style)
             if settings.output != oldValue.output { outputChanged() }
             if settings.dubbing != oldValue.dubbing { dubbingSettingsChanged(from: oldValue.dubbing) }
@@ -1289,6 +1310,7 @@ final class AppModel: ObservableObject {
         if !testing {
             startPool()
             startPackUpdates()
+            Task { await startServerForViewers() }
         }
         usage.record(.screen(step.screenName))
     }
@@ -1482,6 +1504,13 @@ final class AppModel: ObservableObject {
 
         server.onTVAppVersion = { [weak self] version, host in
             Task { @MainActor [weak self] in self?.tvAppReported(version, from: host) }
+        }
+        // OBS katmanı ya da ikinci ekran bağlandı: bir kez kaydedilir, sonraki açılışta sunucu hemen açılır (CS-JVARMM).
+        server.onViewer = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.defaults.bool(forKey: StoreKey.viewerSeen) else { return }
+                self.defaults.set(true, forKey: StoreKey.viewerSeen)
+            }
         }
         shareLatestTVAppVersion()
 
@@ -1940,6 +1969,8 @@ final class AppModel: ObservableObject {
             lastOtherTVReport = host
             // Android TV yeni adres almış olabilir: aynı TV ise kayıt taşınır, bildirim yeniden işlenir (#1757).
             followAndroidTV(from: host, version: version)
+            // Samsung TV yeni adres almış olabilir (#1862, CS-KR3ECF): aynı TV ise kayıt taşınır, bildirim yeniden işlenir.
+            followSamsungTV(from: host, version: version)
             return
         }
         if tv?.brand == .lg, lgRunningReported(version) { return }
@@ -2738,7 +2769,7 @@ final class AppModel: ObservableObject {
         if settings.dubbing.enabled, dubbingReady { makeDubber().prepare() }
         SubtitleLog.write("oturum başladı: CouchSubs \(AppIdentity.version), \(settings.sourceLanguage)→\(settings.targetLanguage), "
             + "motor: \(onlineTranslationActive ? settings.onlineEngine.rawValue : "ücretsiz"), "
-            + "seçilen motor: \(settings.translationEngine.rawValue), paketler: \(settings.gamePacks ? "açık" : "kapalı"), "
+            + "seçilen motor: \(settings.translationEngine.rawValue), "
             + "yalnızca oyun paketi: \(!demoMode && settings.usesPackOnlySubtitles ? "açık" : "kapalı"), "
             + "görüntü: \(demoMode ? "deneme modu" : xbox != nil ? "Xbox (Beta)" : readsWindow ? "PS Remote Play penceresi" : captureTarget != nil ? "seçilen pencere" : "PS5"), "
             + SubtitleLog.settingsSummary(settings))
@@ -3079,9 +3110,29 @@ final class AppModel: ObservableObject {
         if let previous { ProcessInfo.processInfo.endActivity(previous) }
     }
 
+    /// Altyazı OBS'e gidiyorsa ya da OBS / ikinci ekran daha önce bağlandıysa sunucu uygulama açılınca açılır (CS-JVARMM).
+    /// Sunucu eskiden yalnız ilk "Başlat"ta ya da bir TV işleminde açılıyordu; OBS tarayıcı kaynağı ondan önce yüklenirse
+    /// `/obs` sayfası hiç gelmiyor, OBS de kendiliğinden yeniden denemiyordu: kaynak elle yenilenene dek altyazı yoktu.
+    /// Port, erişim anahtarı ve erişim süzgeçleri aynıdır (yalnız açılma anı değişti). Windows ile aynı; iPhone'da sunucu
+    /// çeviriyle açılır (pil, ısı; arka planda iOS zaten askıya alır).
+    func startServerForViewers() async {
+        guard !serverStarted,
+              ViewerLinkLog.startsServerAtLaunch(outputIsObs: settings.output == .obs,
+                                                 viewerSeen: defaults.bool(forKey: StoreKey.viewerSeen)) else { return }
+        do {
+            try await startServer()
+            SubtitleLog.write(SubtitleServer.portLogLine(listening: Int(serverPort), busy: serverPortBusy ? Int(AppIdentity.serverPort) : nil)
+                              + " (uygulama açılınca; OBS / izleyici için)")
+        } catch {
+            SubtitleLog.write("Altyazı sunucusu açılışta açılamadı (\(error)); Başlat'ta yeniden denenecek")
+        }
+    }
+
     /// Altyazının yeri değişti: TV seçildiyse TV uygulaması açılır, kaldırıldıysa artık açık tutulmaz.
     private func outputChanged() {
         server.sendsToTV = settings.output.showsOnTV
+        // OBS seçildi: OBS kaynağı çeviri başlamadan da yüklenebilsin (CS-JVARMM).
+        if settings.output == .obs { Task { await startServerForViewers() } }
         if !settings.output.showsOnComputer {
             // Yayın penceresi açıksa satırları kalır; yalnız saydam pencerenin yer ayarı biter.
             if streamWindowOpen { overlayAdjusting = false } else { overlayHide() }
@@ -3294,7 +3345,8 @@ final class AppModel: ObservableObject {
                 // içindeki kumanda simgeleri okunan kareden kesilip TV'de çevirinin içine konur (ButtonIcons). Çeviriler
                 // özgün yazının stilinde kendi yerlerine çizilir; GTA 6 telefonunun yazıları yanında mesaj kartında.
                 let items = try await ScreenTranslation.translate(reading, using: translator, frame: frame, memory: memory,
-                                                                  phoneCard: phoneCard, panelScale: panelScale) { shown in
+                                                                  phoneCard: phoneCard, panelScale: panelScale) { @MainActor shown in
+                    // Ana iş parçacığında: sonuçlar @Published alanlara yazılır (arka iş parçacığından yazınca SwiftUI uyarıyordu).
                     // İzlemenin yenilemesinde aynı çeviriler yeniden gönderilmez (TV'de kart yeniden çizilmesin).
                     guard !Task.isCancelled, !(refresh && self?.screenItems == shown) else { return }
                     let milliseconds = ScreenTranslation.displayMilliseconds(shown)
@@ -3525,6 +3577,114 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Kayıtlı Samsung TV'nin adresi dışından TV uygulaması bağlandı (#1862, CS-KR3ECF: modem TV'ye her gün yeni adres
+    /// veriyordu, ağ aramasıyla yeniden bulma TV'yi bulamıyordu; TV uygulaması 3 hafta eski sürümde kaldı, güncelleme hiç
+    /// önerilmedi). Son dakikalarda kayıtsız tek adresten bağlantı geldiyse ve aynı Samsung TV olduğu doğrulanırsa kayıt o
+    /// adrese taşınır (sdb ile açma ve güncelleme önerisi yeni adresi kullanır), bekçi yeni adresle yeniden kurulur. iPhone,
+    /// Windows ve Android ile aynı kural (`SamsungTVFollow`).
+    func followSamsungTV(from host: String, version: String) {
+        let reporter = host.trimmingCharacters(in: .whitespaces)
+        let others = samsungTVFollow.note(reporter)
+        let precheck = SamsungTVFollow.precheck(saved: tv, reporter: reporter, recentOthers: others)
+        guard precheck != .skip, let saved = tv else { return }
+        // Kayıt Android TV, TV ise Samsung olabilir (#1862, CS-3C4DQ9: #1868'den önceki Android ağ araması Samsung'u Android TV
+        // sayıyordu): koşullar tutarsa kayıt Samsung'a çevrilir, ardından Samsung kuralı işler.
+        if case .refuse(.savedNotSamsung(.androidTV)) = precheck, TVBrandRepair.worthChecking(saved: saved, reporter: reporter) {
+            guard samsungTVFollow.due(reporter) else { return }
+            repairSamsungRecord(saved: saved, reporter: reporter, recentOthers: others, version: version)
+            return
+        }
+        if case .refuse(let refusal) = precheck {
+            // Kayıtlı TV Samsung değil: yalnız bağlanan adres Samsung ise yazılır (CS-WPZ6CY'de kayıt Android TV görünüyordu).
+            if case .savedNotSamsung = refusal {
+                guard samsungTVFollow.due(reporter) else { return }
+                let isSamsung = reporterIsSamsungTV
+                Task { [weak self] in
+                    guard await isSamsung(reporter), let self else { return }
+                    self.samsungTVRefused(refusal, saved: saved.host, reporter: reporter)
+                }
+            } else {
+                samsungTVRefused(refusal, saved: saved.host, reporter: reporter)
+            }
+            return
+        }
+        guard samsungTVFollow.due(reporter) else { return }
+        moveSamsungTV(saved: saved, reporter: reporter, version: version)
+    }
+
+    /// Kayıtlı Samsung TV bağlanan adrese mi geçmiş (ön koşullar denetlendi); öyleyse kayıt taşınır.
+    private func moveSamsungTV(saved: LGTV, reporter: String, version: String) {
+        let find = findMovedSamsungTV
+        Task { [weak self] in
+            let outcome = await find(saved, reporter)
+            guard let self else { return }
+            guard let (moved, how) = outcome.moved else {
+                if case .refused(let refusal) = outcome { self.samsungTVRefused(refusal, saved: saved.host, reporter: reporter) }
+                return
+            }
+            // Arada kayıt değiştiyse (eşleşme kaldırıldı, başka TV seçildi) eski kayıt için taşınmaz.
+            guard self.tv == saved else {
+                self.samsungTVRefused(.recordChanged, saved: saved.host, reporter: reporter)
+                return
+            }
+            let line = SamsungTVFollow.movedLine(from: saved.host, to: moved.host, how: how)
+            TVInstallLog.write(line)
+            SubtitleLog.write(line)
+            self.tvMoved(to: moved, logged: true)
+            self.keeper?.stop()
+            self.keeper = nil
+            if self.isRunning && self.settings.output.showsOnTV { self.startKeeper(refreshApp: false) }
+            self.tvAppReported(version, from: reporter)
+        }
+    }
+
+    /// Android TV olarak kaydedilmiş Samsung TV (#1862, CS-3C4DQ9): koşullar tutarsa kayıt Samsung'a çevrilir ("TV kaydı
+    /// düzeltildi: Android TV → Samsung"), bekçi Samsung yoluyla yeniden kurulur, ardından Samsung TV'nin yeni adresi
+    /// (`SamsungTVFollow`) ve güncelleme önerisi normal işler. iPhone, Windows ve Android ile aynı kural (`TVBrandRepair`).
+    private func repairSamsungRecord(saved: LGTV, reporter: String, recentOthers: Set<String>, version: String) {
+        let repair = repairTVBrand
+        Task { [weak self] in
+            let outcome = await repair(saved, reporter, recentOthers)
+            guard let self else { return }
+            guard let repaired = outcome.repaired else {
+                // Bağlanan Samsung değilse (Android TV'nin kendi uygulaması olabilir) satır yazılmaz.
+                guard case .refused(let reason) = outcome, reason != .reporterNotSamsung else { return }
+                self.samsungTVRefused(.savedNotSamsung(.androidTV), saved: saved.host, reporter: reporter)
+                self.tvBrandRepairRefused(reason, saved: saved.host, reporter: reporter)
+                return
+            }
+            // Arada kayıt değiştiyse (eşleşme kaldırıldı, başka TV seçildi) eski kayıt onarılmaz.
+            guard self.tv == saved else {
+                self.tvBrandRepairRefused(.recordChanged, saved: saved.host, reporter: reporter)
+                return
+            }
+            let line = TVBrandRepair.repairedLine(host: saved.host)
+            TVInstallLog.write(line)
+            SubtitleLog.write(line)
+            self.tvMoved(to: repaired, logged: true)
+            self.keeper?.stop()
+            self.keeper = nil
+            if self.isRunning && self.settings.output.showsOnTV { self.startKeeper(refreshApp: false) }
+            self.moveSamsungTV(saved: repaired, reporter: reporter, version: version)
+        }
+    }
+
+    /// TV kaydı onarılmadı: nedeni günlüğe (aynı adres ve neden oturumda bir kez).
+    private func tvBrandRepairRefused(_ refusal: TVBrandRepair.Refusal, saved: String, reporter: String) {
+        guard tvBrandRepairRefusals.shouldWrite(reporter: reporter, refusal: refusal) else { return }
+        let line = TVBrandRepair.refusedLine(refusal, saved: saved, reporter: reporter)
+        TVInstallLog.write(line)
+        SubtitleLog.write(line)
+    }
+
+    /// Samsung TV kaydı taşınmadı: nedeni günlüğe (aynı adres ve neden oturumda bir kez; iPhone, Windows, Android ile aynı).
+    private func samsungTVRefused(_ refusal: SamsungTVFollow.Refusal, saved: String, reporter: String) {
+        guard samsungTVRefusals.shouldWrite(reporter: reporter, refusal: refusal) else { return }
+        let line = SamsungTVFollow.refusedLine(refusal, saved: saved, reporter: reporter)
+        TVInstallLog.write(line)
+        SubtitleLog.write(line)
+    }
+
     /// Yeni adreste bulunan TV kaydedilir; çeviri sürüyorsa TV bekçisi yeni adresle yeniden kurulur.
     private func adoptMovedTV(_ moved: LGTV, how: TVIdentity.Match? = nil) {
         tvMoved(to: moved, how: how)
@@ -3628,6 +3788,8 @@ final class AppModel: ObservableObject {
         pipeline.showSpeakerNames = settings.showSpeakerNames
         pipeline.applyWaits(from: settings)
         pipeline.echo = .shared
+        // Paketler hiç kullanılmıyorsa nedeni kaynak özetinde bir kez (oyun dili İngilizce değil, ayar kapalı; CS-23K2TN).
+        pipeline.packsUnusedReason = demoMode ? nil : PackLogSummary.unusedReason(settings)
         // Görev satırı altyazıya girmez; otomatik ekran yazısı açıksa "auto-mission" ek alanı olarak kendi yerinde ve özgün
         // stilinde gösterilir (Windows ile aynı). Kapalıysa ayrıca gösterilmez.
         missionRegion = nil
@@ -3996,10 +4158,17 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 let decodes = self.session?.pendingDecodes
                 let reads = ReadQueue.shared.backlogText
+                // Uygulamanın kendi hafızaları (CS-ESXRNP; iPhone ile aynı adlar).
+                var counts = (self.pipeline?.memoryCounts ?? []) + (self.regionWatcher?.memoryCounts ?? [])
+                if let detector = self.screenTextDetector { counts.append(.init("ekran yazısı adayı", detector.trackedCount)) }
+                let server = self.server
                 await Task.detached(priority: .utility) {
                     var dump = MemoryBreakdown.measure()
                     dump.decodePending = decodes
                     dump.readQueue = reads
+                    let textReads = VisionReader.inProcessReads
+                    dump.textReads = .init(count: textReads.count, megapixels: textReads.megapixels)
+                    dump.appCounts = counts + [.init("TV ek alanı", server.liveRegionCount)]
                     RemotePlayLog.write("Sağlık: \(dump.line)")
                 }.value
             }
@@ -4429,6 +4598,11 @@ final class AppModel: ObservableObject {
         // Ek alanlar altyazıyla aynı OCR kuyruğunu kullanır; saniyede bir tur yeterlidir.
         // Kullanıcının ek alanı yoksa bilinen oyunun hazır alanları (GameAreaPresets; ör. GTA 6 yardım kutusu ve mesajlar).
         // Telefon görünüyorsa (`seen`) ekran yazısı ve kenar bildirimi telefona çizilmez; telefonun okunması ayarla (`pose`).
+        // Isı yüksekken telefon kapalıyken GTA 6 telefon araması seyrekleşir (`ReadPace.phoneSearchFactor`, CS-3KAQR6;
+        // iPhone ve Android aynı).
+        let thermal = ReadPace.thermalLevel()
+        gamePhoneTracker?.thermal = thermal
+        pipeline?.thermal = thermal
         let tracking = DispatchTime.now().uptimeNanoseconds
         let tracked = autoreleasepool { gamePhoneTracker?.sample(frame, now: capturedAt) }
         // Telefon izlemenin süresi ek alanların aşama süreleri satırına (StageTiming; Android ve Windows aynı).
@@ -4509,6 +4683,12 @@ final class AppModel: ObservableObject {
             return made
         }()
         screenTextDetector = detector
+        // Çözücü kareleri reddederken bulucu seyrekleşir (#1803): kare işi çözücüyle aynı işlemciyi yoruyor.
+        let pace = session?.decoderStrained == true ? ScreenTextDetector.strainedPace : 1
+        if detector.pace != pace {
+            detector.pace = pace
+            SubtitleLog.write(ScreenTextDetector.paceLine(pace != 1))
+        }
         if !screenTextBusy, detector.due(capturedAt) {
             screenTextBusy = true
             // Hazır alanlar (GTA 6 yardım/mesaj köşesi) dışlanmaz: üstlerine taşan yazı (haritanın konum kartı) tek alan
@@ -4562,9 +4742,21 @@ final class AppModel: ObservableObject {
         server.latestTVAppVersion = bundledVersionForTV ?? services.bundledTVAppVersion
     }
 
+    /// Süren sunucu açılışı: açılıştaki OBS açılışı (`startServerForViewers`) ile "Başlat" üst üste gelirse ikincisi
+    /// bekler; aynı sunucu iki kez açılıp yedek porta geçmez.
+    private var serverStarting: Task<Void, Error>?
+
     private func startServer() async throws {
         shareLatestTVAppVersion()
         guard !serverStarted else { return }
+        if let running = serverStarting { return try await running.value }
+        let opening = Task { @MainActor in try await self.openServer() }
+        serverStarting = opening
+        defer { serverStarting = nil }
+        try await opening.value
+    }
+
+    private func openServer() async throws {
         do {
             // 8787 doluysa sunucu kendisi sabit yedek portlara (8790, 8791) geçer; TV uygulaması onları da arar (#1709).
             serverPort = try await server.start()

@@ -115,6 +115,9 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
     public var hdmiInput: Int?
     /// Katmanda TV resmi büyütüyor mu; yalnız Android TV uygulaması kullanır. TV'ye `overlayZoom`.
     public var overlayZoom: TVOverlayZoom
+    /// "Sıkı örtü (iç boşluksuz)": "Üstünü örtsün"de kutu İngilizce satıra tam oturur, yazının dikey iç boşluğu yok (TV ve
+    /// OBS çizer). Varsayılan kapalı: örtüde de olağan iç boşluk. TV'ye `tightCover`; eski TV uygulaması tanımaz.
+    public var tightCover: Bool
 
     public static let defaultBackgroundColor = "#101014"
 
@@ -123,7 +126,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
                 textColor: SubtitleTextColor = .white, displayMode: TVDisplayMode = .auto, stackPrevious: Bool = true,
                 backgroundColor: String = SubtitleStyle.defaultBackgroundColor, textHex: String? = nil, nameColorMode: NameColorMode = .speaker,
                 nameHex: String? = nil, characterColors: [String: String] = [:], nameOnly: Bool = false, hdmiInput: Int? = nil,
-                overlayZoom: TVOverlayZoom = .auto) {
+                overlayZoom: TVOverlayZoom = .auto, tightCover: Bool = false) {
         self.fontSize = fontSize
         self.bottomPercent = bottomPercent
         self.placement = placement
@@ -142,11 +145,12 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
         self.nameOnly = nameOnly
         self.hdmiInput = hdmiInput
         self.overlayZoom = overlayZoom
+        self.tightCover = tightCover
     }
 
     private enum CodingKeys: String, CodingKey {
         case fontSize, bottomPercent, placement, background, backgroundShape, corners, bold, textColor, displayMode, stackPrevious
-        case backgroundColor, textHex, nameColorMode, nameHex, characterColors, nameOnly, hdmiInput, overlayZoom
+        case backgroundColor, textHex, nameColorMode, nameHex, characterColors, nameOnly, hdmiInput, overlayZoom, tightCover
     }
 
     /// Eski sürümün kaydettiği ayarlarda yeni alanlar yoktur; eksikler varsayılanla dolar.
@@ -173,6 +177,8 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
         nameOnly = (try? values.decodeIfPresent(Bool.self, forKey: .nameOnly)) ?? defaults.nameOnly
         hdmiInput = ((try? values.decodeIfPresent(Int.self, forKey: .hdmiInput)) ?? nil).flatMap { (1...4).contains($0) ? $0 : nil }
         overlayZoom = (try? values.decodeIfPresent(TVOverlayZoom.self, forKey: .overlayZoom)) ?? defaults.overlayZoom
+        // Eski kayıtta alan yok ya da bozuk: kapalı (olağan iç boşluk).
+        tightCover = (try? values.decodeIfPresent(Bool.self, forKey: .tightCover)) ?? defaults.tightCover
     }
 
     /// Bizim çizdiğimiz kutunun köşe yarıçapı: "Köşeli"de 0, yoksa `radius`.
@@ -190,7 +196,7 @@ public struct SubtitleStyle: Codable, Equatable, Sendable {
          "background": max(0, min(100, background)), "backgroundShape": backgroundShape.rawValue, "corners": corners.rawValue, "bold": bold, "textColor": textColor.rawValue,
          "displayMode": displayMode.rawValue, "stackPrevious": stackPrevious,
          "backgroundColor": backgroundColor, "nameOnly": nameOnly, "wholeLine": nameColorMode == .line,
-         "overlayZoom": overlayZoom.rawValue]
+         "overlayZoom": overlayZoom.rawValue, "tightCover": tightCover]
             .merging(textHex.map { ["textHex": $0] } ?? [:]) { $1 }
             .merging(hdmiInput.map { ["hdmiInput": $0] } ?? [:]) { $1 }
     }
@@ -231,6 +237,10 @@ public final class SubtitleServer: @unchecked Sendable {
     private var clients: [ObjectIdentifier: NWConnection] = [:]
     /// OBS katmanı gibi TV olmayan izleyiciler: olayları alır ama "TV bağlı" sayısına katılmaz.
     private var viewers: Set<ObjectIdentifier> = []
+    /// Açık izleyicinin türü (`obs` / `viewer`), bu cihazdan mı bağlandığı, açıldığı an (ms) ve bağlanma satırının yazılıp
+    /// yazılmadığı (`ViewerLinkLog`; CS-JVARMM).
+    private var viewerLinks: [ObjectIdentifier: (kind: String, local: Bool, openedAt: Int, logged: Bool)] = [:]
+    private let viewerLog = ViewerLinkLog()
     private var lastStyle: SubtitleStyle?
     private var pingTimer: DispatchSourceTimer?
     /// Gösterilen ek alanların son `region` olayları (sunucunun kuyruğunda). TV yeniden bağlanınca bunlar yeniden
@@ -263,6 +273,9 @@ public final class SubtitleServer: @unchecked Sendable {
     public var onPairingRequest: (@Sendable (SubtitlePairing.Ticket) -> Void)?
     private var legacySeen = false
     public var onLegacyClient: (@Sendable () -> Void)?
+    /// OBS katmanı ya da ikinci ekran bağlandı (ana iş parçacığında; tür `obs` / `viewer`). Uygulama izleyici kullanıldığını
+    /// kaydeder: sonraki açılışta sunucu hemen açılır, OBS kaynağı her an yüklenebilir (CS-JVARMM).
+    public var onViewer: (@Sendable (String) -> Void)?
     public var accessKey: String { queue.sync { key } }
     public var hasLegacyClient: Bool { queue.sync { legacySeen } }
 
@@ -273,6 +286,7 @@ public final class SubtitleServer: @unchecked Sendable {
             for connection in clients.values { connection.cancel() }
             clients.removeAll()
             viewers.removeAll()
+            viewerLinks.removeAll()
             legacyClients.removeAll()
             linkIds.removeAll()
             ackMisses.removeAll()
@@ -638,6 +652,7 @@ public final class SubtitleServer: @unchecked Sendable {
             clients.values.forEach { $0.cancel() }
             clients.removeAll()
             viewers.removeAll()
+            viewerLinks.removeAll()
             legacyClients.removeAll()
             linkIds.removeAll()
             ackMisses.removeAll()
@@ -930,6 +945,9 @@ public final class SubtitleServer: @unchecked Sendable {
     /// ve masaüstünden aynı karede kalkar; geri gelirse yeniden gösterilir. Windows: SubtitleServer.Observe, Android:
     /// SubtitleServer.observe. `capturedAt`: karenin zamanı (`uptimeMs` saati); `ScreenPresence` bekleme sürelerini kare
     /// sayısıyla değil bununla ölçer (kare hızından bağımsız; CS-5NXRMB).
+    /// TV'ye yeniden gönderilmek üzere tutulan ek alan sayısı (bellek dökümü, CS-ESXRNP).
+    public var liveRegionCount: Int { queue.sync { liveRegions.count } }
+
     public func observe(_ frame: CGImage, capturedAt: Int? = nil) {
         observe(at: capturedAt) { box in ScreenPresence.patch(frame, box: box) }
     }
@@ -1235,9 +1253,12 @@ public final class SubtitleServer: @unchecked Sendable {
                 unreported = version.isEmpty
                 var peer = ""
                 if case let .hostPort(host, _) = connection.endpoint { peer = SubtitleAccess.tvHost(fromPeer: "\(host)") }
+                // TV uygulamasının sistemi (Tizen/webOS/Android TV): yanlış markayla kaydedilmiş TV'nin onarımı için (#1862).
+                TVAppPlatform.Registry.shared.record(host: peer, userAgent: request.userAgent)
                 if let handler = onTVAppVersion { DispatchQueue.main.async { handler(version, peer) } }
             }
-            openStream(connection, viewer: obs, legacy: unreported, cors: cors)
+            openStream(connection, viewer: obs, legacy: unreported, cors: cors,
+                       viewerKind: ViewerLinkLog.kind(request.parameter("viewer")))
         } else if method == "GET" && path == "/ack" {
             // TV'nin alındısı (bkz. ackTimeout). Bilinmeyen kimlik: sunucuda bu bağlantı yok, TV yeniden bağlanmalı.
             if let id = linkIds[request.parameter("c") ?? ""], clients[id] != nil {
@@ -1251,6 +1272,11 @@ public final class SubtitleServer: @unchecked Sendable {
             // TV uygulamasının olay satırı (TV 0.9.116; bkz. SubtitleAccess.TvEventLog): HDMI'nin yeniden kurulması,
             // sayfanın yenilenmesi, uygulamanın yeniden açılması nedeniyle günlüğe.
             if let line = tvEvents.line(message: request.parameter("m"), age: request.parameter("a"), now: Date()) { SubtitleLog.write(line) }
+            // LG'nin ekran satırı adresiyle saklanır: kurulum 1280x720 paket kararını ondan da verebilir (#1098).
+            if case let .hostPort(peer, _) = connection.endpoint {
+                LgHdPackage.remember(host: SubtitleAccess.tvHost(fromPeer: "\(peer)"),
+                                     event: SubtitleAccess.TvEventLog.clean(request.parameter("m")))
+            }
             respondAndClose(connection, status: "204 No Content", data: Data(), type: nil, cors: cors)
         } else if method == "GET" && path == "/obs" {
             respondAndClose(connection, status: "200 OK", data: Self.obsOverlay, type: "text/html; charset=utf-8", cors: cors)
@@ -1282,7 +1308,8 @@ public final class SubtitleServer: @unchecked Sendable {
         connection.send(content: Data(head.utf8) + data, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    private func openStream(_ connection: NWConnection, viewer: Bool = false, legacy: Bool = false, cors: String = "") {
+    private func openStream(_ connection: NWConnection, viewer: Bool = false, legacy: Bool = false, cors: String = "",
+                            viewerKind: String = "viewer") {
         var head = "HTTP/1.1 200 OK\r\n"
         head += "Content-Type: text/event-stream; charset=utf-8\r\n"
         head += "Cache-Control: no-cache\r\n"
@@ -1307,7 +1334,18 @@ public final class SubtitleServer: @unchecked Sendable {
         connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in })
 
         clients[id] = connection
-        if viewer { viewers.insert(id) } else {
+        if viewer {
+            viewers.insert(id)
+            // İzleyici (OBS, ikinci ekran) bağlandı: "altyazı OBS'e gitmiyor"da OBS'in bağlanıp bağlanmadığı görünsün
+            // (CS-JVARMM; Windows ve Android ile aynı satır, seyreltilir).
+            var local = false
+            if case let .hostPort(peer, _) = connection.endpoint { local = ViewerLinkLog.isLocal(peer: "\(peer)") }
+            let now = Self.uptimeMs()
+            let line = viewerLog.opened(kind: viewerKind, local: local, nowMs: now)
+            viewerLinks[id] = (viewerKind, local, now, line != nil)
+            if let line { SubtitleLog.write(line) }
+            if let handler = onViewer { DispatchQueue.main.async { handler(viewerKind) } }
+        } else {
             var host = ""
             if case let .hostPort(peer, _) = connection.endpoint { host = SubtitleAccess.tvHost(fromPeer: "\(peer)") }
             tvLinks[id] = (host, Self.uptimeMs(), nil)
@@ -1324,7 +1362,8 @@ public final class SubtitleServer: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self] _, _, isComplete, error in
             guard let self else { return }
             if isComplete || error != nil {
-                self.drop(connection, id: id, why: error.map { "okuma hatası: \($0)" } ?? "TV kapattı")
+                let closed = self.viewers.contains(id) ? "izleyici kapattı" : "TV kapattı"
+                self.drop(connection, id: id, why: error.map { "okuma hatası: \($0)" } ?? closed)
             } else {
                 self.watchForClose(connection, id: id)
             }
@@ -1339,6 +1378,13 @@ public final class SubtitleServer: @unchecked Sendable {
             SubtitleLog.write(Self.tvClosedLine(why: why, host: link.host, openSeconds: (now - link.openedAt) / 1000,
                                                 ackSecondsAgo: link.ackAt.map { (now - $0) / 1000 }))
         }
+        if clients[id] != nil, let link = viewerLinks[id] {
+            let open = (Self.uptimeMs() - link.openedAt) / 1000
+            if ViewerLinkLog.logsClose(openedLogged: link.logged, openSeconds: open) {
+                SubtitleLog.write(ViewerLinkLog.closedLine(kind: link.kind, local: link.local, why: why ?? "kapatıldı", openSeconds: open))
+            }
+        }
+        viewerLinks[id] = nil
         tvLinks[id] = nil
         connection.cancel()
         viewers.remove(id)

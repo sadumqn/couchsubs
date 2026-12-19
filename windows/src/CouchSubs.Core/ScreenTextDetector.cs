@@ -25,6 +25,13 @@ public sealed class ScreenTextDetector
     private const int Words = Points / 64;
     /// <summary>İki örnek arasında en az bu kadar süre geçer (en çok 10 Hz).</summary>
     public const int SampleIntervalMs = 100;
+    /// <summary>Çözücü kareleri reddederken örnek aralığı bu kadar katlanır (#1803): bulucu kare iş parçacığını daha az yorar.</summary>
+    public const int StrainedPace = 3;
+
+    /// <summary>Seyrekleşme/normale dönüş günlük satırı (Mac/iPhone ve Android'de aynı).</summary>
+    public static string PaceLine(bool strained) => strained
+        ? $"otomatik ekran yazısı seyrekleşti: çözücü kareleri reddediyor (örnek aralığı {SampleIntervalMs * StrainedPace} ms)"
+        : $"otomatik ekran yazısı normale döndü (örnek aralığı {SampleIntervalMs} ms)";
     /// <summary>Karo bu kadar süre durgun kalınca aday olur.</summary>
     public const int StableMs = 300;
     /// <summary>Alanın hiçbir karosu bu kadar süre aday olmazsa alan çıkar.</summary>
@@ -95,6 +102,12 @@ public sealed class ScreenTextDetector
     /// <summary>Örnek noktaları ve histogramı (her örnekte yeniden kullanılır; <see cref="ReadPoints(Frame, byte[], int[])"/>).</summary>
     private readonly byte[] points = new byte[Columns * Rows * Samples * Samples];
     private readonly int[] histogram = new int[256];
+
+    /// <summary>
+    /// Son örnekte okunan piksel sayısı (yalnız testler için): kare boyundan bağımsız olarak Columns×Rows×Samples² kalmalı
+    /// (tam çözünürlükte okumaya dönüş testte süreye bakmadan yakalanır).
+    /// </summary>
+    internal int LastPixelsRead { get; private set; }
     /// <summary>Soluk görüntünün açılması (<see cref="DimTone"/>, #1385).</summary>
     private readonly DimTone tone = DimTone.Full();
 
@@ -136,7 +149,18 @@ public sealed class ScreenTextDetector
     private readonly object gate = new();
     private readonly Tile[] tiles = new Tile[Columns * Rows];
     private readonly List<Tracked> tracked = [];
+
+    /// <summary>İzlenen aday alan sayısı (bellek dökümü, CS-ESXRNP).</summary>
+    public int TrackedCount { get { lock (gate) return tracked.Count; } }
     private long? lastSample;
+    private int pacing = 1;
+
+    /// <summary>Örnek aralığı çarpanı (1 = normal, <see cref="StrainedPace"/> = çözücü zorlanıyor).</summary>
+    public int Pace
+    {
+        get { lock (gate) return pacing; }
+        set { lock (gate) pacing = Math.Max(1, value); }
+    }
     private int counter;
     private bool menu;
     /// <summary>Menüye girildiği örnekteki bileşenlerin karoları: menü bunlar yerinde durdukça sürer (<see cref="IsMenu"/>).</summary>
@@ -185,7 +209,7 @@ public sealed class ScreenTextDetector
     /// <summary>Örnek zamanı geldi mi (son örnekten en az <see cref="SampleIntervalMs"/> geçti).</summary>
     public bool Due(long now)
     {
-        lock (gate) return lastSample is null || now - lastSample.Value >= SampleIntervalMs;
+        lock (gate) return lastSample is null || now - lastSample.Value >= SampleIntervalMs * pacing;
     }
 
     /// <summary>
@@ -218,7 +242,7 @@ public sealed class ScreenTextDetector
     {
         lock (gate)
         {
-            if (lastSample is { } last && now - last < SampleIntervalMs) return false;
+            if (lastSample is { } last && now - last < SampleIntervalMs * pacing) return false;
             lastSample = now;
             var before = Current();
             var anywhere = new bool[tiles.Length];
@@ -229,7 +253,7 @@ public sealed class ScreenTextDetector
             var surface = new bool[tiles.Length];
             var toneOf = new double[tiles.Length];
             // Soluk görüntü (#1385, DimTone): karenin parlaklık dağılımına bakılır; soluksa noktalar açılarak ölçülür.
-            ReadPoints(frame, points, histogram);
+            LastPixelsRead = ReadPoints(frame, points, histogram);
             if (tone.Observe(histogram, points.Length) is { } toneLine) notes.Add(toneLine);
             var table = tone.Table;
             // Soluk yazı kuralı yalnız gerçek siyahı olan (ya da açılmış) karede (DimTone.HasBlack).
@@ -440,12 +464,13 @@ public sealed class ScreenTextDetector
 
     /// <summary>
     /// Örnek noktalarının parlaklığı (karo karo, karo başına <see cref="Samples"/>×<see cref="Samples"/>; BGRA'dan tam
-    /// aralık) ve histogramı.
+    /// aralık) ve histogramı. Okunan piksel sayısını döndürür.
     /// </summary>
-    private static void ReadPoints(Frame frame, byte[] points, int[] histogram)
+    private static int ReadPoints(Frame frame, byte[] points, int[] histogram)
     {
         Array.Clear(histogram);
         var pixels = frame.Pixels;
+        var read = 0;
         for (var row = 0; row < Rows; row++)
             for (var column = 0; column < Columns; column++)
             {
@@ -465,9 +490,11 @@ public sealed class ScreenTextDetector
                         var luma = Math.Min(255, (299 * pixels[p + 2] + 587 * pixels[p + 1] + 114 * pixels[p]) / 1000);
                         points[at + sy * Samples + sx] = (byte)luma;
                         histogram[luma]++;
+                        read++;
                     }
                 }
             }
+        return read;
     }
 
     /// <summary>Bir karonun ölçümü (<see cref="Measure"/>).</summary>
@@ -799,6 +826,10 @@ public sealed class ScreenTextDetector
         }
         // Kâğıt kartı (#1774) tek başına menü kanıtıdır (eğitim kartı: arka plan kararır, kart ortada).
         if ((components.Count < MenuComponents && !card) || quietShare < MenuQuietShare) return false;
+        // Kâğıt kartı yerinde (#1774 g1035, Lies of P "Use Belt"): oyuncu kartı okurken hiçbir şey değişmiyor, menü
+        // MenuLifeMs (5 sn) dolunca bitiyor, kâğıt karoları aday olmaktan çıkıp kartın yazısı çevrilmiyordu (yalnız resmi
+        // alan kalıyordu, "yazı okunmadı"). Kart göründükçe menü sürer (harita düzeni gibi). Mac/iPhone ve Android aynı.
+        if (menu && card) return true;
         if (menu && components.Any(item => item.Tiles.Count(menuAnchors.Contains) >= KeepOverlap * item.Tiles.Count))
         {
             // Menüde bir şey değişmeden (gezinme, seçim) MenuLifeMs geçti: menü sayılmaz, altyazı yeniden gösterilir. Aynı

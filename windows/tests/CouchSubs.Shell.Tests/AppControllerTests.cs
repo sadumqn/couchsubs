@@ -306,6 +306,26 @@ internal sealed class FakeServices : IAppServices
         MovedAndroidTvAsked.Add(reporter);
         return Task.FromResult<(LgTv Tv, TvMatch How)?>(MovedAndroidTvHosts.Contains(reporter) ? (saved with { Host = reporter }, TvMatch.OnlyOne) : null);
     }
+    /// <summary>Samsung TV'nin yeni adresi (#1862): bağlanan adres buradaysa aynı TV o adrese geçmiş sayılır.</summary>
+    public HashSet<string> MovedSamsungTvHosts { get; } = [];
+    public List<string> MovedSamsungTvAsked { get; } = [];
+    public Task<(LgTv Tv, TvMatch How)?> FindMovedSamsungTvAsync(LgTv saved, string reporter)
+    {
+        MovedSamsungTvAsked.Add(reporter);
+        return Task.FromResult<(LgTv Tv, TvMatch How)?>(MovedSamsungTvHosts.Contains(reporter) ? (saved with { Host = reporter }, TvMatch.OnlyOne) : null);
+    }
+    /// <summary>8001'de Samsung olarak yanıt veren adresler (kayıtlı TV Samsung değilken günlük satırı için; CS-WPZ6CY).</summary>
+    public HashSet<string> SamsungReporters { get; } = [];
+    public Task<bool> ReporterIsSamsungTvAsync(string reporter) => Task.FromResult(SamsungReporters.Contains(reporter));
+    /// <summary>Android TV kaydı Samsung'a çevrilecek bağlanan adresler (#1862, CS-3C4DQ9); yoksa varsayılan davranış.</summary>
+    public Dictionary<string, TvBrandRepairOutcome> BrandRepairs { get; } = [];
+    public List<string> BrandRepairAsked { get; } = [];
+    public async Task<TvBrandRepairOutcome> RepairTvBrandAsync(LgTv saved, string reporter, IReadOnlySet<string> recentOthers)
+    {
+        BrandRepairAsked.Add(reporter);
+        if (BrandRepairs.TryGetValue(reporter, out var outcome)) return outcome;
+        return TvBrandRepairOutcome.Refused(await ReporterIsSamsungTvAsync(reporter) ? TvBrandRepairRefusal.NotTizen(null) : TvBrandRepairRefusal.ReporterNotSamsung);
+    }
     /// <summary>Kurulumun gittiği adresler.</summary>
     public List<string> InstallHosts { get; } = [];
     public Task<string> FetchDevKeyAsync(string host, string passphrase)
@@ -550,7 +570,7 @@ public class AppControllerTests
 
             File.WriteAllText(Path.Combine(directory.FullName, "community-test-game.json"),
                 """{"format":1,"id":"community-test-game","title":"Test Game","entries":{"ebf811f2fee9a8cc":"Yere yat!"}}""");
-            controller.ReloadGamePacks();
+            await controller.ReloadGamePacks();
 
             var pack = Assert.Single(controller.InstalledPacks);
             Assert.Equal("Test Game", pack.Title);
@@ -3632,6 +3652,117 @@ public class TvAppInstallTests
         Assert.Contains("Android TV yeni adreste: 192.168.1.40 → 192.168.1.41 (ağdaki tek TV)", fresh.InstallLog);
     }
 
+    /// <summary>
+    /// #1862 CS-KR3ECF: Samsung TV her gün yeni adres alıyordu (.182 → .172); TV uygulaması yeni adresten bağlanınca kayıt
+    /// taşınır, günlüğe "Samsung TV yeni adreste" yazılır ve eski TV uygulaması için güncelleme önerilir. Android TV kuralı
+    /// Samsung kaydında sorulmaz.
+    /// </summary>
+    [Fact]
+    public async Task SamsungTvAppConnectingFromANewAddressMovesTheSavedTvAndOffersTheUpdate()
+    {
+        var services = new FakeServices();
+        var store = new MemoryStore();
+        store.Save(StoreKeys.Tv, new LgTv("Salon TV", "192.168.1.182", TvBrand.Samsung));
+        services.Bundled[TvBrand.Samsung] = new BundledTvApp("CouchSubs-0.9.144.wgt", "0.9.144");
+        var controller = Make(services, store);
+        services.MovedSamsungTvHosts.Add("192.168.1.172");
+        controller.TvAppReported("0.9.88", "192.168.1.172");
+        for (var i = 0; i < 100 && controller.Tv?.Host != "192.168.1.172"; i++) await Task.Delay(10);
+        Assert.Equal(new LgTv("Salon TV", "192.168.1.172", TvBrand.Samsung), controller.Tv);
+        Assert.Contains("Samsung TV yeni adreste: 192.168.1.182 → 192.168.1.172 (ağdaki tek TV)", services.InstallLog);
+        Assert.Empty(services.MovedAndroidTvAsked);
+        Assert.Equal(["192.168.1.172"], services.MovedSamsungTvAsked);
+        for (var i = 0; i < 100 && controller.TvAppOutdated is null; i++) await Task.Delay(10);
+        Assert.Equal("0.9.88", controller.TvAppOutdated?.Installed);
+    }
+
+    [Fact]
+    public async Task SamsungStaysWhenTheReporterIsNotTheSameTv()
+    {
+        var services = new FakeServices();
+        var store = new MemoryStore();
+        store.Save(StoreKeys.Tv, new LgTv("Salon TV", "192.168.1.182", TvBrand.Samsung));
+        var controller = Make(services, store);
+        controller.TvAppReported("0.9.88", "192.168.1.172");
+        await Task.Delay(20);
+        Assert.Equal("192.168.1.182", controller.Tv?.Host);
+        Assert.Equal(["192.168.1.172"], services.MovedSamsungTvAsked);
+        Assert.Null(controller.TvAppOutdated);
+        // CS-WPZ6CY: taşınmayınca nedeni günlüğe yazılır; aynı adres ve neden bir kez.
+        const string line = "Samsung TV yeni adreste değil: bağlanan adres 8001'de Samsung TV olarak yanıt vermedi (kayıt 192.168.1.182, bağlanan 192.168.1.172)";
+        Assert.Contains(line, services.InstallLog);
+        controller.TvAppReported("0.9.88", "192.168.1.172");
+        await Task.Delay(20);
+        Assert.Single(services.InstallLog, entry => entry == line);
+    }
+
+    /// <summary>
+    /// CS-WPZ6CY (#1862): kayıt Android TV görünüyordu, Samsung TV yeni adresten bağlanınca Samsung kuralı denenmedi ve günlükte
+    /// iz kalmadı. Bağlanan adres 8001'de Samsung ise nedeni yazılır; Samsung değilse (Android TV'nin kendi uygulaması) sessiz.
+    /// </summary>
+    [Fact]
+    public async Task SavedAndroidTvWithASamsungReporterLogsWhyItWasNotMoved()
+    {
+        var services = new FakeServices();
+        var store = new MemoryStore();
+        store.Save(StoreKeys.Tv, new LgTv("Android TV", "192.168.1.172", TvBrand.AndroidTv));
+        var controller = Make(services, store);
+        services.SamsungReporters.Add("192.168.1.103");
+        controller.TvAppReported("0.9.143", "192.168.1.103");
+        controller.TvAppReported("0.9.143", "192.168.1.150");
+        for (var i = 0; i < 100 && !services.InstallLog.Any(entry => entry.StartsWith("Samsung TV yeni adreste değil")); i++) await Task.Delay(10);
+        await Task.Delay(20);
+        Assert.Equal(["Samsung TV yeni adreste değil: kayıtlı TV Samsung değil (Android TV) (kayıt 192.168.1.172, bağlanan 192.168.1.103)"],
+            services.InstallLog.Where(entry => entry.StartsWith("Samsung TV yeni adreste değil")));
+        Assert.Empty(services.MovedSamsungTvAsked);
+        Assert.Equal("192.168.1.172", controller.Tv?.Host);
+    }
+
+    /// <summary>
+    /// CS-3C4DQ9 (#1862): #1868'den önce Android'in ağ araması Samsung'u Android TV sayıyordu; kayıt Android TV kaldı. Bağlanan
+    /// TV uygulaması Samsung'da (8001 + Tizen) ve kayıtlı adreste Android TV yoksa kayıt Samsung'a çevrilir, "TV kaydı düzeltildi"
+    /// yazılır, ardından Samsung kuralı kaydı bağlanan adrese taşır ve güncelleme önerilir.
+    /// </summary>
+    [Fact]
+    public async Task SamsungSavedAsAndroidTvIsRepairedThenFollowed()
+    {
+        var services = new FakeServices();
+        var store = new MemoryStore();
+        store.Save(StoreKeys.Tv, new LgTv("Android TV", "192.168.1.172", TvBrand.AndroidTv, "uuid:dial"));
+        services.Bundled[TvBrand.Samsung] = new BundledTvApp("CouchSubs-0.9.144.wgt", "0.9.144");
+        var controller = Make(services, store);
+        services.BrandRepairs["192.168.1.103"] = TvBrandRepairOutcome.RepairedTo(new LgTv("Samsung 7 Series (55)", "192.168.1.172", TvBrand.Samsung));
+        services.MovedSamsungTvHosts.Add("192.168.1.103");
+        controller.TvAppReported("0.9.143", "192.168.1.103");
+        for (var i = 0; i < 200 && controller.Tv?.Host != "192.168.1.103"; i++) await Task.Delay(10);
+        Assert.Equal(new LgTv("Samsung 7 Series (55)", "192.168.1.103", TvBrand.Samsung), controller.Tv);
+        Assert.Equal(new LgTv("Samsung 7 Series (55)", "192.168.1.103", TvBrand.Samsung), store.Load<LgTv>(StoreKeys.Tv));
+        Assert.Contains("TV kaydı düzeltildi: Android TV → Samsung (adres 192.168.1.172)", services.InstallLog);
+        Assert.Contains("Samsung TV yeni adreste: 192.168.1.172 → 192.168.1.103 (ağdaki tek TV)", services.InstallLog);
+        Assert.DoesNotContain(services.InstallLog, entry => entry.StartsWith("Samsung TV yeni adreste değil"));
+        Assert.Equal(["192.168.1.103"], services.BrandRepairAsked);
+        Assert.Equal(["192.168.1.103"], services.MovedSamsungTvAsked);
+        for (var i = 0; i < 100 && controller.TvAppOutdated is null; i++) await Task.Delay(10);
+        Assert.Equal("0.9.143", controller.TvAppOutdated?.Installed);
+    }
+
+    [Fact]
+    public async Task AndroidTvRecordIsNotRepairedWhenAnAndroidTvAnswersAtTheSavedAddress()
+    {
+        var services = new FakeServices();
+        var store = new MemoryStore();
+        store.Save(StoreKeys.Tv, new LgTv("Android TV", "192.168.1.172", TvBrand.AndroidTv));
+        var controller = Make(services, store);
+        services.BrandRepairs["192.168.1.103"] = TvBrandRepairOutcome.Refused(TvBrandRepairRefusal.AndroidTvAtSaved);
+        controller.TvAppReported("0.9.143", "192.168.1.103");
+        const string line = "TV kaydı düzeltilmedi: kayıtlı adreste Android TV yanıt veriyor (kayıt 192.168.1.172, bağlanan 192.168.1.103)";
+        for (var i = 0; i < 100 && !services.InstallLog.Contains(line); i++) await Task.Delay(10);
+        Assert.Contains(line, services.InstallLog);
+        Assert.Contains("Samsung TV yeni adreste değil: kayıtlı TV Samsung değil (Android TV) (kayıt 192.168.1.172, bağlanan 192.168.1.103)", services.InstallLog);
+        Assert.Equal(new LgTv("Android TV", "192.168.1.172", TvBrand.AndroidTv), controller.Tv);
+        Assert.Empty(services.MovedSamsungTvAsked);
+    }
+
     [Fact]
     public async Task LgDoesNotFollowAnotherTvApp()
     {
@@ -3644,6 +3775,7 @@ public class TvAppInstallTests
         await Task.Delay(20);
         Assert.Equal("192.168.1.40", controller.Tv?.Host);
         Assert.Empty(services.MovedAndroidTvAsked);
+        Assert.Empty(services.MovedSamsungTvAsked);
     }
 
     /// <summary>Eski TV uygulaması bağlı (eksik değil) ve geliştirici modu kapalı: TV adımında Developer Mode adımları
@@ -3897,6 +4029,8 @@ internal sealed class FakeXbox(IReadOnlyList<XboxConsole> consoles) : IXboxServi
     public List<bool> LegacyFrameRateRequests { get; } = [];
     public event Action<string>? TokenUpdated { add { } remove { } }
     public void Clear() { }
+    public Action? ClosedForUpdate { get; set; }
+    public void CloseSessionsForUpdate() => ClosedForUpdate?.Invoke();
     public Task<XboxLoginChallenge> BeginLoginAsync() => throw new NotSupportedException();
     public Task<string> CompleteLoginAsync() => throw new NotSupportedException();
     public Task<IReadOnlyList<XboxConsole>> DiscoverAsync(string token) => Task.FromResult(consoles);

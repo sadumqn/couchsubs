@@ -24,6 +24,21 @@ final class OcrMisreadTests: XCTestCase {
         let accents: Accents
         struct Foreign: Decodable { let clean: [String]; let kept: [String]; let dropped: [String] }
         let foreign: Foreign
+        struct FuzzySearch: Decodable { let lines: [String] }
+        let fuzzySearch: FuzzySearch
+    }
+
+    /// Küçük harfli sözcükteki aksan okunurlukta iz değil (#1816) ama bulanık paket aramasında izdir: OCR'ın aksanlı okuduğu
+    /// İngilizce satır ("issüés") beta.126'daki gibi gevşek eşikle pakette bulunur (beta.127 gerilemesi).
+    func testAccentedMisreadsStayDamagedForPackSearch() throws {
+        let vectors = try vectors()
+        for line in vectors.fuzzySearch.lines {
+            XCTAssertFalse(PackFuzzy.damaged(line), line)
+            XCTAssertTrue(PackFuzzy.searchDamaged(line), line)
+        }
+        for line in vectors.foreign.clean { XCTAssertTrue(PackFuzzy.searchDamaged(line), line) }
+        for line in vectors.accents.clean { XCTAssertFalse(PackFuzzy.searchDamaged(line), line) }
+        for line in vectors.accents.damaged { XCTAssertTrue(PackFuzzy.searchDamaged(line), line) }
     }
 
     /// Küçük harfli İspanyolca sözcükteki aksan ("espérate") OCR izi değil; okunur İspanyolca karışık ya da kısa ünlemli
@@ -116,7 +131,7 @@ final class OcrMisreadTests: XCTestCase {
     /// Aynı yerde art arda gelen bozuk okunuş az önce çevrilen satırın yerine yeniden çevrilmez (GTA 5, CS-5EVH2Y).
     @MainActor
     func testMisreadVariantIsNotTranslatedAgain() async throws {
-        for vector in try vectors().variants {
+        for hold in [false, true] { for vector in try vectors().variants {
             var time = 0
             let image = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
@@ -124,13 +139,14 @@ final class OcrMisreadTests: XCTestCase {
             let frames = vector.reads.flatMap { Array(repeating: $0, count: 4) }
             let pipeline = SubtitlePipeline(reader: MisreadReader(frames), translator: translator, server: MisreadSender(),
                                             clock: { time })
+            pipeline.holdReadings = hold
             for _ in frames {
                 await pipeline.process(image, region: CropRegion())
                 await pipeline.waitForTranslations()
                 time += 150
             }
-            XCTAssertEqual(translator.requested, vector.requested, vector.reads.joined(separator: " | "))
-        }
+            XCTAssertEqual(translator.requested, vector.requested, "\(hold): " + vector.reads.joined(separator: " | "))
+        } }
     }
     #endif
 }

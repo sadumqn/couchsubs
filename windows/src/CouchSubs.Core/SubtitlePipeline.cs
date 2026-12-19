@@ -105,6 +105,11 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     /// (Mac/iPhone: misreadVariantMs, Android: MISREAD_VARIANT_MS).
     /// </summary>
     public const int MisreadVariantMs = 2000;
+    /// <summary>
+    /// Bu süre içinde aynı yerde gelen, az önce çevrilen adlı satırın adı düşmüş okunuşu (<see cref="IsShortenedReread"/>)
+    /// yeni satır değildir (Mac/iPhone: shortenedRereadMs, Android: SHORTENED_REREAD_MS).
+    /// </summary>
+    public const int ShortenedRereadMs = 3000;
     private const int RememberedPairs = 8;
     /// <summary>
     /// Bekletilen okuma (kaynak, yer, bekletilmeye başlandığı an, en çok bekleme, puanı, ilk okunduğu kare). Ölçümlerde
@@ -113,6 +118,11 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     private (string Source, TextBox? Box, long Since, int Wait, int Score, ReadInfo? Read)? held;
     /// <summary>Son çevrilen (motora ya da pakete giden) okuma, puanı ve zamanı.</summary>
     private (string Source, int Score, long At)? lastSent;
+    /// <summary>Çeviriye verilen son kart, önüne eklenen önceki kart ve zamanı (<see cref="CardContinuation"/>).</summary>
+    private (string Text, string? Lead, long At)? lastCard;
+    /// <summary>Çeviriye verilen son satırlar, yerleri ve zamanları (en çok <see cref="RecentLines"/>; SentencePart, #1735).</summary>
+    private readonly List<(string Source, TextBox? Box, long At)> recentSent = [];
+    internal const int RecentLines = 3;
     private long lastClearAt = long.MinValue;
 
     private readonly object gate = new();
@@ -185,6 +195,12 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     private int? lastReadMs;
     /// <summary>Son altyazı okumasının süresi (ms); ek alan okumaları buna göre kendini kısar (<see cref="ReadPressure"/>).</summary>
     public int? LastReadMs { get { lock (gate) return lastReadMs; } }
+
+    /// <summary>Hafızalarının eleman sayıları (bellek dökümü, CS-ESXRNP; iPhone/Mac/Android aynı adlar).</summary>
+    public IReadOnlyList<(string Name, int Count)> MemoryCounts
+    {
+        get { lock (gate) return [("sahne yazısı", sceneMemory.Count), ("çeviri kuyruğu", waiting.Count), ("satır çifti", pairs.Count)]; }
+    }
     /// <summary>Son işlenen karenin okuma bilgisi; o karede doğrulanan satırın isteğine eklenir (ölçümler için).</summary>
     private ReadInfo? currentRead;
 
@@ -253,6 +269,13 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         public bool Abandoned { get; set; }
         /// <summary>Satırın okunduğu kare (ölçümler için).</summary>
         public ReadInfo Read { get; init; }
+        /// <summary>
+        /// Üstteki satırlar az önce tek başına gösterildi, alttakiler başka konuşanın sözü (<see cref="LateReply"/>): iki parça
+        /// ayrı çevrilir. Değer üstteki satır sayısıdır.
+        /// </summary>
+        public int? ReplyAt { get; set; }
+        /// <summary>Önceki kartın süren cümlesi (<see cref="CardContinuation"/>): çeviriye bu satırın önüne eklenip birlikte gider.</summary>
+        public string? LeadIn { get; set; }
     }
 
     /// <summary>Süren ve sırada bekleyen istekler.</summary>
@@ -447,6 +470,9 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
 
     /// <summary>Satırların kaynağı (paket, önbellek, sözlük, aslı, motor) 30 sn'de bir tek satır (<see cref="TranslationSources"/>; CS-UPX35S).</summary>
     private readonly TranslationSources sources = new();
+
+    /// <summary>Paketlerin neden kullanılmadığı (<see cref="PackLogSummary.UnusedReason(string, bool, int?)"/>); kaynak özetinde paket 0 iken bir kez yazılır.</summary>
+    public string? PacksUnusedReason { get => sources.PacksUnused; set => sources.PacksUnused = value; }
 
     /// <summary>Gösterilen satırı kaynak özetine sayar; pencere dolduysa özet satırı günlüğe yazılır.</summary>
     private void CountSource(string origin, string? engine, string source)
@@ -1116,6 +1142,26 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             Write($"yeniden-okuma: {SubtitleLog.Excerpt(source)} az önce çevrilen satırın bozuk okunuşu, yeniden çevrilmedi");
             return null;
         }
+        // Adlı satırın adı düşmüş ya da sonu kalmış okunuşu ("Karim: Alright, Jason." → "Jason." → "Alright, Jason."), sonundaki
+        // "?" "0" okunmuş hali (#1735 g1212): aynı yerde kısa süre içinde gelirse yeni satır değildir. Mac/iPhone ve Android aynı.
+        if (lastSent is { } shortened && shortened.At > lastClearAt && now() - shortened.At < ShortenedRereadMs && SameSpot(box, LastBox)
+            && IsShortenedReread(source, shortened.Source))
+        {
+            lastSent = shortened with { At = now() };
+            Write($"yeniden-okuma: {SubtitleLog.Excerpt(source)} az önce çevrilen satırın adı ya da başı düşmüş okunuşu, yeniden çevrilmedi");
+            return null;
+        }
+        // Az önce gösterilen satırın (araya başka satır girmiş olsa da) cümle sınırından kesilmiş önü ya da sonu, tam satırdaki
+        // yerinde okununca yeni satır değildir ("Really? We gotta go!" → "We gotta go!" → "Really?"; #1735 g1406-1217).
+        // Mac/iPhone ve Android aynı.
+        var part = recentSent.FindLastIndex(sent => sent.At > lastClearAt && now() - sent.At < ShortenedRereadMs
+            && SentencePart.IsPartReread(source, box, sent.Source, sent.Box));
+        if (part >= 0)
+        {
+            recentSent[part] = recentSent[part] with { At = now() };
+            Write($"yeniden-okuma: {SubtitleLog.Excerpt(source)} az önce gösterilen satırın bir cümlesi, yeniden çevrilmedi");
+            return null;
+        }
         // Yeniden okuma denetimi gecikme eklemez; bekleme süreleri 0 olsa da çalışır.
         var enabled = PackLookup is not null || HoldWithoutPacks;
         if (PackOnly || !enabled) { LineLeft(); return Enqueue(source, box); }
@@ -1193,7 +1239,10 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             Write(request, $"konuşan adı okundu ({SubtitleLog.Excerpt(prefix.Name)}): çeviri adla gösterilecek, yeniden çevrilmedi");
             return true;
         }
-        if (lineOnScreen is not { } shown || shown != lastShown || LastPair is not { } last || SpeakerPrefix.Parse(last.Source) is not null
+        // Önceki satır dil notuyla başlıyorsa ("In Italian: Enough! Fuck!") konuşan adı onun önüne okunur ("Giorgio: In Italian:
+        // Enough! Fuck!"; #1735 g1245): aynı nottan sonra aynı cümleyse yine adın sonradan okunmasıdır, yeniden gösterilmez.
+        if (lineOnScreen is not { } shown || shown != lastShown || LastPair is not { } last
+            || SpeakerPrefix.Parse(last.Source) is { } before && before.Name != SpeakerPrefix.Parse(prefix.Body)?.Name
             || !SameSentence(prefix.Body, last.Source)) return false;
         var translated = SpeakerPrefix.Present(last.Translation, source, ShowSpeakerNames);
         Remember(shown, source, translated);
@@ -1238,7 +1287,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         {
             var extra = string.Join(' ', tokens[..count]);
             if (extra.Length > PrefixedRereadChars || !SameSentence(string.Join(' ', tokens[count..]), body)) continue;
-            if (extra.Any(char.IsLetter) && !PrefixedRereadEnds.Contains(extra[^1])) continue;
+            if (extra.Any(char.IsLetter) && !PrefixedRereadEnds.Contains(extra[^1]) && !IsLowercaseCrumb(extra, tokens[count])) continue;
             if (before is not null && SpeakerPrefix.Parse(source) is { } after
                 && !TextMatch.IsSimilar(TextMatch.Normalize(after.Name), TextMatch.Normalize(before.Name), 0.6)) return false;
             return true;
@@ -1255,13 +1304,43 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     }
 
     /// <summary>
-    /// İki noktası okunmamış konuşan adı olabilecek tek parça ("Andres", "Andre,"): 3-14 harf, büyük harfle başlar, küçük
+    /// <paramref name="source"/>, az önce çevrilen <paramref name="previous"/> satırının kısalmış okunuşu mu (GitHub #1735 g1212,
+    /// Windows beta.126 GTA 6): (1) adlı satırın adı düşmüş cümlesi ya da cümlenin sözcük sınırından başlayan sonu ("Karim:
+    /// Alright, Jason." ardından "Jason." ve "Alright, Jason."; "Omar: Man, I'm sorry." ardından "I'm sorry."); renkli ad ve
+    /// satırın solu bir iki karede okunmuyor, her parça yeni satır sayılıp yeniden çevriliyor, TV'de replik üç kez değişiyordu.
+    /// Okuma ad taşımamalı (başka konuşanın "Lucia: Jason." yanıtı yenidir), en az üç harf olmalı, olumsuzluk ya da sayı
+    /// eklememeli; önceki satır ad taşımıyorsa kural uygulanmaz ("I swear to God, you kill me!" / "You kill me!" ayrı satırdır).
+    /// (2) Cümle sonundaki "?" ya da "." tek "0"/"O"/"o" okunmuş aynı cümle ("These guys didn't think of that 0"). Süre ve yer
+    /// şartını hat koyar (<see cref="ShortenedRereadMs"/>). Mac/iPhone (isShortenedReread) ve Android aynı.
+    /// </summary>
+    internal static bool IsShortenedReread(string source, string previous)
+    {
+        if (source.Contains('\n')) return false;
+        var trimmed = source.Trim();
+        var before = previous.TrimEnd();
+        if (trimmed.Length > 2 && trimmed[^1] is '0' or 'O' or 'o' && char.IsWhiteSpace(trimmed[^2])
+            && before.Length > 0 && before[^1] is '?' or '.' or '!'
+            && TextMatch.Normalize(trimmed[..^1]) is { Length: > 0 } stem && stem == TextMatch.Normalize(before)) return true;
+        if (SpeakerPrefix.Parse(previous) is not { } named) return false;
+        // Adı düşen cümle kendisi dil notuyla başlıyorsa ("Giorgio: In Italian: Fine!…" ardından "In Italian: Fine!…"; #1735
+        // g1446) okuma ad taşıyor sayılır; cümlenin aynısıysa yeni satır değildir.
+        if (SpeakerPrefix.Parse(named.Body) is not null && TextMatch.Normalize(trimmed) == TextMatch.Normalize(named.Body)) return true;
+        if (SpeakerPrefix.Parse(source) is not null) return false;
+        var line = TextMatch.Normalize(trimmed);
+        var body = TextMatch.Normalize(named.Body);
+        if (line.Count(char.IsLetter) < 3 || body.Length == 0 || TextMatch.AddsMeaning(source, named.Body)) return false;
+        return line == body || body.EndsWith(" " + line, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// İki noktası okunmamış (virgül ya da ünlem okunan) konuşan adı olabilecek tek parça ("Andres", "Andre,", "Raul!"; #1735
+    /// g1212 "Raul! Money bags coming through."): 3-14 harf, büyük harfle başlar, küçük
     /// harf taşır, yalnız harf, tire ve kesme; sık sözcük (<see cref="OcrNoise.CommonWords"/>) ve ad olmayan başlık
     /// ("Okay", "Look", "Wait"; SpeakerPrefix) değil (<see cref="IsPrefixedReread"/>).
     /// </summary>
     private static bool IsBareName(string token)
     {
-        var core = token.TrimEnd(',');
+        var core = token.TrimEnd(',', '!');
         return core.Length is >= 3 and <= PrefixedRereadChars && char.IsUpper(core[0]) && core.Any(char.IsLower)
                && core.All(c => char.IsLetter(c) || c is '-' or '\'' or '’')
                && !OcrNoise.CommonWords.Contains(core.ToLowerInvariant()) && SpeakerPrefix.NameOnly(core + ":") is not null;
@@ -1274,6 +1353,18 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         var rows = body.Split('\n').Select(row => row.Trim()).Where(row => row.Length > 0).ToList();
         if (rows.Count < 2 || !rows.Any(row => SameSentence(after.Body, row))) return false;
         return before is null || TextMatch.IsSimilar(TextMatch.Normalize(after.Name), TextMatch.Normalize(before.Name), 0.6);
+    }
+
+    /// <summary>
+    /// Büyük harfle başlayan cümlenin önüne okunmuş küçük harfli çöp ("g icy You'll see…", "a I-ft Well, your pal…"; #1735
+    /// g1446): küçük harf ya da rakamla başlar, noktalama taşımaz. "Okay. Let's go." gibi başına gerçek cümle eklenen satır
+    /// yenidir. Mac/iPhone ve Android (isLowercaseCrumb) aynı.
+    /// </summary>
+    private static bool IsLowercaseCrumb(string extra, string next)
+    {
+        if (extra.Length == 0 || !(char.IsLower(extra[0]) || char.IsDigit(extra[0])) || extra.IndexOfAny(['.', ',', '!', '?', ';', '…']) >= 0)
+            return false;
+        return next.TrimStart('"', '\'', '“', '‘') is { Length: > 0 } opening && char.IsUpper(opening[0]);
     }
 
     /// <summary>Başa eklenen parçanın en çok uzunluğu (<see cref="IsPrefixedReread"/>).</summary>
@@ -1461,14 +1552,16 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     }
 
     /// <summary>
-    /// Bozuk okunan konuşan etiketi bilinen ada düzeltilir ya da atılır (SpeakerLabels, #1735). Mac/iPhone
+    /// Bozuk okunan konuşan etiketi bilinen ada düzeltilir ya da atılır, iki noktasız ad etikete döner (SpeakerLabels,
+    /// #1735, #1835). Mac/iPhone
     /// (repairingSpeakerLabels) ve Android (repairingSpeakerLabels) aynı.
     /// </summary>
     private Reading RepairingSpeakerLabels(Reading reading) => new(reading.Lines.Select(line =>
     {
         var (text, fix) = speakerLabels.Repair(line.Text);
         if (fix is null) return line;
-        var note = fix.Name is { } name
+        var note = fix.Name == fix.Label ? $"konuşan adı: \"{fix.Label}\" iki noktasız okundu, konuşan etiketi sayıldı"
+            : fix.Name is { } name
             ? $"konuşan adı: \"{fix.Label}:\" bilinen \"{name}:\" adının bozuk okunuşu, düzeltildi"
             : $"konuşan adı: \"{fix.Label}:\" bozuk okunmuş, bilinen bir ada benzemiyor, atıldı (cümle kaldı)";
         if (note != loggedLabelFix)
@@ -1487,7 +1580,22 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         var request = new Request(++lastRequested, source, box, session)
             { Read = read ?? currentRead ?? new ReadInfo(now(), null, null), EnqueuedAt = now() };
         lineOnScreen = request.Number;
+        if (lastSent is { } shown && shown.At > lastClearAt && now() - shown.At < LateReply.WithinMs
+            && LateReply.HeadLines(source, shown.Source) is { } head)
+        {
+            request.ReplyAt = head;
+            Write(request, "alttaki satır başka konuşanın sözü (üstteki az önce tek başına gösterildi): ayrı çevrilir");
+        }
+        if (request.ReplyAt is null && lastCard is { } card && now() - card.At < CardContinuation.WithinMs
+            && CardContinuation.LeadIn(source, card.Text, card.Lead) is { } lead)
+        {
+            request.LeadIn = lead;
+            Write(request, "önceki kartın süren cümlesi: iki kart birlikte çevrilir");
+        }
+        lastCard = (source, request.LeadIn, now());
         lastSent = (source, ReadingScore(source), now());
+        recentSent.Add((source, box, now()));
+        if (recentSent.Count > RecentLines) recentSent.RemoveRange(0, recentSent.Count - RecentLines);
         // Türkçe satır (harfleri bozulmuş da olsa) pakette aranmaz: paket anahtarları İngilizcedir; PS5'in Türkçe menü
         // satırı ("Yakin zamanda olu...") paketteki bozuk bir parçayla eşleşip "Yakın zamanda öldü." gösteriliyordu.
         if (SkipsTurkish && TurkishText.LooksTurkish(source))
@@ -1875,7 +1983,8 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     {
         var source = request.Source;
         var speaker = request.Prefix;
-        var input = speaker?.Body ?? source;
+        var body = speaker?.Body ?? source;
+        var input = request.LeadIn is { } lead ? $"{lead} {CardContinuation.Flat(body)}" : body;
         // Ayrılan ad çevirmene gitmez; cümle içinde geçtiğinde korunsun diye ayrıca bildirilir (#287).
         if (speaker is { } prefix) translator.NoteSpeaker(prefix.Name);
         var started = now();
@@ -1886,7 +1995,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         string sentence;
         try
         {
-            sentence = await translator.TranslateAsync(input, token);
+            sentence = await LateReply.TranslateAsync(input, request.ReplyAt, part => translator.TranslateAsync(part, token));
         }
         catch (Exception error)
         {
@@ -1999,6 +2108,8 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             waiting.Clear();
             held = null;
             lastSent = null;
+            lastCard = null;
+            recentSent.Clear();
             lastClearAt = long.MinValue;
             inFlightCancel?.Cancel();
             pairs.Clear();

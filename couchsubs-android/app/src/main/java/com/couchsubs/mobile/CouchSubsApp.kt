@@ -73,6 +73,12 @@ object Services {
             onUserToken = { settings.xboxUserToken = it?.serialize() })
     }
 
+    /** Xbox'ta açık olan oturumun kimliği (Keystore ile şifreli; #1876). */
+    val xboxOpenSession: com.couchsubs.mobile.xbox.XboxOpenSession by lazy {
+        com.couchsubs.mobile.xbox.XboxOpenSession(load = { settings.secrets.get("xboxOpenSession") },
+            save = { settings.secrets.put("xboxOpenSession", it) })
+    }
+
     /** Bu ve önceki oturumlarda çevrilen son 200 altyazı (history.json; "Geçmiş" ekranı, iPhone ile aynı). */
     var history = com.couchsubs.mobile.core.SubtitleHistory()
         private set
@@ -106,6 +112,8 @@ object Services {
 
     fun init(app: Application) {
         application = app
+        // LG'nin ekran satırı kalıcı: 1280x720 paket kararı uygulama yeniden açılınca da verilebilir (#1098 CS-PAPP76).
+        com.couchsubs.mobile.tv.lg.LgHdPackage.storeFile = File(app.filesDir, "lg-screens.txt")
         historyFile = File(app.filesDir, "history.json").also { file ->
             historyWriter.execute {
                 history = com.couchsubs.mobile.core.SubtitleHistory.load(file)
@@ -312,7 +320,9 @@ object Services {
     fun localPacksChanged() {
         packInfos.invalidate()
         packsVersion.value++
-        onLocalPacksChanged?.invoke()
+        // Çalışan çevirinin paketleri ana iş parçacığının dışında yeniden okunur (bütün paketleri çözmek saniyeler
+        // sürebilir; ekran donmasın, CS-E4NP92).
+        onLocalPacksChanged?.let { reload -> kotlin.concurrent.thread(name = "packs-reload", isDaemon = true) { reload() } }
     }
 
     fun deleteImportedPack(pack: ImportedPack) {

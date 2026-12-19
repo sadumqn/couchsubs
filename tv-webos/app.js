@@ -6,7 +6,7 @@
   'use strict';
 
   // TV uygulamasının sürümü: appinfo.json, tv-tizen/config.xml ve tv-android/app/build.gradle ile aynı tutulur.
-  var APP_VERSION = '0.9.143';
+  var APP_VERSION = '0.9.146';
   var t = window.t;
   var config = window.COUCHSUBS_CONFIG || {};
   var platform = window.COUCHSUBS_PLATFORM;
@@ -932,9 +932,30 @@
   // dışındaydı, yan başına çoğunlukla 40-160 piksel; yan payı 12'den 24 piksele çıksa yalnız ~8'i örtülürdü). Çeviri henüz
   // yok, satır başka: aynı çeviri denetimine (sameLineBox) girmez. Görev satırının yeri biliniyorsa örtü ona inmez. Eski
   // bilgisayar olayı göndermez, eski TV uygulaması yok sayar.
+  //
+  // Örtü hemen değil, çeviri COVER_GROW_DELAY_MS içinde gelmezse büyür (#1717, CS-6QFTRU). 0.9.143'ten beri örtü her
+  // motor satırında önce eski Türkçeyle boş bir siyah kutu olarak büyüyor, Türkçe ~0,3 sn sonra (DeepL ortanca 281 ms, %90'ı
+  // 406 ms) geliyordu: kullanıcı "önce siyah arka plan, sonra çeviri çiziliyor, geç" diye gördü. Çeviri bu sürede gelirse
+  // örtü doğrudan yeni satırın kutusuna oturur (showSubtitle bekleyen büyümeyi iptal eder); gecikirse İngilizce yine
+  // yanlardan görünmez.
+  var COVER_GROW_DELAY_MS = 500;
+  var coverGrowTimer = null;
+  function cancelCoverGrow() {
+    clearTimeout(coverGrowTimer);
+    coverGrowTimer = null;
+  }
   function coverNewLine(box) {
     var next = validBox(box);
     if (!next || placement !== 'cover' || SUBTITLE_BAND || shownParagraphs || !currentBox ||
+        $('subtitle').className === 'hidden') return;
+    cancelCoverGrow();
+    coverGrowTimer = setTimeout(function () {
+      coverGrowTimer = null;
+      growCover(next);
+    }, COVER_GROW_DELAY_MS);
+  }
+  function growCover(next) {
+    if (placement !== 'cover' || SUBTITLE_BAND || shownParagraphs || !currentBox ||
         $('subtitle').className === 'hidden') return;
     var shown = currentBox;
     var line = Math.max(next.bottom - next.top, shown.bottom - shown.top);
@@ -1244,24 +1265,36 @@
       var candidate = lines === 1 ? text : wrapBalance(words, lines);
       var width = lineWidths(el, candidate, size);
       if (!width || width > room) continue;
-      // Örtü varken yazının iç boşluğu yanlarda COVER_TEXT_PAD em, üstte ve altta yok (compactCoverText).
-      var area = Math.max(cover.width, width + 2 * COVER_TEXT_PAD * size) * Math.max(cover.height, size * ratio * lines);
+      // Yazının iç boşluğu (padX/padY, em) olağan kutuda ya da "Sıkı örtü"de compactCoverText'in verdiği.
+      var pad = coverTextPad();
+      var area = Math.max(cover.width, width + 2 * pad.x * size) * Math.max(cover.height, size * (ratio * lines + 2 * pad.y));
       if (!best || area < best.area * COVER_LINE_GAIN) best = { text: candidate, area: area };
     }
     return best ? { text: best.text, scale: 1 } : null;
   }
 
-  // "Örtsün"de zemini örtü verir, yazının kendi zemini saydamdır: style.css'teki iç boşluk (üstte ve altta 0.24em) ve
-  // 1.25 satır yüksekliği yalnız örtüyü büyütüyordu. 46 piksellik tek satır ~80 piksel tutuyor, 37-53 piksellik İngilizce
-  // satırın (GTA 6) ortasına konunca örtü altındaki görev satırına iniyordu. Örtü varken dikey iç boşluk yok, satır
-  // yüksekliği 1.0: en küçük konuşma boyunda (sayfa yüksekliğinin %2,2'si) tek satır İngilizce satırın içine sığar.
-  var COVER_TEXT_PAD = 0.3;
-  var COVER_LINE_HEIGHT = 1.0;
+  // "Örtsün"de yazının iç boşluğu ve satır yüksekliği olağan kutudaki gibidir (style.css #subtitle-text: 0.24em 0.5em,
+  // 1.25; üstteki önceki satırlarla aynı). #1720 (TV 0.9.137) örtü varken iç boşluğu tümüyle kaldırıp satır yüksekliğini
+  // 1.0 yapmıştı: örtü İngilizce satıra yalnız %0,3 payla oturduğundan görünen kutu Türkçeye yapışıyor, yazı kutunun
+  // kenarına değiyordu (Sinan Bey, TV 0.9.144). Yazı örtüye sığmazsa layout() alt kenarını örtünün alt kenarına oturtur,
+  // kutu yalnız yukarı büyür: görev satırına inmez. İsteyen Ayarlar › Altyazı › "Sıkı örtü (iç boşluksuz)" ile eski sıkı
+  // görünümü seçer (style.tightCover): dikey iç boşluk yok, yanlarda 0.3em, satır yüksekliği 1.0; en küçük konuşma boyunda
+  // tek satır İngilizce satırın içine sığar. Alanı göndermeyen bilgisayarda olağan boşluk.
+  var TIGHT_COVER_PAD_X = 0.3;
+  var TIGHT_COVER_LINE_HEIGHT = 1.0;
+  var NORMAL_TEXT_PAD = { x: 0.5, y: 0.24 };
+  var tightCover = false;
+  var tightCoverOn = false;
+
+  function coverTextPad() {
+    return tightCoverOn ? { x: TIGHT_COVER_PAD_X, y: 0 } : NORMAL_TEXT_PAD;
+  }
 
   function compactCoverText(on) {
     var el = $('subtitle-text');
-    el.style.padding = on ? '0 ' + COVER_TEXT_PAD + 'em' : '';
-    el.style.lineHeight = on ? String(COVER_LINE_HEIGHT) : '';
+    tightCoverOn = !!on && tightCover;
+    el.style.padding = tightCoverOn ? '0 ' + TIGHT_COVER_PAD_X + 'em' : '';
+    el.style.lineHeight = tightCoverOn ? String(TIGHT_COVER_LINE_HEIGHT) : '';
   }
 
   function coverSize(textId) {
@@ -1427,6 +1460,8 @@
   // replaces: bilgisayar bu satırı öncekinin uzamış ya da düzelmiş okuması saydı (bkz. replacesCurrent).
   function showSubtitle(text, duration, box, paragraphs, replaces, speakers) {
     var now = Date.now();
+    // Çeviri geldi: örtünün yeni satıra önden büyümesi gerekmez (bkz. coverNewLine).
+    cancelCoverGrow();
     var current = rawText('subtitle-text');
     // Ekrandaki çevirinin aynısı (bilgisayar "replace" ile ya da yeni satır diye göndermiş olsun): kutu büyümez.
     var reread = !paragraphs && $('subtitle').className !== 'hidden' && current === text && boxFromLine;
@@ -1484,6 +1519,7 @@
   // reason: yazıyı neyin kaldırdığı; panelde görünen süreyle birlikte sebebi gösterir.
   function hideSubtitle(reason) {
     clearTimeout(hideTimer);
+    cancelCoverGrow();
     if ($('subtitle').className !== 'hidden') {
       diag.lastHide = (reason || '?') + ' ' + (Date.now() - shownAt) + 'ms';
       renderDiag();
@@ -3596,6 +3632,8 @@
     // Köşe (TV uygulaması 0.9.132, #1613): "Köşeli"de altyazı kutusu, örtü ve bizim çizdiğimiz ekran yazısı kutuları düz
     // dikdörtgen (style.css body.square). Alanı göndermeyen eski bilgisayarda yuvarlak kalır.
     setBodyClass('square', style.corners === 'square');
+    // "Sıkı örtü" (TV uygulaması 0.9.146): örtüde yazının iç boşluğu yok (compactCoverText). Göndermeyen bilgisayarda kapalı.
+    tightCover = style.tightCover === true;
     if (typeof style.background === 'number') {
       var alpha = Math.max(0, Math.min(100, style.background)) / 100;
       // Zemin saydamsa yazıya sert kontur eklenir (style.css, body.thin-bg).

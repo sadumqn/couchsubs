@@ -109,6 +109,20 @@ public enum OcrNoise {
             tokens[tokens.count - 1] = last
             changed = true
         }
+        // Satır ortasında sözcüğe yapışık, kapanışı olmayan açılış ("so you can be (together."; #1735 g1219, Windows beta.127
+        // GTA 6): yazı tanımanın uydurmasıdır, çeviride Türkçenin ortasında "(" kalıyordu. Yalnız küçük harfle süren sözcüğe
+        // yapışık ve satırda (ya da okumanın öbür satırlarında) kapanışı yoksa atılır; "(I mean)", "(laughs)" kalır.
+        for index in 1..<tokens.count {
+            let token = tokens[index]
+            guard token.count >= 3, let open = token.first, open == "(" || open == "[" else { continue }
+            let next = token[token.index(after: token.startIndex)]
+            guard next.isLetter, next.isLowercase else { continue }
+            let close: Character = open == "(" ? ")" : "]"
+            let text = others + " " + tokens.joined(separator: " ")
+            guard text.filter({ $0 == open }).count > text.filter({ $0 == close }).count else { continue }
+            tokens[index].removeFirst()
+            changed = true
+        }
         guard changed, tokens.joined().contains(where: \.isLetter) else { return line }
         return tokens.joined(separator: " ")
     }
@@ -147,6 +161,20 @@ public enum OcrNoise {
         if tokens.count > 1, isBracketedLabel(tokens[0]) { return ([String(tokens[0].dropFirst())] + tokens.dropFirst()).joined(separator: " ") }
         let label = garbledLabel(tokens)
         if label > 0 { return tokens[label...].joined(separator: " ") }
+        // Renkli adın yalnız imden ("[:") ya da bir iki harf ve iki imden ("Fl.-") oluşan okunuşu ("[: Fuck everyone else,
+        // Lu.", "Fl.- Don't stop 'til Cuba."; #1735 g1747, Windows beta.127 GTA 6): ardından büyük harfle cümle başlıyorsa atılır.
+        if tokens.count > 1, isPunctuatedCrumb(tokens[0]), startsCapital(tokens[1]),
+           tokens[1...].contains(where: { $0.contains(where: \.isLowercase) }) {
+            return tokens[1...].joined(separator: " ")
+        }
+        let crumbs = lowercaseCrumbs(tokens)
+        if crumbs > 0 { return tokens[crumbs...].joined(separator: " ") }
+        // Konuşan adından sonra iki noktanın kapanan parantezli okunuşu ("Villi: I)' Copy that, L."; #1735 g1219): işaret atılır,
+        // ad kalır.
+        if tokens.count >= 3, isBareLabel(tokens[0]), isParenMark(tokens[1]),
+           tokens[2].drop(while: { "\"'“‘".contains($0) }).first?.isUppercase == true {
+            return ([tokens[0]] + tokens[2...]).joined(separator: " ")
+        }
         var marks = tokens.count >= 3 && tokens[0] == "I" && tokens[1] == "I" ? 2 : 0
         var digit = false
         while marks < 4, marks < tokens.count - 1, let kind = leadingMark(tokens[marks]) ?? nameMark(tokens, at: marks) {
@@ -158,16 +186,78 @@ public enum OcrNoise {
         if marks > 1, tokens[marks - 1] == "Y", tokens[marks].first(where: \.isLetter)?.isLowercase == true { marks -= 1 }
         let rest = Array(tokens[marks...])
         let first = rest[0]
+        // Önceki altyazının süren cümlesinin önündeki ad kırıntısı ("I. it's probably the last one…", "i; has been for
+        // nothing.", "L] it's not even…"; #1735 g1029): cümle küçük harfle sürer, yalnız kırıntı atılır.
+        // Birden çok işaret parçasından sonra küçük harfle süren cümle ("II ill', • so we'll cross that one first."; #1735 g1245):
+        // önceki altyazının süreni, aynı cümle işaretle yeniden çevrilip TV'de tekrar ediyordu. Parçalardan biri madde imi ya da
+        // noktalama taşımalı ("Ill be there" gibi tek sözcük kalır); rakam işaretinde uygulanmaz.
+        if marks >= 2, !digit, rest.count >= 2, first.first?.isLetter == true, first.first?.isLowercase == true,
+           tokens[..<marks].contains(where: { $0.contains(where: { bullets.contains($0) || markPunctuation.contains($0) || markJunk.contains($0) }) }) {
+            return rest.joined(separator: " ")
+        }
+        if marks == 1, rest.count >= 2, isContinuationMark(tokens[0]),
+           first.first(where: \.isLetter)?.isLowercase == true, first.first?.isLetter == true {
+            return rest.joined(separator: " ")
+        }
         guard let letter = first.first(where: \.isLetter), letter.isUppercase,
               first.drop(while: { "\"'“‘([¿¡".contains($0) }).first == letter else { return line }
         let speaker = first.hasSuffix(":")
         if !speaker && !first.contains(where: \.isLowercase) && first.filter(\.isLetter).count > 1 { return line }
-        if rest.count > 1 && !speaker && !rest.dropFirst().contains(where: { $0.first(where: \.isLetter)?.isLowercase == true }) {
+        if rest.count > 1 && !speaker && !rest.dropFirst().contains(where: { $0.first(where: \.isLetter)?.isLowercase == true })
+            && (digit || !hasSentenceBreak(rest)) {
             return line
         }
         if digit && !SubtitleStabilizer.endsSentence(line) { return line }
         return rest.joined(separator: " ")
     }
+
+    /// Büyük harfle başlayan cümlenin önündeki küçük harfli kırıntı ("10 i Oh shit…", "g icy You'll see…", "o As soon we sign…",
+    /// "lar Nah, I don't wanna…", "is And if anything…"; GitHub #1735 g1446, Windows beta.127 GTA 6): renkli konuşan adı ya da
+    /// konuşma işareti küçük harf ve rakam parçaları olarak okunuyor, cümleyle birlikte çeviriye gidiyordu. Bir iki parça, her biri
+    /// en çok dört küçük harf ya da rakam, noktalamasız, en az biri harf taşır; ardından gelen sözcük cümle başı sözcüğüdür
+    /// (`sentenceOpeners`; "Oh", "Yeah", "As", "And", "You'll") ve cümle en az iki sözcük. Ad ve özel ad ("and Mia, your
+    /// mamma.", "or Dardan and…", "my God.") ve "I" ("and I said") cümle başı sayılmaz; kırıntıyı yineleyen sözcük ("no No")
+    /// dokunulmaz. Atılacak parça sayısı, yoksa 0. Windows (LowercaseCrumbs) ve Android (lowercaseCrumbs) aynı.
+    static func lowercaseCrumbs(_ tokens: [String]) -> Int {
+        for count in 1...2 where tokens.count >= count + 2 {
+            let crumbs = tokens[..<count]
+            guard crumbs.allSatisfy({ (1...4).contains($0.count) && $0.allSatisfy { $0.isASCII && ($0.isLowercase || $0.isNumber) } })
+            else { return 0 }
+            let next = tokens[count]
+            guard crumbs.contains(where: { $0.contains(where: \.isLetter) }), next.first?.isUppercase == true else { continue }
+            var word = next.lowercased().replacingOccurrences(of: "’", with: "'")
+            while let end = word.last, ",.!?…".contains(end) { word.removeLast() }
+            guard sentenceOpeners.contains(word), !crumbs.contains(where: { $0 == word }) else { return 0 }
+            return count
+        }
+        return 0
+    }
+
+    /// Cümle başında büyük harfle gelen sık sözcükler (`lowercaseCrumbs`). "I", ad, "it", "the", "this", "that" yok (satır ortasında da
+    /// büyük harfle yazılabilir). Windows ve Android aynı liste.
+    static let sentenceOpeners: Set<String> = [
+        "oh", "ah", "uh", "um", "hm", "hmm", "mm", "hey", "yeah", "yes", "yep", "no", "nah", "nope", "well", "okay", "ok",
+        "alright", "so", "and", "but", "see", "look", "listen", "maybe", "as", "you", "you're", "you'll", "you've", "we",
+        "we're", "we'll", "they", "they're", "what", "why", "how", "where", "who", "when", "come", "c'mon",
+        "let's", "please", "wait", "now", "just", "shit", "fuck", "damn", "there", "here", "don't", "can't",
+    ]
+
+    /// Parçalar arasında cümle sonu var mı ("There. That's Mile Zero."; #1735 g1110): başlık ("II Fast Furious") değil,
+    /// küçük harfle başlayan sözcüğü olmayan cümlelerdir. Kısaltma ("Mr.", "Dr.") cümle sonu sayılmaz. Windows
+    /// (HasSentenceBreak) ve Android (hasSentenceBreak) aynı.
+    static func hasSentenceBreak(_ tokens: [String]) -> Bool {
+        guard tokens.count > 1 else { return false }
+        for index in 0..<(tokens.count - 1) {
+            let word = String(tokens[index].reversed().drop(while: { "\"'”’)".contains($0) }).reversed())
+            guard let end = word.last, ".!?".contains(end) else { continue }
+            let stem = word.filter(\.isLetter)
+            guard stem.count >= 2, !sentenceAbbreviations.contains(stem.lowercased()) else { continue }
+            if tokens[index + 1].drop(while: { "\"'“‘".contains($0) }).first?.isUppercase == true { return true }
+        }
+        return false
+    }
+
+    private static let sentenceAbbreviations: Set<String> = ["mr", "mrs", "ms", "dr", "st", "jr", "sr", "vs"]
 
     /// Bozuk okunmuş konuşan adı: satırın başında en çok üç parça, `garbledLabelChars` karakter, iki noktayla (ya da harfe
     /// yapışık madde imiyle) biten ama geçerli ad olmayan etiket. GTA 6'da aksanlı renkli ad ("Andrés", "Lucia", "Elonzo")
@@ -181,30 +271,108 @@ public enum OcrNoise {
     /// parantezli açıklama ("(Sighs):") dokunulmaz; uzun küçük harfli parça ("Kat fill:") ve "Y ago:" da. Dönen değer
     /// atılacak parça sayısı (yoksa 0). Windows (OcrNoise.GarbledLabel) ve Android (OcrNoise.garbledLabel) aynı kuralı uygular.
     static func garbledLabel(_ tokens: [String]) -> Int {
+        // Renkli adın harfleri dik çizgi okunmuşsa ("I III I I a: It's now or never, Jay!"; #1735 g1709, Windows beta.127
+        // GTA 6) etiketin önünde çizgi parçaları dizilir; TV'de çevirinin başında "| | |" gibi görünüyordu. Bu dizi etikete
+        // sayılır ve etiket bozuktur.
+        let strokeCount = strokeRun(tokens)
+        let limit = max(3, strokeCount + 1)
         var count = 1
-        while count <= 3 && count < tokens.count {
+        while count <= limit && count < tokens.count {
             defer { count += 1 }
             let last = tokens[count - 1]
             let chars = Array(last)
             let bullet = chars.count > 1 && bullets.contains(chars[chars.count - 1]) && chars[chars.count - 2].isLetter
-            if !bullet && last.last != ":" && last.last != "：" { continue }
+            let paren = isParenColon(last)
+            if !bullet && !paren && last.last != ":" && last.last != "：" { continue }
             let label = tokens[..<count].joined(separator: " ")
             guard label.count <= garbledLabelChars, label.contains(where: \.isLetter) else { return 0 }
-            if !bullet && (0..<count).contains(where: { SpeakerPrefix.nameOnly(tokens[$0..<count].joined(separator: " ")) != nil }) {
+            // İki noktası kapanan parantez ve kesme okunan ad ("Vimta)' Southwest. Go.", "Villi-I)' Target is below.", "Wii
+            // MI-I)' Dinghy... set... go!"; #1735 g1219, Windows beta.127 GTA 6, renkli "Vinny:"): etikette açılış yoksa
+            // bozuk addır, atılır. Ardından büyük harfle başlayan, küçük harf taşıyan cümle gelmeli.
+            if paren {
+                guard !label.contains("("), !label.contains("[") else { return 0 }
+                let first = tokens[count].drop(while: { "\"'“‘¿¡".contains($0) })
+                guard first.first?.isUppercase == true,
+                      tokens[count...].contains(where: { $0.contains(where: \.isLowercase) }) else { return 0 }
+                return count
+            }
+            let questioned = tokens[..<count].contains(where: questionedLabel)
+            // Soru imli kırıntıdan sonra iki harfli "ad" ("R? II:") adın okunuşu değil, işaret kırıntısıdır.
+            if !bullet && (0..<count).contains(where: { start in
+                guard let name = SpeakerPrefix.nameOnly(tokens[start..<count].joined(separator: " ")) else { return false }
+                return !(questioned && name.filter(\.isLetter).count <= 2)
+            }) {
                 return 0
             }
             if label.first == "(" && label.trimmingCharacters(in: CharacterSet(charactersIn: ":：")).hasSuffix(")") { return 0 }
             let core = String(last.dropLast())
-            let garbled = bullet || tokens[..<count].contains(where: { $0.first?.isLetter != true })
+            let garbled = bullet || questioned || (count >= 3 && strokeCount >= count - 1)
+                || tokens[..<count].contains(where: { $0.first?.isLetter != true })
                 || (core.first?.isLowercase == true && (core.filter(\.isLetter).count <= 3 || core.contains("-"))
                     && !commonWords.contains(core.lowercased()))
             guard garbled else { return 0 }
             let first = tokens[count].drop(while: { "\"'“‘¿¡".contains($0) })
-            guard first.first?.isUppercase == true,
-                  tokens[count...].contains(where: { $0.contains(where: \.isLowercase) }) else { return 0 }
+            // Soru imli etiketten sonra cümle küçük harfle de sürebilir ("R? II: there is literally…"; #1735 g1212).
+            let opensSentence = first.first?.isUppercase == true
+                || (questioned && first.first?.isLowercase == true && count + 1 < tokens.count)
+            guard opensSentence, tokens[count...].contains(where: { $0.contains(where: \.isLowercase) }) else { return 0 }
             return count
         }
         return 0
+    }
+
+    /// İmli ad kırıntısı: bir iki harf ve ardından en az iki farklı im ("Fl.-", "I:-"; "Oh...", "Uh--" değil) ya da harfsiz, iki nokta taşıyan im dizisi
+    /// ("[:", "(:"). Windows (IsPunctuatedCrumb) ve Android (isPunctuatedCrumb) aynı.
+    private static func isPunctuatedCrumb(_ token: String) -> Bool {
+        let marks: Set<Character> = [".", "-", ":", ";", "_", "–", "—"]
+        guard (2...5).contains(token.count) else { return false }
+        if !token.contains(where: { $0.isLetter || $0.isNumber }) {
+            return token.contains(":") && token.allSatisfy { marks.contains($0) || "[]()".contains($0) }
+        }
+        let letters = token.prefix(while: \.isLetter).count
+        let tail = token.dropFirst(letters)
+        return (1...2).contains(letters) && tail.count >= 2 && tail.allSatisfy { marks.contains($0) } && Set(tail).count >= 2
+    }
+
+    private static func startsCapital(_ token: String) -> Bool {
+        guard let first = token.drop(while: { "\"'“‘¿¡".contains($0) }).first else { return false }
+        return first.isLetter && first.isUppercase
+    }
+
+    /// Satır başındaki yalnız dik çizgiden ("I", "III", "l", "|", "1") oluşan parçaların sayısı; en çok beş. Windows
+    /// (StrokeRun) ve Android (strokeRun) aynı.
+    private static func strokeRun(_ tokens: [String]) -> Int {
+        var run = 0
+        while run < 5 && run < tokens.count && (1...3).contains(tokens[run].count) && tokens[run].allSatisfy({ strokes.contains($0) }) {
+            run += 1
+        }
+        return run
+    }
+
+    /// Etiket parçasında soru imi: sözcüğün içinde ("Ra?ul:") ya da en çok iki harfli kırıntının sonunda ("R?"). Adın renkli
+    /// harfleri "?" okunuyor ("R? II: there is literally something wrong with you."; GitHub #1735 g1212, Windows beta.126 GTA 6).
+    /// Gerçek soru sözcüğü ("What?", "Why?") etiket kırıntısı sayılmaz. Windows (QuestionedLabel) ve Android aynı.
+    private static func questionedLabel(_ token: String) -> Bool {
+        var core = token
+        while core.last == ":" || core.last == "：" { core.removeLast() }
+        guard let mark = core.firstIndex(of: "?") else { return false }
+        return core.index(after: mark) != core.endIndex || core.filter(\.isLetter).count <= 2
+    }
+
+    /// Konuşan adının iki noktası kapanan parantez ve kesme okunmuş sonu ("Vimta)'", "MI-I)'", "I)’"; #1735 g1219).
+    /// Windows (IsParenColon) ve Android (isParenColon) aynı.
+    private static func isParenColon(_ token: String) -> Bool {
+        let chars = Array(token)
+        return chars.count >= 3 && "'’".contains(chars[chars.count - 1]) && ")]".contains(chars[chars.count - 2])
+    }
+
+    /// Addan sonra kalan, iki noktanın kapanan parantezli okunuşu: en çok üç dik çizgi ya da tire ve ")'" ("I)'", "I-I)'").
+    /// Windows (IsParenMark) ve Android (isParenMark) aynı.
+    private static func isParenMark(_ token: String) -> Bool {
+        guard isParenColon(token) else { return false }
+        let core = token.dropLast(2)
+        return (1...3).contains(core.count) && core.allSatisfy { strokes.contains($0) || markJunk.contains($0) }
+            && core.contains(where: { strokes.contains($0) })
     }
 
     /// Bozuk ad etiketinin en çok uzunluğu (`garbledLabel`).
@@ -314,6 +482,13 @@ public enum OcrNoise {
     private static func nameMark(_ tokens: [String], at index: Int) -> Bool? {
         var token = tokens[index]
         if isLooseMark(token, afterMark: index > 0) { return false }
+        // Noktalamalı tek harf ("I.", "I:", "L]") ardından küçük harfle süren sözcük: adın okunuşu, cümle öncekinden sürüyor.
+        if index == 0, isContinuationMark(token), index + 1 < tokens.count,
+           tokens[index + 1].first?.isLowercase == true { return false }
+        // Küçük "i" kırıntısından sonraki en çok iki harfli küçük parça ("i if Maybe... I kill you!"; #1735 g1029, renkli
+        // "Mattia:" adının okunuşu): ardından büyük harfle cümle başlatan sık sözcük gelirse o da kırıntıdır.
+        if index == 1, tokens[0] == "i", (1...2).contains(token.count), token.allSatisfy({ $0.isLetter && $0.isLowercase }),
+           index + 1 < tokens.count, startsSentence(tokens[index + 1]), !isPronounI(tokens[index + 1]) { return false }
         // Konuşan adının önündeki tek büyük simge harfi ("J Lucia: All that,"; #1576 beta.121).
         if token.count == 1, let c = token.first, c.isUppercase, let lower = c.lowercased().first, glyphLetters.contains(lower),
            index + 1 < tokens.count, isBareLabel(tokens[index + 1]) { return false }
@@ -324,6 +499,14 @@ public enum OcrNoise {
                   let first = tokens[index + 1].drop(while: { "\"'“‘".contains($0) }).first,
                   first.isLetter, first.isUppercase else { return nil }
             return false
+        }
+        // Renkli adın tek büyük harf okunuşu ("G Yeah, good idea.", "L. I mean, we've been…", "F - Yeah, I know.",
+        // "D, I got Maleek settled."; #1735 beta.127, GTA 6): ardından (tire atlanarak) büyük harfle başlayan sık sözcük ya da
+        // zamir gelirse işarettir. Ad ("J Lucia was here.", "J. Edgar") ve başlık kalır (Windows: OcrNoise.NameMark).
+        if isLetterMark(token) {
+            var after = index + 1
+            while after < tokens.count, isLooseMark(tokens[after], afterMark: true) { after += 1 }
+            return after < tokens.count && startsSentence(tokens[after]) ? false : nil
         }
         // Açılan parantezli "I" ("[I Whole world is just full…"; #1735 beta.125, GTA 6): satırda kapanışı yoksa renkli adın
         // okunuşudur, ardından gelen sözcük aynı koşulla (büyük harf, zamir değil) bakılır. "(I mean)", "(I Want You) is…"
@@ -339,10 +522,43 @@ public enum OcrNoise {
         guard next < tokens.count else { return nil }
         if token == "I," && next == index + 1 { return nil }
         let word = tokens[next]
-        if word == "I" || ["I'", "I’", "I-", "I–", "I—"].contains(where: { word.hasPrefix($0) }) { return nil }
+        // "I: I'm just doing me", "I. I'm gonna try Abe" (#1735 beta.127): tek iki nokta ya da tek noktadan sonra gelen zamir
+        // kekeleme değil, adın okunuşunun ardından başlayan cümledir. "I... I'm", "I - I don't know" kalır.
+        let named = (token == "I:" || token == "I.") && next == index + 1
+            && (word == "I" || word.hasPrefix("I'") || word.hasPrefix("I’"))
+        if !named && (word == "I" || ["I'", "I’", "I-", "I–", "I—"].contains(where: { word.hasPrefix($0) })) { return nil }
         guard let letter = word.drop(while: { "\"'“‘".contains($0) }).first, letter.isLetter, letter.isUppercase else { return nil }
         return false
     }
+
+    /// Renkli adın noktalamalı tek harf okunuşu ("I.", "I:", "i;", "L]"): İngilizcede ardından küçük harfle süren sözcük
+    /// gelemez. Virgül yok ("I, for one"). Windows (IsContinuationMark) ve Android (isContinuationMark) aynı.
+    static func isContinuationMark(_ token: String) -> Bool {
+        let chars = Array(token)
+        return chars.count == 2 && "IilL".contains(chars[0]) && ".:;]".contains(chars[1])
+    }
+
+    /// Zamir "I" ve kısaltmaları ("I", "I'm", "I'll").
+    private static func isPronounI(_ word: String) -> Bool {
+        word == "I" || word.hasPrefix("I'") || word.hasPrefix("I’")
+    }
+
+    /// Renkli adın tek büyük harf okunuşu: "G", "L.", "D,", "W:" (A, I, O, U, Y sözcük ya da başka kuralla ayrı).
+    private static func isLetterMark(_ token: String) -> Bool {
+        let chars = Array(token)
+        guard chars.count == 1 || chars.count == 2, "BCDEFGHJKLMNPQRSTVWXZ".contains(chars[0]) else { return false }
+        return chars.count == 1 || ".,:;".contains(chars[1])
+    }
+
+    /// Tek harf işaretinden sonra cümle başlatan sözcük: büyük harfli sık sözcük ya da zamir ("Yeah", "I", "He's", "In").
+    private static func startsSentence(_ word: String) -> Bool {
+        let core = word.drop(while: { "\"'“‘".contains($0) })
+        guard let first = core.first, first.isUppercase else { return false }
+        let stem = String(core.prefix(while: { $0.isLetter })).lowercased()
+        return commonWords.contains(stem) || sentencePronouns.contains(stem)
+    }
+
+    private static let sentencePronouns: Set<String> = ["i", "he", "she", "we", "they", "let", "nah", "uh"]
 
     /// Bir okumanın ne kadar sözcük gibi göründüğü: düzgün sözcüklerin harfleri artı, çöp ve karışık büyük-küçük
     /// harfli parçalar ("CESAREiVJütt'h") eksi sayılır (Windows: OcrNoise.Score).

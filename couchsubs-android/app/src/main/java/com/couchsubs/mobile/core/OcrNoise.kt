@@ -107,6 +107,19 @@ object OcrNoise {
             tokens[tokens.size - 1] = last
             changed = true
         }
+        // Satır ortasında sözcüğe yapışık, kapanışı olmayan açılış ("so you can be (together."; #1735 g1219, Windows beta.127
+        // GTA 6): yazı tanımanın uydurmasıdır, çeviride Türkçenin ortasında "(" kalıyordu. Yalnız küçük harfle süren sözcüğe
+        // yapışık ve satırda (ya da okumanın öbür satırlarında) kapanışı yoksa atılır; "(I mean)", "(laughs)" kalır.
+        for (index in 1 until tokens.size) {
+            val token = tokens[index]
+            if (token.length < 3 || (token[0] != '(' && token[0] != '[') || !token[1].isLetter() || !token[1].isLowerCase()) continue
+            val open = token[0]
+            val close = if (open == '(') ')' else ']'
+            val text = others + " " + tokens.joinToString(" ")
+            if (text.count { it == open } <= text.count { it == close }) continue
+            tokens[index] = token.drop(1)
+            changed = true
+        }
         if (!changed || tokens.joinToString("").none { it.isLetter() }) return line
         return tokens.joinToString(" ")
     }
@@ -132,6 +145,40 @@ object OcrNoise {
     private const val GLYPH_LETTERS = "bcdefghjkmnpqrstvwxz"
 
     /**
+     * Büyük harfle başlayan cümlenin önündeki küçük harfli kırıntı ("10 i Oh shit…", "g icy You'll see…", "o As soon we sign…",
+     * "lar Nah, I don't wanna…", "is And if anything…"; GitHub #1735 g1446, Windows beta.127 GTA 6): renkli konuşan adı ya da
+     * konuşma işareti küçük harf ve rakam parçaları olarak okunuyor, cümleyle birlikte çeviriye gidiyordu. Bir iki parça, her
+     * biri en çok dört küçük harf ya da rakam, noktalamasız, en az biri harf taşır; ardından gelen sözcük cümle başı sözcüğüdür
+     * ([sentenceOpeners]; "Oh", "Yeah", "As", "And", "You'll") ve cümle en az iki sözcük. Ad ve özel ad ("and Mia, your
+     * mamma.", "or Dardan and…", "my God.") ve "I" ("and I said") cümle başı sayılmaz; kırıntıyı yineleyen sözcük ("no No")
+     * dokunulmaz. Atılacak parça sayısı, yoksa 0. Windows (LowercaseCrumbs) ve Mac/iPhone (lowercaseCrumbs) aynı.
+     */
+    internal fun lowercaseCrumbs(tokens: List<String>): Int {
+        for (count in 1..2) {
+            if (tokens.size < count + 2) break
+            val crumbs = tokens.take(count)
+            if (!crumbs.all { t -> t.length in 1..4 && t.all { it.code < 128 && (it.isLowerCase() || it.isDigit()) } }) return 0
+            val next = tokens[count]
+            if (crumbs.none { t -> t.any { it.isLetter() } } || !next.first().isUpperCase()) continue
+            val word = next.lowercase(java.util.Locale.ROOT).replace('’', '\'').trimEnd(',', '.', '!', '?', '…')
+            if (word !in sentenceOpeners || word in crumbs) return 0
+            return count
+        }
+        return 0
+    }
+
+    /**
+     * Cümle başında büyük harfle gelen sık sözcükler ([lowercaseCrumbs]). "I", ad, "it", "the", "this", "that" yok (satır ortasında da
+     * büyük harfle yazılabilir). Windows ve Mac/iPhone aynı liste.
+     */
+    internal val sentenceOpeners: Set<String> = setOf(
+        "oh", "ah", "uh", "um", "hm", "hmm", "mm", "hey", "yeah", "yes", "yep", "no", "nah", "nope", "well", "okay", "ok",
+        "alright", "so", "and", "but", "see", "look", "listen", "maybe", "as", "you", "you're", "you'll", "you've", "we",
+        "we're", "we'll", "they", "they're", "what", "why", "how", "where", "who", "when", "come", "c'mon",
+        "let's", "please", "wait", "now", "just", "shit", "fuck", "damn", "there", "here", "don't", "can't",
+    )
+
+    /**
      * Satır başındaki konuşma işaretinin yazıya dönmüş hali atılır: GTA 6 konuşan kişinin altyazısının soluna çubuk ya da
      * daire simgesi koyuyor, yazı tanıma onu "II", "ill .1", ";I..", "I'll", "0", "•" okuyordu ("II Let's go."). Bu hali
      * ayrı çevriliyor, TV'de cümlenin başında "II" görünüyor, aynı replik iki kez çevrilip işaretli ve işaretsiz okunuşu
@@ -148,6 +195,18 @@ object OcrNoise {
         if (tokens.size > 1 && isBracketedLabel(tokens[0])) return (listOf(tokens[0].drop(1)) + tokens.drop(1)).joinToString(" ")
         val label = garbledLabel(tokens)
         if (label > 0) return tokens.drop(label).joinToString(" ")
+        // Renkli adın yalnız imden ("[:") ya da bir iki harf ve iki imden ("Fl.-") oluşan okunuşu ("[: Fuck everyone else,
+        // Lu.", "Fl.- Don't stop 'til Cuba."; #1735 g1747, Windows beta.127 GTA 6): ardından büyük harfle cümle başlıyorsa atılır.
+        if (tokens.size > 1 && isPunctuatedCrumb(tokens[0]) && startsCapital(tokens[1]) &&
+            tokens.drop(1).any { token -> token.any { it.isLowerCase() } }
+        ) return tokens.drop(1).joinToString(" ")
+        val crumbs = lowercaseCrumbs(tokens)
+        if (crumbs > 0) return tokens.drop(crumbs).joinToString(" ")
+        // Konuşan adından sonra iki noktanın kapanan parantezli okunuşu ("Villi: I)' Copy that, L."; #1735 g1219): işaret atılır,
+        // ad kalır.
+        if (tokens.size >= 3 && isBareLabel(tokens[0]) && isParenMark(tokens[1]) &&
+            tokens[2].trimStart('"', '\'', '“', '‘').firstOrNull()?.isUpperCase() == true
+        ) return (listOf(tokens[0]) + tokens.drop(2)).joinToString(" ")
         var marks = if (tokens.size >= 3 && tokens[0] == "I" && tokens[1] == "I") 2 else 0
         var digit = false
         while (marks < 4 && marks < tokens.size - 1) {
@@ -160,14 +219,45 @@ object OcrNoise {
         if (marks > 1 && tokens[marks - 1] == "Y" && tokens[marks].firstOrNull { it.isLetter() }?.isLowerCase() == true) marks--
         val rest = tokens.drop(marks)
         val first = rest[0]
+        // Önceki altyazının süren cümlesinin önündeki ad kırıntısı ("I. it's probably the last one…", "i; has been for
+        // nothing.", "L] it's not even…"; #1735 g1029): cümle küçük harfle sürer, yalnız kırıntı atılır.
+        // Birden çok işaret parçasından sonra küçük harfle süren cümle ("II ill', • so we'll cross that one first."; #1735 g1245):
+        // önceki altyazının süreni, aynı cümle işaretle yeniden çevrilip TV'de tekrar ediyordu. Parçalardan biri madde imi ya da
+        // noktalama taşımalı ("Ill be there" gibi tek sözcük kalır); rakam işaretinde uygulanmaz.
+        if (marks >= 2 && !digit && rest.size >= 2 && first[0].isLetter() && first[0].isLowerCase() &&
+            tokens.take(marks).any { token -> token.any { it in BULLETS || it in MARK_PUNCTUATION || it in MARK_JUNK } }
+        ) return rest.joinToString(" ")
+        if (marks == 1 && rest.size >= 2 && isContinuationMark(tokens[0]) && first[0].isLetter() && first[0].isLowerCase()) {
+            return rest.joinToString(" ")
+        }
         val letter = first.firstOrNull { it.isLetter() } ?: return line
         if (!letter.isUpperCase() || first.trimStart('"', '\'', '“', '‘', '(', '[', '¿', '¡').firstOrNull() != letter) return line
         val speaker = first.endsWith(':')
         if (!speaker && first.none { it.isLowerCase() } && first.count { it.isLetter() } > 1) return line
-        if (rest.size > 1 && !speaker && rest.drop(1).none { word -> word.firstOrNull { it.isLetter() }?.isLowerCase() == true }) return line
+        if (rest.size > 1 && !speaker && rest.drop(1).none { word -> word.firstOrNull { it.isLetter() }?.isLowerCase() == true } &&
+            (digit || !hasSentenceBreak(rest))
+        ) return line
         if (digit && !SubtitleStabilizer.endsSentence(line)) return line
         return rest.joinToString(" ")
     }
+
+    /**
+     * Parçalar arasında cümle sonu var mı ("There. That's Mile Zero."; #1735 g1110): başlık ("II Fast Furious") değil,
+     * küçük harfle başlayan sözcüğü olmayan cümlelerdir. Kısaltma ("Mr.", "Dr.") cümle sonu sayılmaz. Mac/iPhone ve Windows aynı.
+     */
+    internal fun hasSentenceBreak(tokens: List<String>): Boolean {
+        for (index in 0 until tokens.size - 1) {
+            val word = tokens[index].trimEnd('"', '\'', '”', '’', ')')
+            if (word.isEmpty() || word.last() !in ".!?") continue
+            val stem = word.filter { it.isLetter() }
+            if (stem.length < 2 || stem.lowercase() in SENTENCE_ABBREVIATIONS) continue
+            val next = tokens[index + 1].trimStart('"', '\'', '“', '‘')
+            if (next.isNotEmpty() && next[0].isUpperCase()) return true
+        }
+        return false
+    }
+
+    private val SENTENCE_ABBREVIATIONS = setOf("mr", "mrs", "ms", "dr", "st", "jr", "sr", "vs")
 
     /**
      * Bozuk okunmuş konuşan adı: satırın başında en çok üç parça, [GARBLED_LABEL_CHARS] karakter, iki noktayla (ya da harfe
@@ -183,25 +273,100 @@ object OcrNoise {
      * Windows (OcrNoise.GarbledLabel) ve Mac/iPhone (OcrNoise.garbledLabel) aynı kuralı uygular.
      */
     internal fun garbledLabel(tokens: List<String>): Int {
+        // Renkli adın harfleri dik çizgi okunmuşsa ("I III I I a: It's now or never, Jay!"; #1735 g1709, Windows beta.127
+        // GTA 6) etiketin önünde çizgi parçaları dizilir; TV'de çevirinin başında "| | |" gibi görünüyordu. Bu dizi etikete
+        // sayılır ve etiket bozuktur.
+        val strokeCount = strokeRun(tokens)
+        val limit = maxOf(3, strokeCount + 1)
         var count = 1
-        while (count <= 3 && count < tokens.size) {
+        while (count <= limit && count < tokens.size) {
             val last = tokens[count - 1]
             val bullet = last.length > 1 && last.last() in BULLETS && last[last.length - 2].isLetter()
-            if (!bullet && last.last() != ':' && last.last() != '：') { count++; continue }
+            val paren = isParenColon(last)
+            if (!bullet && !paren && last.last() != ':' && last.last() != '：') { count++; continue }
             val label = tokens.take(count).joinToString(" ")
             if (label.length > GARBLED_LABEL_CHARS || label.none { it.isLetter() }) return 0
-            if (!bullet && (0 until count).any { start -> SpeakerPrefix.nameOnly(tokens.subList(start, count).joinToString(" ")) != null }) return 0
+            // İki noktası kapanan parantez ve kesme okunan ad ("Vimta)' Southwest. Go.", "Villi-I)' Target is below.", "Wii
+            // MI-I)' Dinghy... set... go!"; #1735 g1219, Windows beta.127 GTA 6, renkli "Vinny:"): etikette açılış yoksa bozuk
+            // addır, atılır. Ardından büyük harfle başlayan, küçük harf taşıyan cümle gelmeli.
+            if (paren) {
+                if ('(' in label || '[' in label) return 0
+                val opening = tokens[count].trimStart('"', '\'', '“', '‘', '¿', '¡')
+                return if (opening.firstOrNull()?.isUpperCase() == true &&
+                    tokens.drop(count).any { token -> token.any { it.isLowerCase() } }) count else 0
+            }
+            val questioned = tokens.take(count).any(::questionedLabel)
+            // Soru imli kırıntıdan sonra iki harfli "ad" ("R? II:") adın okunuşu değil, işaret kırıntısıdır.
+            if (!bullet && (0 until count).any { start ->
+                    val name = SpeakerPrefix.nameOnly(tokens.subList(start, count).joinToString(" "))
+                    name != null && !(questioned && name.count { it.isLetter() } <= 2)
+                }) return 0
             if (label.first() == '(' && label.trimEnd(':', '：').endsWith(")")) return 0
             val core = last.dropLast(1)
-            val garbled = bullet || tokens.take(count).any { !it.first().isLetter() } ||
+            val garbled = bullet || questioned || (count >= 3 && strokeCount >= count - 1) ||
+                tokens.take(count).any { !it.first().isLetter() } ||
                 (core.firstOrNull()?.isLowerCase() == true && (core.count { it.isLetter() } <= 3 || core.contains('-')) &&
                     core.lowercase(java.util.Locale.ROOT) !in commonWords)
             if (!garbled) return 0
             val first = tokens[count].trimStart('"', '\'', '“', '‘', '¿', '¡')
-            if (first.firstOrNull()?.isUpperCase() != true || tokens.drop(count).none { token -> token.any { it.isLowerCase() } }) return 0
+            // Soru imli etiketten sonra cümle küçük harfle de sürebilir ("R? II: there is literally…"; #1735 g1212).
+            val opensSentence = first.firstOrNull()?.isUpperCase() == true ||
+                (questioned && first.firstOrNull()?.isLowerCase() == true && count + 1 < tokens.size)
+            if (!opensSentence || tokens.drop(count).none { token -> token.any { it.isLowerCase() } }) return 0
             return count
         }
         return 0
+    }
+
+    /**
+     * İmli ad kırıntısı: bir iki harf ve ardından en az iki farklı im ("Fl.-", "I:-"; "Oh...", "Uh--" değil) ya da harfsiz, iki nokta taşıyan im dizisi
+     * ("[:", "(:"). Windows (IsPunctuatedCrumb) ve Mac/iPhone (isPunctuatedCrumb) aynı.
+     */
+    private fun isPunctuatedCrumb(token: String): Boolean {
+        val marks = ".-:;_–—"
+        if (token.length !in 2..5) return false
+        if (token.none { it.isLetterOrDigit() }) return ':' in token && token.all { it in marks || it in "[]()" }
+        val letters = token.takeWhile { it.isLetter() }.length
+        val tail = token.drop(letters)
+        return letters in 1..2 && tail.length >= 2 && tail.all { it in marks } && tail.toSet().size >= 2
+    }
+
+    private fun startsCapital(token: String): Boolean {
+        val first = token.trimStart('"', '\'', '“', '‘', '¿', '¡').firstOrNull() ?: return false
+        return first.isLetter() && first.isUpperCase()
+    }
+
+    /**
+     * Satır başındaki yalnız dik çizgiden ("I", "III", "l", "|", "1") oluşan parçaların sayısı; en çok beş. Windows
+     * (StrokeRun) ve Mac/iPhone (strokeRun) aynı.
+     */
+    private fun strokeRun(tokens: List<String>): Int {
+        var run = 0
+        while (run < 5 && run < tokens.size && tokens[run].length in 1..3 && tokens[run].all { it in STROKES }) run++
+        return run
+    }
+
+    /**
+     * Etiket parçasında soru imi: sözcüğün içinde ("Ra?ul:") ya da en çok iki harfli kırıntının sonunda ("R?"). Adın renkli
+     * harfleri "?" okunuyor ("R? II: there is literally something wrong with you."; GitHub #1735 g1212, Windows beta.126 GTA 6).
+     * Gerçek soru sözcüğü ("What?", "Why?") etiket kırıntısı sayılmaz. Windows (QuestionedLabel) ve Mac/iPhone aynı.
+     */
+    private fun questionedLabel(token: String): Boolean {
+        val core = token.trimEnd(':', '：')
+        val mark = core.indexOf('?')
+        if (mark < 0) return false
+        return mark < core.length - 1 || core.count { it.isLetter() } <= 2
+    }
+
+    /** Konuşan adının iki noktası kapanan parantez ve kesme okunmuş sonu ("Vimta)'", "MI-I)'", "I)’"; #1735 g1219). */
+    private fun isParenColon(token: String): Boolean =
+        token.length >= 3 && token.last() in "'’" && token[token.length - 2] in ")]"
+
+    /** Addan sonra kalan, iki noktanın kapanan parantezli okunuşu: en çok üç dik çizgi ya da tire ve ")'" ("I)'", "I-I)'"). */
+    private fun isParenMark(token: String): Boolean {
+        if (!isParenColon(token)) return false
+        val core = token.dropLast(2)
+        return core.length in 1..3 && core.all { it in STROKES || it in MARK_JUNK } && core.any { it in STROKES }
     }
 
     /** Bozuk ad etiketinin en çok uzunluğu ([garbledLabel]). */
@@ -318,6 +483,12 @@ object OcrNoise {
     private fun nameMark(tokens: List<String>, index: Int): Boolean? {
         var token = tokens[index]
         if (isLooseMark(token, index > 0)) return false
+        // Noktalamalı tek harf ("I.", "I:", "L]") ardından küçük harfle süren sözcük: adın okunuşu, cümle öncekinden sürüyor.
+        if (index == 0 && isContinuationMark(token) && index + 1 < tokens.size && tokens[index + 1][0].isLowerCase()) return false
+        // Küçük "i" kırıntısından sonraki en çok iki harfli küçük parça ("i if Maybe... I kill you!"; #1735 g1029, renkli
+        // "Mattia:" adının okunuşu): ardından büyük harfle cümle başlatan sık sözcük gelirse o da kırıntıdır.
+        if (index == 1 && tokens[0] == "i" && token.length in 1..2 && token.all { it.isLetter() && it.isLowerCase() } &&
+            index + 1 < tokens.size && startsSentence(tokens[index + 1]) && !isPronounI(tokens[index + 1])) return false
         // Konuşan adının önündeki tek büyük simge harfi ("J Lucia: All that,"; #1576 beta.121).
         if (token.length == 1 && token[0].isUpperCase() && token[0].lowercaseChar() in GLYPH_LETTERS &&
             index + 1 < tokens.size && isBareLabel(tokens[index + 1])) return false
@@ -326,6 +497,14 @@ object OcrNoise {
         if (token == "It:" || token == "lt:") {
             val first = tokens.getOrNull(index + 1)?.trimStart('"', '\'', '“', '‘')?.firstOrNull() ?: return null
             return if (first.isLetter() && first.isUpperCase()) false else null
+        }
+        // Renkli adın tek büyük harf okunuşu ("G Yeah, good idea.", "L. I mean, we've been…", "F - Yeah, I know.",
+        // "D, I got Maleek settled."; #1735 beta.127, GTA 6): ardından (tire atlanarak) büyük harfle başlayan sık sözcük ya da
+        // zamir gelirse işarettir. Ad ("J Lucia was here.", "J. Edgar") ve başlık kalır (Windows: OcrNoise.NameMark).
+        if (isLetterMark(token)) {
+            var after = index + 1
+            while (after < tokens.size && isLooseMark(tokens[after], true)) after++
+            return if (after < tokens.size && startsSentence(tokens[after])) false else null
         }
         // Açılan parantezli "I" ("[I Whole world is just full…"; #1735 beta.125, GTA 6): satırda kapanışı yoksa renkli adın
         // okunuşudur, ardından gelen sözcük aynı koşulla (büyük harf, zamir değil) bakılır. "(I mean)", "(I Want You) is…"
@@ -341,10 +520,38 @@ object OcrNoise {
         if (next >= tokens.size) return null
         if (token == "I," && next == index + 1) return null
         val word = tokens[next]
-        if (word == "I" || listOf("I'", "I’", "I-", "I–", "I—").any { word.startsWith(it) }) return null
+        // "I: I'm just doing me", "I. I'm gonna try Abe" (#1735 beta.127): tek iki nokta ya da tek noktadan sonra gelen zamir
+        // kekeleme değil, adın okunuşunun ardından başlayan cümledir. "I... I'm", "I - I don't know" kalır.
+        val named = (token == "I:" || token == "I.") && next == index + 1 &&
+            (word == "I" || word.startsWith("I'") || word.startsWith("I’"))
+        if (!named && (word == "I" || listOf("I'", "I’", "I-", "I–", "I—").any { word.startsWith(it) })) return null
         val letter = word.trimStart('"', '\'', '“', '‘').firstOrNull() ?: return null
         return if (letter.isLetter() && letter.isUpperCase()) false else null
     }
+
+    /**
+     * Renkli adın noktalamalı tek harf okunuşu ("I.", "I:", "i;", "L]"): İngilizcede ardından küçük harfle süren sözcük
+     * gelemez. Virgül yok ("I, for one"). Mac/iPhone (isContinuationMark) ve Windows (IsContinuationMark) aynı.
+     */
+    internal fun isContinuationMark(token: String): Boolean = token.length == 2 && token[0] in "IilL" && token[1] in ".:;]"
+
+    /** Zamir "I" ve kısaltmaları ("I", "I'm", "I'll"). */
+    private fun isPronounI(word: String): Boolean = word == "I" || word.startsWith("I'") || word.startsWith("I’")
+
+    /** Renkli adın tek büyük harf okunuşu: "G", "L.", "D,", "W:" (A, I, O, U, Y sözcük ya da başka kuralla ayrı). */
+    private fun isLetterMark(token: String): Boolean =
+        (token.length == 1 || token.length == 2) && token[0] in "BCDEFGHJKLMNPQRSTVWXZ" &&
+            (token.length == 1 || token[1] in ".,:;")
+
+    /** Tek harf işaretinden sonra cümle başlatan sözcük: büyük harfli sık sözcük ya da zamir ("Yeah", "I", "He's", "In"). */
+    private fun startsSentence(word: String): Boolean {
+        val core = word.trimStart('"', '\'', '“', '‘')
+        if (core.isEmpty() || !core[0].isUpperCase()) return false
+        val stem = core.takeWhile { it.isLetter() }.lowercase()
+        return stem in commonWords || stem in SENTENCE_PRONOUNS
+    }
+
+    private val SENTENCE_PRONOUNS = setOf("i", "he", "she", "we", "they", "let", "nah", "uh")
 
     /** Bir okumanın ne kadar sözcük gibi göründüğü; aynı karenin iki okumasından iyisini seçmek için. */
     fun score(text: String): Int {

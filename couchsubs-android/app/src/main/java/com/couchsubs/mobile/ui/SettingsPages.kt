@@ -177,11 +177,12 @@ fun SettingsPage(page: SettingsPageId, onBack: () -> Unit, onOpen: (SettingsPage
 
 /** Ayar birimi: başlık, altında denetim, en altta isteğe bağlı açıklama (Mac DSUnit gibi). */
 @Composable
-private fun SettingUnit(title: String?, note: String? = null, control: @Composable () -> Unit) {
+private fun SettingUnit(title: String?, note: String? = null, extraNote: String? = null, control: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.inline)) {
         title?.let { Text(it, style = Tokens.Type.headline, color = Tokens.Color.text) }
         control()
         note?.let { Caption(it) }
+        extraNote?.let { Caption(it) }
     }
 }
 
@@ -237,8 +238,10 @@ private fun TranslationPage(onOpen: (SettingsPageId) -> Unit, actions: SettingsA
             }
         }
         // Oyunun dili; çeviri her zaman Türkçeye (çevrimiçi motorlar yalnız İngilizce oyunları çevirir; iPhone ile aynı not).
+        // Oyun dili İngilizce değilken paketler hiç kullanılmaz (CS-23K2TN); Mac, iPhone ve Windows'ta aynı not.
         SettingUnit(stringResource(R.string.ss_game_language),
-            stringResource(if (engine != EngineChoice.FREE) R.string.set_language_note else R.string.ss_translated_into)) {
+            stringResource(if (engine != EngineChoice.FREE) R.string.set_language_note else R.string.ss_translated_into),
+            extraNote = if (language != "en") stringResource(R.string.ss_packs_english_only) else null) {
             val languages = AppSettings.GAME_LANGUAGES
             Segmented(languages.map { code -> stringResource(when (code) {
                 "ja" -> R.string.set_lang_ja
@@ -460,6 +463,14 @@ private fun PlacementTile() {
                 placements.indexOf(placement).coerceAtLeast(0)) {
                 placement = placements[it]
                 settings.tvPlacement = placement
+            }
+        }
+        // "Sıkı örtü": yalnız Örtsün'de görünür (OverlayCover.tightCoverShown; Mac, iPhone ve Windows ile aynı).
+        if (OverlayCover.tightCoverShown(placement)) {
+            var tight by remember { mutableStateOf(settings.tightCover) }
+            SwitchRow(stringResource(R.string.ss_tight_cover), stringResource(R.string.ss_tight_cover_note), tight) {
+                tight = it
+                settings.tightCover = it
             }
         }
         if (placement == SubtitlePlacement.FIXED) {

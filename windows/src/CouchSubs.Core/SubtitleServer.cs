@@ -61,6 +61,8 @@ public enum SubtitleCorners
 /// <param name="HdmiInput">Kurulumda seçilen TV girişi (1–4); yoksa null. TV'ye <c>hdmiInput</c>.</param>
 /// <param name="Corners">Kutunun köşeleri. TV'ye <c>corners</c> ("round"/"square"); eski TV uygulamaları tanımaz, yuvarlak çizer.</param>
 /// <param name="OverlayZoom">Katmanda TV resmi büyütüyor mu (Ayarlar › TV görüntüyü büyütüyor mu). TV'ye <c>overlayZoom</c>.</param>
+/// <param name="TightCover">"Sıkı örtü (iç boşluksuz)": "Üstünü örtsün"de kutu İngilizce satıra tam oturur, yazının dikey iç
+/// boşluğu yok (TV ve OBS çizer). Varsayılan kapalı; eski kayıtta da kapalı. TV'ye <c>tightCover</c>.</param>
 public sealed record SubtitleStyle(
     int FontSize = 46,
     int BottomPercent = 7,
@@ -79,7 +81,8 @@ public sealed record SubtitleStyle(
     bool NameOnly = false,
     int? HdmiInput = null,
     SubtitleCorners Corners = SubtitleCorners.Round,
-    TvOverlayZoom OverlayZoom = TvOverlayZoom.Auto)
+    TvOverlayZoom OverlayZoom = TvOverlayZoom.Auto,
+    bool TightCover = false)
 {
     public const string DefaultBackgroundColor = "#101014";
 
@@ -241,7 +244,19 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         public string Host { get; init; } = "";
         public long OpenedAt { get; } = Environment.TickCount64;
         public long? AckAt { get; set; }
+        /// <summary>İzleyicinin türü (<c>obs</c> / <c>viewer</c>; TV'de boş), bu cihazdan mı bağlandığı ve bağlanma satırının
+        /// yazılıp yazılmadığı (<see cref="ViewerLinkLog"/>).</summary>
+        public string ViewerKind { get; init; } = "";
+        public bool Local { get; init; }
+        public bool ViewerLogged { get; set; }
     }
+
+    /// <summary>İzleyici bağlantılarının günlük satırları (CS-JVARMM; seyreltilir).</summary>
+    private readonly ViewerLinkLog viewerLog = new();
+
+    /// <summary>OBS katmanı ya da ikinci ekran bağlandı (iş parçacığı havuzunda; tür <c>obs</c> / <c>viewer</c>). Uygulama
+    /// izleyici kullanıldığını kaydeder: sonraki açılışta sunucu hemen açılır, OBS kaynağı her an yüklenebilir.</summary>
+    public event Action<string>? ViewerConnected;
 
     /// <summary>TV akışı açıldı: günlük satırı (Mac/iPhone ve Android ile aynı metin).</summary>
     public static string TvOpenedLine(string host, int tvCount) => $"TV bağlandı: {(host.Length == 0 ? "?" : host)}, bağlı TV {tvCount}";
@@ -334,6 +349,9 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
     /// tv-webos/app.js REGION_LIFE_MS). Mac: SubtitleServer.liveRegions.
     /// </summary>
     private readonly SortedDictionary<string, SortedDictionary<string, object>> liveRegions = new(StringComparer.Ordinal);
+
+    /// <summary>TV'ye yeniden gönderilmek üzere tutulan ek alan sayısı (bellek dökümü, CS-ESXRNP).</summary>
+    public int LiveRegionCount { get { lock (gate) return liveRegions.Count; } }
     private Timer? regionTimer;
     /// <summary>Gösterilen ek alanların TV'de yenilenme aralığı (TV'deki 15 sn'lik ömrün üçte biri).</summary>
     internal TimeSpan RegionRefreshInterval { get; set; } = TimeSpan.FromSeconds(5);
@@ -1205,6 +1223,7 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
             {
                 // OBS katmanı ve ikinci ekran sayfası izleyicidir: TV sayılmaz, altyazı hedefi TV değilken de olayları alır.
                 var obs = request.Parameter("viewer") is "obs" or SecondScreen.Viewer;
+                var viewerKind = obs ? ViewerLinkLog.Kind(request.Parameter("viewer")) : "";
                 // Anahtarsız OBS sayfası eski bir OBS adresidir; TV uygulamasının eski olduğu anlamına gelmez.
                 if (legacy && !obs && Interlocked.Exchange(ref legacySeen, 1) == 0) LegacyClientConnected?.Invoke();
                 var unreported = false;
@@ -1213,9 +1232,12 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
                     var version = ParseTvAppVersion(request.Parameter("v"));
                     lock (gate) tvAppVersion = version;
                     unreported = version.Length == 0;
-                    TvAppVersionReported?.Invoke(version, tcp.Client.RemoteEndPoint is System.Net.IPEndPoint reporter ? SubtitleAccess.TvHost(reporter.Address) : "");
+                    var peer = tcp.Client.RemoteEndPoint is System.Net.IPEndPoint reporter ? SubtitleAccess.TvHost(reporter.Address) : "";
+                    // TV uygulamasının sistemi (Tizen/webOS/Android TV): yanlış markayla kaydedilmiş TV'nin onarımı için (#1862).
+                    global::CouchSubs.Core.LgTv.TvAppPlatforms.Record(peer, request.UserAgent);
+                    TvAppVersionReported?.Invoke(version, peer);
                 }
-                await OpenStream(tcp, obs, cors, checkedKey, obs ? null : ParseHdmiPort(request.Parameter("hdmi")), unreported);
+                await OpenStream(tcp, obs, cors, checkedKey, obs ? null : ParseHdmiPort(request.Parameter("hdmi")), unreported, viewerKind);
             }
             else if (method == "GET" && path == "/ack")
             {
@@ -1239,6 +1261,9 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
                 // TV uygulamasının olay satırı (TV 0.9.116; bkz. SubtitleAccess.TvEventLog): HDMI'nin yeniden kurulması,
                 // sayfanın yenilenmesi, uygulamanın yeniden açılması nedeniyle günlüğe.
                 if (tvEvents.Line(request.Parameter("m"), request.Parameter("a"), DateTime.UtcNow) is { } line) SubtitleLog.Write(line);
+                // LG'nin ekran satırı adresiyle saklanır: kurulum 1280x720 paket kararını ondan da verebilir (#1098).
+                if (tcp.Client.RemoteEndPoint is IPEndPoint tvPeer)
+                    LgTv.LgHdPackage.Remember(SubtitleAccess.TvHost(tvPeer.Address), SubtitleAccess.TvEventLog.Clean(request.Parameter("m")));
                 await RespondAndClose(tcp, "204 No Content", cors: cors);
             }
             else if (method == "GET" && path == "/obs") await RespondAndClose(tcp, ObsOverlay, "text/html; charset=utf-8", cors);
@@ -1303,7 +1328,8 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         tcp.Dispose();
     }
 
-    private async Task OpenStream(TcpClient tcp, bool viewer, string cors, string checkedKey, int? hdmi = null, bool legacy = false)
+    private async Task OpenStream(TcpClient tcp, bool viewer, string cors, string checkedKey, int? hdmi = null, bool legacy = false,
+                                  string viewerKind = "")
     {
         var head = new StringBuilder()
             .Append("HTTP/1.1 200 OK\r\n")
@@ -1316,6 +1342,8 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         {
             LinkId = viewer ? null : MakeLinkId(),
             Host = !viewer && tcp.Client.RemoteEndPoint is IPEndPoint peer ? SubtitleAccess.TvHost(peer.Address) : "",
+            ViewerKind = viewer ? (viewerKind.Length == 0 ? "viewer" : viewerKind) : "",
+            Local = viewer && ViewerLinkLog.IsLocal((tcp.Client.RemoteEndPoint as IPEndPoint)?.Address),
         };
         int count;
         lock (gate)
@@ -1338,6 +1366,16 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         await Write(client, head.ToString());
         // TV akışı açıldı: kopma satırıyla birlikte bağlantının ne zaman kurulduğu görünsün (dört platform aynı).
         if (!client.Viewer) SubtitleLog.Write(TvOpenedLine(client.Host, count));
+        else
+        {
+            // İzleyici (OBS, ikinci ekran) bağlandı: "altyazı OBS'e gitmiyor"da OBS'in bağlanıp bağlanmadığı görünsün (CS-JVARMM).
+            if (viewerLog.Opened(client.ViewerKind, client.Local, client.OpenedAt) is { } line)
+            {
+                client.ViewerLogged = true;
+                SubtitleLog.Write(line);
+            }
+            ViewerConnected?.Invoke(client.ViewerKind);
+        }
         ClientsChanged?.Invoke(count);
         await WatchForClose(client);
     }
@@ -1414,7 +1452,7 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
     private async Task WatchForClose(Client client)
     {
         var buffer = new byte[1024];
-        var why = "TV kapattı";
+        var why = client.Viewer ? "izleyici kapattı" : "TV kapattı";
         try
         {
             while (await client.Stream.ReadAsync(buffer) > 0) { }
@@ -1437,6 +1475,12 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
         {
             var now = Environment.TickCount64;
             SubtitleLog.Write(TvClosedLine(why, client.Host, (now - client.OpenedAt) / 1000, client.AckAt is { } ack ? (now - ack) / 1000 : null));
+        }
+        else if (client.Viewer)
+        {
+            var open = (Environment.TickCount64 - client.OpenedAt) / 1000;
+            if (ViewerLinkLog.LogsClose(client.ViewerLogged, open))
+                SubtitleLog.Write(ViewerLinkLog.ClosedLine(client.ViewerKind, client.Local, why ?? "kapatıldı", open));
         }
         client.Tcp.Dispose();
         ClientsChanged?.Invoke(count);
@@ -1513,6 +1557,7 @@ public sealed class SubtitleServer(int port = 8787, TimeSpan? pingInterval = nul
             ["setApart"] = setApart,
             ["stackPrevious"] = style.StackPrevious,
             ["textColor"] = style.TextColor.ToString().ToLowerInvariant(),
+            ["tightCover"] = style.TightCover,
         };
         // Yeni alanlar (TV 0.9.77+); eski TV tanımaz, eskisi gibi çizer.
         if (SubtitleStyle.Hex(style.TextHex) is { } text) json["textHex"] = text;

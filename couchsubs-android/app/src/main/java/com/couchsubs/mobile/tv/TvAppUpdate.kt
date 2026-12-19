@@ -104,6 +104,8 @@ object TvAppUpdate {
         if (!concernsInstalled(tv, host, version) { line -> InstallLog(File(context.filesDir, "tvinstall.log")).write(line) }) {
             // Android TV yeni adres almış olabilir: aynı TV ise kayıt taşınır, bildirim yeniden işlenir (#1757).
             AndroidTvFollow.reportedFromOther(context, host, version)
+            // Samsung TV yeni adres almış olabilir (#1862, CS-KR3ECF): aynı TV ise kayıt taşınır, güncelleme önerilir.
+            SamsungTvFollow.reportedFromOther(context, host, version)
             return
         }
         if (tv.brand == TvBrand.LG && lgRunningReported(context, tv, version)) return
@@ -273,7 +275,7 @@ object TvAppUpdate {
             TvBrand.LG -> {
                 val key = LgKeys(File(context.noBackupFilesDir, "lg")).load(tv.host) ?: return null
                 if (!LgInstaller.isDevModeOn(tv.host)) return null
-                val installer = LgInstaller(JschShell(tv.host, key), log = log)
+                val installer = LgInstaller(JschShell(tv.host, key), log = log, host = tv.host)
                 val version = installer.installedVersion()
                 renewLgSessionIfDue(tv.host, installer)
                 version

@@ -26,12 +26,156 @@ public static partial class LgHdPackage
         "/usr/bin/luna-send-pub -n 1 'luna://com.webos.service.tv.systemproperty/getSystemInfo' " +
         "'{\"keys\":[\"modelName\",\"UHD\",\"sdkVersion\"]}'";
 
-    public sealed record Screen(string? Model, bool? Uhd, string? SdkVersion, bool Hd)
+    /// <param name="Reported">Bilgi TV'deki CouchSubs'ın kendi bildiriminden mi (<see cref="ScreenOfReported"/>).</param>
+    public sealed record Screen(string? Model, bool? Uhd, string? SdkVersion, bool Hd, bool Reported = false)
     {
         /// <summary>Günlük satırı: "43LH590V-ZE, UHD false, sdk 03.70.50 → 1280x720".</summary>
         public string Summary =>
-            $"{Model ?? "?"}, UHD {(Uhd is { } uhd ? (uhd ? "true" : "false") : "?")}, sdk {SdkVersion ?? "?"} → {(Hd ? Resolution : "1920x1080")}";
+            $"{Model ?? "?"}, UHD {(Uhd is { } uhd ? (uhd ? "true" : "false") : "?")}, sdk {SdkVersion ?? "?"} → {(Hd ? Resolution : "1920x1080")}" +
+            (Reported ? " (TV uygulamasının bildirdiği)" : "");
+
+        /// <summary>Luna yanıtından hiçbir bilgi okunamadı.</summary>
+        public bool Unknown => Model is null && Uhd is null && SdkVersion is null;
     }
+
+    // #1098 (CS-MDNR92, 43LH590V-ZD, webOS 05.70.50): geliştirici kabuğundaki luna-send-pub bu TV'de getSystemInfo'ya
+    // yanıt vermiyordu; dört kurulumun dördünde de "?, UHD ?, sdk ? → 1920x1080" yazıldı, 1280x720 paket hiç kurulmadı ve
+    // sayfa yarım kaldı. TV'deki CouchSubs ise her açılışta kendi ekran satırını gönderiyor ("tv webOS 05.70.50
+    // 43LH590V-ZD cr38 dev 1920x1080 · mode in-app · scr 1280x720 …"). Satır TV'nin adresiyle saklanır; luna yanıtı boşsa
+    // kurulum kararı ondan verilir. Mac/iPhone ve Android'deki LgHdPackage aynı.
+    //
+    // #1098 CS-PAPP76: satır yalnız bellekte tutuluyordu; uygulama yeniden açılınca siliniyordu ve TV'deki CouchSubs
+    // satırını ancak altyazı sunucusuna bağlanınca (çeviri başlayınca) gönderiyor. Kurulum ondan önce yapılınca yine
+    // "?, UHD ?, sdk ? → 1920x1080" kuruldu. Satır artık kalıcı (%LOCALAPPDATA%\CouchSubs\lg-screens.json).
+    private static readonly object ReportGate = new();
+    private static Dictionary<string, string>? reports;
+
+    private static string ReportsPath => Path.Combine(AppDataPaths.Root, "lg-screens.json");
+
+    private static Dictionary<string, string> Reports
+    {
+        get
+        {
+            if (reports is not null) return reports;
+            reports = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (File.Exists(ReportsPath)
+                    && System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(ReportsPath)) is { } stored)
+                    foreach (var (host, line) in stored) reports[host] = line;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            return reports;
+        }
+    }
+
+    private static void SaveReports()
+    {
+        try
+        {
+            Directory.CreateDirectory(AppDataPaths.Root);
+            var temp = ReportsPath + ".tmp";
+            File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(Reports));
+            File.Move(temp, ReportsPath, overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>TV uygulamasının olay satırı (<c>/tvlog</c>): ekran satırıysa (<c>tv webOS …</c> / <c>screen … · webOS …</c>) adresiyle saklanır.</summary>
+    public static void Remember(string? host, string? line)
+    {
+        host = (host ?? "").Trim();
+        line ??= "";
+        if (host.Length == 0 || !(line.StartsWith("tv webOS", StringComparison.Ordinal) || line.StartsWith("screen ", StringComparison.Ordinal))
+            || !line.Contains("webOS", StringComparison.Ordinal)) return;
+        lock (ReportGate)
+        {
+            if (Reports.TryGetValue(host, out var known) && known == line) return;
+            if (!Reports.ContainsKey(host) && Reports.Count >= 16) Reports.Clear();
+            Reports[host] = line;
+            SaveReports();
+        }
+    }
+
+    /// <summary>Adresteki TV uygulamasının son ekran satırı; yoksa null.</summary>
+    public static string? Reported(string? host)
+    {
+        lock (ReportGate) return Reports.TryGetValue((host ?? "").Trim(), out var line) ? line : null;
+    }
+
+    internal static void ForgetReports()
+    {
+        lock (ReportGate)
+        {
+            Reports.Clear();
+            try { File.Delete(ReportsPath); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>Testler için: bellekteki satırlar bırakılır, sonraki okuma diskten (uygulamanın yeniden açılması gibi).</summary>
+    internal static void ReloadReports()
+    {
+        lock (ReportGate) reports = null;
+    }
+
+    /// <summary>
+    /// TV uygulamasının ekran satırı → karar; satırda webOS bilgisi yoksa null. Model 2016 (LH) / 2017 (LJ) Full HD serisiyse
+    /// ya da TV UHD değil, tarayıcısı Chromium 38 (webOS 3.x) ve grafik katmanı en çok 1280 genişse 1280x720.
+    /// </summary>
+    public static Screen? ScreenOfReported(string? line)
+    {
+        line ??= "";
+        var tokens = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var at = Array.IndexOf(tokens, "webOS");
+        if (at < 0) return null;
+        var version = at + 1 < tokens.Length && tokens[at + 1] != "·" ? tokens[at + 1] : null;
+        string? model = null;
+        if (at + 2 < tokens.Length)
+        {
+            var next = tokens[at + 2];
+            if (next != "·" && next != "dev" && next != "uhd" && !ChromeToken().IsMatch(next)) model = next;
+        }
+        static int? Number(string text, Regex pattern) =>
+            pattern.Match(text) is { Success: true } m && int.TryParse(m.Groups[1].Value, out var n) ? n : null;
+        var chrome = Number(line, ChromeNumber());
+        var screenWidth = Number(line, ScreenWidth());
+        var deviceWidth = Number(line, DeviceWidth());
+        bool? uhd = tokens.Contains("uhd") || (deviceWidth ?? 0) >= 3840 ? true : deviceWidth is not null ? false : null;
+        var fhdLine = model is not null && FhdLine().IsMatch(model);
+        var oldWebOs = chrome is > 0 and <= 38 && screenWidth is > 0 and <= 1280;
+        var hd = uhd != true && (fhdLine || oldWebOs);
+        return new Screen(model, uhd, version, hd, Reported: true);
+    }
+
+    /// <summary>
+    /// Luna yanıtı (<see cref="SystemInfoCommand"/>) ve TV uygulamasının ekran satırı → karar. Luna yanıtı bir şey söylüyorsa o
+    /// geçerlidir; hiçbir şey okunamadıysa TV uygulamasının satırı kullanılır.
+    /// </summary>
+    public static Screen ScreenOf(string reply, string? reported)
+    {
+        var fromReply = ScreenOf(reply);
+        return fromReply.Unknown && ScreenOfReported(reported) is { } fromTv ? fromTv : fromReply;
+    }
+
+    /// <summary>Okunamayan luna yanıtının günlüğe yazılacak kısa hali (denetim karakterleri boşluk, en çok 120 karakter).</summary>
+    public static string ReplyExcerpt(string? reply)
+    {
+        var flat = new string((reply ?? "").Select(c => c is '\n' or '\r' or '\t' ? ' ' : c).ToArray()).Trim(' ');
+        if (flat.Length == 0) return "boş";
+        return flat.Length > 120 ? flat[..120] + "…" : flat;
+    }
+
+    [GeneratedRegex(@"^cr\d+$")]
+    private static partial Regex ChromeToken();
+
+    [GeneratedRegex(@"\bcr(\d+)\b")]
+    private static partial Regex ChromeNumber();
+
+    [GeneratedRegex(@"\bscr (\d+)")]
+    private static partial Regex ScreenWidth();
+
+    [GeneratedRegex(@"\bdev (\d+)")]
+    private static partial Regex DeviceWidth();
 
     /// <summary>
     /// getSystemInfo yanıtı → karar. 2016 (LH) ve 2017 (LJ) Full HD serisi ya da UHD olmayan webOS 3.x TV 1280x720 alır;

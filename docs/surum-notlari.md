@@ -6,21 +6,18 @@ CouchSubs'ın yeni deneme sürümü. Türkçe dil desteği olmayan PS5 oyunları
 
 **Bu sürümde yeni**
 
-- **Ekranı çevir** (#1808, #1806): Çeviriler yazı ekrandayken kalkmıyor; hepsi kalkınca düğme yeniden "Ekranı çevir" oluyor.
-- **"Üstünü örtsün"** (#1800): Yeni satırın çevirisi beklenirken İngilizce yanlardan görünmüyor.
-- **Görev yazısı** (#1768): Görev yazısı her geri gelişinde yeniden altyazı olarak çıkmıyor, görev kutusunda kalıyor.
-- **Bozuk okunan satırlar** (#1793, #1798, #1799, #1805, #1764, #1807): İnce yazı tipindeki harf karışmaları onarılıyor; bozuk okunan konuşan adı bilinen ada düzeltiliyor; César, Andrés gibi aksanlı adlar ve oyunun uydurma adları altyazıyı bekletmiyor, okunur altyazı atılmıyor; satır sonuna yapışan ")" ve satır başındaki "[I" kalmıyor.
-- **GTA 6 haritası** (#1767, #1770): Harita açıkken mesaj alanı tuş çubuğunu yer adlarıyla karıştırmıyor; simgeli alt başlıklı harita kartları kart olarak tanınıyor, haritaya taşmıyor.
-- **GTA 6 telefonu ve menü** (#1778, #1771, #1812): İkiye bölünen "notifications turned off" notu "Defol!" diye çevrilmiyor; duraklatma menüsünde "Store" artık "Mağaza" ve simgesi örtülmüyor; R1 tuş simgesi ve bir harfi yanlış okunan tuş komutları doğru çevriliyor.
-- **Araç yazıları** (#1780, #1784): Araç rozeti ve taksinin arkasındaki yazı konuşma sanılıp çevrilmiyor.
-- **Lies of P** (#1781): Envanter ve seviye ekranındaki tek sözcüklü başlıklar çevriliyor.
-- **PS5 bağlantısı** (#1773): PS5 akışı kapatınca beklemeden yeniden bağlanılıyor.
-- **Yavaş telefonlar** (#1804): Görüntü çözmeye yetişemeyen telefonda oturum bir kez 720p'ye geçiyor.
-- **Android TV** (#1795, #1797, #1796): TV yeni adres ya da yeni kablosuz hata ayıklama portu alınca bulunup kayıt güncelleniyor; TV uygulaması bağlantı fırtınasına karşı korunuyor, katman kapanırsa kendiliğinden geri geliyor.
-- **LG kurulumu** (#1789): "Kur ve aç" basılamıyorsa nedeni altında yazıyor.
-- **Windows** (#1783, #1779, #1787): Yazım denetimi konuşan adını aramıyor; serbest alan çeviri balonu ekrandan taşmıyor (Mac'te de); küçük pencerede ana ekran kartları ve sürüm notları düzgün.
-- **iPad** (#1794): Alt sekme çubuğu ortada.
-- **Günlük** (#1792, #1806): Uzun oturumda bellek özeti ve "Ekranı çevir" satırları günlüğe yazılıyor.
+- **Açılış:** Oyun paketleri açılışta arka planda yükleniyor; paket güncellemesi inince uygulama donup kapanmıyor.
+- **Altyazı:** İki karta bölünen konuşmada önceki kartın çevirisi tekrar gösterilmiyor.
+- **Samsung TV:** Yanlışlıkla Android TV olarak kaydedilmiş Samsung TV kendiliğinden düzeltiliyor; yeni adreste bulunup güncelleniyor.
+- **Xbox:** Uygulama kapanınca ya da güncellenince Xbox oturumu açık kalmıyor; sonraki bağlantı takılmıyor.
+
+**beta.129'da gelenler:** Google TV mağazasından kurulmuş TV uygulamasının güncellenmesi, Samsung TV yeni adres, eski LG Full HD TV'ler.
+
+**beta.128'de gelenler:** Konuşan adları ve kırıntılar, iki karta bölünen cümleler, DeepL kısa satırlar, aksanlı satırlarda paket, Lies of P ve Indiana Jones, OBS, Samsung TV yeni adres, eski LG Full HD TV'ler, ısınma, Ekranı çevir, günlükte oyun dili.
+
+**beta.127'de gelenler:** Ekranı çevir, GTA 6 telefonu, görevleri ve haritası, kısa yanıtlar, tuş simgeleri, Lies of P, Xbox boşta koruması, bellek koruması, 720p/1080p geçişi, havuz paket adları, RDR2 konuşan adları.
+
+**beta.126'da gelenler:** Ekranı çevir, "Üstünü örtsün", görev yazısı, bozuk okunan satırlar ve adlar, GTA 6 haritası, telefonu ve menüsü, araç yazıları, Lies of P, PS5 yeniden bağlanma, 720p geçişi, Android TV adres ve port, LG kurulumu, iPad sekme çubuğu.
 
 **beta.125'te gelenler:** GTA 6 mesaj kartı, harita tuş çubuğu ve yer adları, bozuk okunan konuşan adları.
 

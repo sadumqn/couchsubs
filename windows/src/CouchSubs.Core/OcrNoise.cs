@@ -121,6 +121,20 @@ public static partial class OcrNoise
             tokens[^1] = last;
             changed = true;
         }
+        // Satır ortasında sözcüğe yapışık, kapanışı olmayan açılış ("so you can be (together."; #1735 g1219, Windows beta.127
+        // GTA 6): yazı tanımanın uydurmasıdır, çeviride Türkçenin ortasında "(" kalıyordu. Yalnız küçük harfle süren sözcüğe
+        // yapışık ve satırda (ya da okumanın öbür satırlarında) kapanışı yoksa atılır; "(I mean)", "(laughs)" kalır.
+        for (var index = 1; index < tokens.Count; index++)
+        {
+            var token = tokens[index];
+            if (token.Length < 3 || token[0] is not ('(' or '[') || !char.IsLetter(token[1]) || !char.IsLower(token[1])) continue;
+            var open = token[0];
+            var close = open == '(' ? ')' : ']';
+            var text = others + " " + string.Join(' ', tokens);
+            if (text.Count(c => c == open) <= text.Count(c => c == close)) continue;
+            tokens[index] = token[1..];
+            changed = true;
+        }
         if (!changed || !string.Concat(tokens).Any(char.IsLetter)) return line;
         return string.Join(' ', tokens);
     }
@@ -149,6 +163,42 @@ public static partial class OcrNoise
     private const string GlyphLetters = "bcdefghjkmnpqrstvwxz";
 
     /// <summary>
+    /// Büyük harfle başlayan cümlenin önündeki küçük harfli kırıntı ("10 i Oh shit…", "g icy You'll see…", "o As soon we sign…",
+    /// "lar Nah, I don't wanna…", "is And if anything…"; GitHub #1735 g1446, Windows beta.127 GTA 6): renkli konuşan adı ya da
+    /// konuşma işareti küçük harf ve rakam parçaları olarak okunuyor, cümleyle birlikte çeviriye gidiyordu. Bir iki parça, her
+    /// biri en çok dört küçük harf ya da rakam, noktalamasız, en az biri harf taşır; ardından gelen sözcük cümle başı sözcüğüdür
+    /// (<see cref="SentenceOpeners"/>; "Oh", "Yeah", "As", "And", "You'll") ve cümle en az iki sözcük. Ad ve özel ad ("and Mia,
+    /// your mamma.", "or Dardan and…", "my God.") ve "I" ("and I said") cümle başı sayılmaz; kırıntıyı yineleyen sözcük ("no
+    /// No") dokunulmaz. Atılacak parça sayısı, yoksa 0. Mac/iPhone ve Android (lowercaseCrumbs) aynı.
+    /// </summary>
+    internal static int LowercaseCrumbs(string[] tokens)
+    {
+        for (var count = 1; count <= 2 && tokens.Length >= count + 2; count++)
+        {
+            var crumbs = tokens[..count];
+            if (!crumbs.All(t => t.Length is >= 1 and <= 4 && t.All(c => c < 128 && (char.IsLower(c) || char.IsDigit(c))))) return 0;
+            var next = tokens[count];
+            if (!crumbs.Any(t => t.Any(char.IsLetter)) || !char.IsUpper(next[0])) continue;
+            var word = next.ToLowerInvariant().Replace('’', '\'').TrimEnd(',', '.', '!', '?', '…');
+            if (!SentenceOpeners.Contains(word) || crumbs.Contains(word)) return 0;
+            return count;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Cümle başında büyük harfle gelen sık sözcükler (<see cref="LowercaseCrumbs"/>). "I", ad, "it", "the", "this", "that" yok (satır
+    /// ortasında da büyük harfle yazılabilir). Mac/iPhone ve Android aynı liste.
+    /// </summary>
+    internal static readonly HashSet<string> SentenceOpeners =
+    [
+        "oh", "ah", "uh", "um", "hm", "hmm", "mm", "hey", "yeah", "yes", "yep", "no", "nah", "nope", "well", "okay", "ok",
+        "alright", "so", "and", "but", "see", "look", "listen", "maybe", "as", "you", "you're", "you'll", "you've", "we",
+        "we're", "we'll", "they", "they're", "what", "why", "how", "where", "who", "when", "come", "c'mon",
+        "let's", "please", "wait", "now", "just", "shit", "fuck", "damn", "there", "here", "don't", "can't",
+    ];
+
+    /// <summary>
     /// Satır başındaki konuşma işaretinin yazıya dönmüş hali atılır: GTA 6 konuşan kişinin altyazısının soluna çubuk ya da
     /// daire simgesi koyuyor, yazı tanıma onu "II", "ill .1", ";I..", "I'll", "0", "•" okuyordu ("II Let's go."). Bu hali
     /// ayrı çevriliyor, TV'de cümlenin başında "II" görünüyor, aynı replik iki kez çevrilip işaretli ve işaretsiz okunuşu
@@ -165,6 +215,16 @@ public static partial class OcrNoise
         // Konuşan adına yapışık açılan parantez ("[Billy: Holy shit."; #1576 beta.121): işaret adın önüne yapışmış.
         if (tokens.Length > 1 && IsBracketedLabel(tokens[0])) return string.Join(' ', [tokens[0][1..], .. tokens[1..]]);
         if (GarbledLabel(tokens) is > 0 and var label) return string.Join(' ', tokens[label..]);
+        // Renkli adın yalnız imden ("[:") ya da bir iki harf ve iki imden ("Fl.-") oluşan okunuşu ("[: Fuck everyone else,
+        // Lu.", "Fl.- Don't stop 'til Cuba."; #1735 g1747, Windows beta.127 GTA 6): ardından büyük harfle cümle başlıyorsa atılır.
+        if (tokens.Length > 1 && IsPunctuatedCrumb(tokens[0]) && StartsCapital(tokens[1]) && tokens[1..].Any(t => t.Any(char.IsLower)))
+            return string.Join(' ', tokens[1..]);
+        if (LowercaseCrumbs(tokens) is > 0 and var crumbs) return string.Join(' ', tokens[crumbs..]);
+        // Konuşan adından sonra iki noktanın kapanan parantezli okunuşu ("Villi: I)' Copy that, L."; #1735 g1219): işaret atılır,
+        // ad kalır.
+        if (tokens.Length >= 3 && IsBareLabel(tokens[0]) && IsParenMark(tokens[1])
+            && tokens[2].TrimStart('"', '\'', '“', '‘') is { Length: > 0 } next && char.IsUpper(next[0]))
+            return string.Join(' ', [tokens[0], .. tokens[2..]]);
         var marks = tokens.Length >= 3 && tokens[0] == "I" && tokens[1] == "I" ? 2 : 0;
         var digit = false;
         while (marks < 4 && marks < tokens.Length - 1 && (LeadingMark(tokens[marks]) ?? NameMark(tokens, marks)) is { } kind)
@@ -177,14 +237,46 @@ public static partial class OcrNoise
         if (marks > 1 && tokens[marks - 1] == "Y" && char.IsLower(tokens[marks].FirstOrDefault(char.IsLetter))) marks--;
         var rest = tokens[marks..];
         var first = rest[0];
+        // Önceki altyazının süren cümlesinin önündeki ad kırıntısı ("I. it's probably the last one…", "i; has been for
+        // nothing.", "L] it's not even…"; #1735 g1029): cümle küçük harfle sürer, yalnız kırıntı atılır.
+        // Birden çok işaret parçasından sonra küçük harfle süren cümle ("II ill', • so we'll cross that one first."; #1735 g1245):
+        // önceki altyazının süreni, aynı cümle işaretle yeniden çevrilip TV'de tekrar ediyordu. Parçalardan biri madde imi ya da
+        // noktalama taşımalı ("Ill be there" gibi tek sözcük kalır); rakam işaretinde uygulanmaz.
+        if (marks >= 2 && !digit && rest.Length >= 2 && char.IsLetter(first[0]) && char.IsLower(first[0])
+            && tokens[..marks].Any(token => token.Any(c => Bullets.Contains(c) || MarkPunctuation.Contains(c) || MarkJunk.Contains(c))))
+            return string.Join(' ', rest);
+        if (marks == 1 && rest.Length >= 2 && IsContinuationMark(tokens[0]) && char.IsLetter(first[0]) && char.IsLower(first[0]))
+            return string.Join(' ', rest);
         var letter = first.FirstOrDefault(char.IsLetter);
         if (letter == '\0' || !char.IsUpper(letter) || first.TrimStart('"', '\'', '“', '‘', '(', '[', '¿', '¡')[0] != letter) return line;
         var speaker = first.EndsWith(':');
         if (!speaker && !first.Any(char.IsLower) && first.Count(char.IsLetter) > 1) return line;
-        if (rest.Length > 1 && !speaker && !rest.Skip(1).Any(word => word.FirstOrDefault(char.IsLetter) is var c && char.IsLower(c))) return line;
+        if (rest.Length > 1 && !speaker && !rest.Skip(1).Any(word => word.FirstOrDefault(char.IsLetter) is var c && char.IsLower(c))
+            && (digit || !HasSentenceBreak(rest))) return line;
         if (digit && !SubtitleStabilizer.EndsSentence(line)) return line;
         return string.Join(' ', rest);
     }
+
+    /// <summary>
+    /// Parçalar arasında cümle sonu var mı ("There. That's Mile Zero."; #1735 g1110): başlık ("II Fast Furious") değil,
+    /// küçük harfle başlayan sözcüğü olmayan cümlelerdir. Kısaltma ("Mr.", "Dr.") cümle sonu sayılmaz. Mac/iPhone
+    /// (hasSentenceBreak) ve Android (hasSentenceBreak) aynı.
+    /// </summary>
+    internal static bool HasSentenceBreak(string[] tokens)
+    {
+        for (var index = 0; index < tokens.Length - 1; index++)
+        {
+            var word = tokens[index].TrimEnd('"', '\'', '”', '’', ')');
+            if (word.Length == 0 || !".!?".Contains(word[^1])) continue;
+            var stem = new string(word.Where(char.IsLetter).ToArray());
+            if (stem.Length < 2 || SentenceAbbreviations.Contains(stem.ToLowerInvariant())) continue;
+            var next = tokens[index + 1].TrimStart('"', '\'', '“', '‘');
+            if (next.Length > 0 && char.IsUpper(next[0])) return true;
+        }
+        return false;
+    }
+
+    private static readonly HashSet<string> SentenceAbbreviations = ["mr", "mrs", "ms", "dr", "st", "jr", "sr", "vs"];
 
     /// <summary>
     /// Bozuk okunmuş konuşan adı: satırın başında en çok üç parça, <see cref="GarbledLabelChars"/> karakter, iki noktayla
@@ -201,25 +293,100 @@ public static partial class OcrNoise
     /// </summary>
     internal static int GarbledLabel(string[] tokens)
     {
-        for (var count = 1; count <= 3 && count < tokens.Length; count++)
+        // Renkli adın harfleri dik çizgi okunmuşsa ("I III I I a: It's now or never, Jay!"; #1735 g1709, Windows beta.127
+        // GTA 6) etiketin önünde çizgi parçaları dizilir; TV'de çevirinin başında "| | |" gibi görünüyordu. Bu dizi etikete
+        // sayılır ve etiket bozuktur.
+        var strokes = StrokeRun(tokens);
+        var limit = Math.Max(3, strokes + 1);
+        for (var count = 1; count <= limit && count < tokens.Length; count++)
         {
             var last = tokens[count - 1];
             var bullet = last.Length > 1 && Bullets.Contains(last[^1]) && char.IsLetter(last[^2]);
-            if (!bullet && last[^1] is not (':' or '：')) continue;
+            var paren = IsParenColon(last);
+            if (!bullet && !paren && last[^1] is not (':' or '：')) continue;
             var label = string.Join(' ', tokens[..count]);
             if (label.Length > GarbledLabelChars || !label.Any(char.IsLetter)) return 0;
-            if (!bullet && Enumerable.Range(0, count).Any(start => SpeakerPrefix.NameOnly(string.Join(' ', tokens[start..count])) is not null)) return 0;
+            // İki noktası kapanan parantez ve kesme okunan ad ("Vimta)' Southwest. Go.", "Villi-I)' Target is below.", "Wii
+            // MI-I)' Dinghy... set... go!"; #1735 g1219, Windows beta.127 GTA 6, renkli "Vinny:"): etikette açılış yoksa bozuk
+            // addır, atılır. Ardından büyük harfle başlayan, küçük harf taşıyan cümle gelmeli.
+            if (paren)
+            {
+                if (label.Contains('(') || label.Contains('[')) return 0;
+                var opening = tokens[count].TrimStart('"', '\'', '“', '‘', '¿', '¡');
+                return opening.Length > 0 && char.IsUpper(opening[0]) && tokens[count..].Any(token => token.Any(char.IsLower)) ? count : 0;
+            }
+            var questioned = tokens[..count].Any(QuestionedLabel);
+            // Soru imli kırıntıdan sonra iki harfli "ad" ("R? II:") adın okunuşu değil, işaret kırıntısıdır.
+            if (!bullet && Enumerable.Range(0, count).Any(start => SpeakerPrefix.NameOnly(string.Join(' ', tokens[start..count])) is { } name
+                    && !(questioned && name.Count(char.IsLetter) <= 2))) return 0;
             if (label[0] == '(' && label.TrimEnd(':', '：').EndsWith(')')) return 0;
             var core = last[..^1];
-            var garbled = bullet || tokens[..count].Any(token => !char.IsLetter(token[0]))
+            var garbled = bullet || questioned || (count >= 3 && strokes >= count - 1)
+                          || tokens[..count].Any(token => !char.IsLetter(token[0]))
                           || (core.Length > 0 && char.IsLower(core[0]) && (core.Count(char.IsLetter) <= 3 || core.Contains('-'))
                               && !CommonWords.Contains(core.ToLowerInvariant()));
             if (!garbled) return 0;
             var first = tokens[count].TrimStart('"', '\'', '“', '‘', '¿', '¡');
-            if (first.Length == 0 || !char.IsUpper(first[0]) || !tokens[count..].Any(token => token.Any(char.IsLower))) return 0;
+            // Soru imli etiketten sonra cümle küçük harfle de sürebilir ("R? II: there is literally…"; #1735 g1212).
+            if (first.Length == 0 || !(char.IsUpper(first[0]) || questioned && char.IsLower(first[0]) && count + 1 < tokens.Length)
+                || !tokens[count..].Any(token => token.Any(char.IsLower))) return 0;
             return count;
         }
         return 0;
+    }
+
+    /// <summary>
+    /// İmli ad kırıntısı: bir iki harf ve ardından en az iki farklı im ("Fl.-", "I:-"; "Oh...", "Uh--" değil) ya da harfsiz, iki nokta taşıyan im dizisi
+    /// ("[:", "(:"). Mac/iPhone (isPunctuatedCrumb) ve Android (isPunctuatedCrumb) aynı.
+    /// </summary>
+    private static bool IsPunctuatedCrumb(string token)
+    {
+        const string marks = ".-:;_–—";
+        if (token.Length is < 2 or > 5) return false;
+        if (!token.Any(char.IsLetterOrDigit))
+            return token.Contains(':') && token.All(c => marks.Contains(c) || c is '[' or ']' or '(' or ')');
+        var letters = token.TakeWhile(char.IsLetter).Count();
+        var tail = token[letters..];
+        return letters is 1 or 2 && tail.Length >= 2 && tail.All(c => marks.Contains(c)) && tail.Distinct().Count() >= 2;
+    }
+
+    private static bool StartsCapital(string token) =>
+        token.TrimStart('"', '\'', '“', '‘', '¿', '¡').FirstOrDefault() is var c && char.IsLetter(c) && char.IsUpper(c);
+
+    /// <summary>
+    /// Satır başındaki yalnız dik çizgiden ("I", "III", "l", "|", "1") oluşan parçaların sayısı; en çok beş. Mac/iPhone
+    /// (strokeRun) ve Android (strokeRun) aynı.
+    /// </summary>
+    private static int StrokeRun(string[] tokens)
+    {
+        var run = 0;
+        while (run < 5 && run < tokens.Length && tokens[run].Length is >= 1 and <= 3 && tokens[run].All(c => Strokes.Contains(c))) run++;
+        return run;
+    }
+
+    /// <summary>
+    /// Etiket parçasında soru imi: sözcüğün içinde ("Ra?ul:") ya da en çok iki harfli kırıntının sonunda ("R?"). Adın renkli
+    /// harfleri "?" okunuyor ("R? II: there is literally something wrong with you."; GitHub #1735 g1212, Windows beta.126 GTA 6).
+    /// Gerçek soru sözcüğü ("What?", "Why?") etiket kırıntısı sayılmaz.
+    /// </summary>
+    private static bool QuestionedLabel(string token)
+    {
+        var core = token.TrimEnd(':', '：');
+        var mark = core.IndexOf('?');
+        if (mark < 0) return false;
+        return mark < core.Length - 1 || core.Count(char.IsLetter) <= 2;
+    }
+
+    /// <summary>Konuşan adının iki noktası kapanan parantez ve kesme okunmuş sonu ("Vimta)'", "MI-I)'", "I)’"; #1735 g1219).</summary>
+    private static bool IsParenColon(string token) =>
+        token.Length >= 3 && token[^1] is '\'' or '’' && token[^2] is ')' or ']';
+
+    /// <summary>Addan sonra kalan, iki noktanın kapanan parantezli okunuşu: en çok üç dik çizgi ya da tire ve ")'" ("I)'", "I-I)'").</summary>
+    private static bool IsParenMark(string token)
+    {
+        if (!IsParenColon(token)) return false;
+        var core = token[..^2];
+        return core.Length is >= 1 and <= 3 && core.All(c => Strokes.Contains(c) || MarkJunk.Contains(c)) && core.Any(c => Strokes.Contains(c));
     }
 
     /// <summary>Bozuk ad etiketinin en çok uzunluğu (<see cref="GarbledLabel"/>).</summary>
@@ -343,6 +510,12 @@ public static partial class OcrNoise
     {
         var token = tokens[index];
         if (IsLooseMark(token, index > 0)) return false;
+        // Noktalamalı tek harf ("I.", "I:", "L]") ardından küçük harfle süren sözcük: adın okunuşu, cümle öncekinden sürüyor.
+        if (index == 0 && IsContinuationMark(token) && index + 1 < tokens.Length && char.IsLower(tokens[index + 1][0])) return false;
+        // Küçük "i" kırıntısından sonraki en çok iki harfli küçük parça ("i if Maybe... I kill you!"; #1735 g1029, renkli
+        // "Mattia:" adının okunuşu): ardından büyük harfle cümle başlatan sık sözcük gelirse o da kırıntıdır.
+        if (index == 1 && tokens[0] == "i" && token.Length is 1 or 2 && token.All(c => char.IsLetter(c) && char.IsLower(c))
+            && index + 1 < tokens.Length && StartsSentence(tokens[index + 1]) && !IsPronounI(tokens[index + 1])) return false;
         // Konuşan adının önündeki tek büyük simge harfi ("J Lucia: All that,"; #1576 beta.121).
         if (token.Length == 1 && char.IsUpper(token[0]) && GlyphLetters.Contains(char.ToLowerInvariant(token[0]))
             && index + 1 < tokens.Length && IsBareLabel(tokens[index + 1])) return false;
@@ -351,6 +524,15 @@ public static partial class OcrNoise
         if (token is "It:" or "lt:")
             return index + 1 < tokens.Length && tokens[index + 1].TrimStart('"', '\'', '“', '‘').FirstOrDefault() is var first
                    && char.IsLetter(first) && char.IsUpper(first) ? false : null;
+        // Renkli adın tek büyük harf okunuşu ("G Yeah, good idea.", "L. I mean, we've been…", "F - Yeah, I know.",
+        // "D, I got Maleek settled."; #1735 beta.127, GTA 6): ardından (tire atlanarak) büyük harfle başlayan sık sözcük ya da
+        // zamir gelirse işarettir. Ad ("J Lucia was here.", "J. Edgar") ve başlık kalır; TV'de cümlenin başında harf görünüyordu.
+        if (IsLetterMark(token))
+        {
+            var after = index + 1;
+            while (after < tokens.Length && IsLooseMark(tokens[after], true)) after++;
+            return after < tokens.Length && StartsSentence(tokens[after]) ? false : null;
+        }
         // Açılan parantezli "I" ("[I Whole world is just full…"; #1735 beta.125, GTA 6): satırda kapanışı yoksa renkli adın
         // okunuşudur, ardından gelen sözcük aynı koşulla (büyük harf, zamir değil) bakılır. "(I mean)", "(I Want You) is…"
         // gibi kapanan parantez korunur.
@@ -366,10 +548,37 @@ public static partial class OcrNoise
         if (next >= tokens.Length) return null;
         if (token == "I," && next == index + 1) return null;
         var word = tokens[next];
-        if (word == "I" || new[] { "I'", "I’", "I-", "I–", "I—" }.Any(word.StartsWith)) return null;
+        // "I: I'm just doing me", "I. I'm gonna try Abe" (#1735 beta.127): tek iki nokta ya da tek noktadan sonra gelen zamir
+        // kekeleme değil, adın okunuşunun ardından başlayan cümledir. "I... I'm", "I - I don't know" kalır.
+        var named = token is "I:" or "I." && next == index + 1 && (word == "I" || word.StartsWith("I'") || word.StartsWith("I’"));
+        if (!named && (word == "I" || new[] { "I'", "I’", "I-", "I–", "I—" }.Any(word.StartsWith))) return null;
         var letter = word.TrimStart('"', '\'', '“', '‘').FirstOrDefault();
         return char.IsLetter(letter) && char.IsUpper(letter) ? false : null;
     }
+
+    /// <summary>
+    /// Renkli adın noktalamalı tek harf okunuşu ("I.", "I:", "i;", "L]"): İngilizcede ardından küçük harfle süren sözcük
+    /// gelemez. Virgül yok ("I, for one"). Mac/iPhone (isContinuationMark) ve Android (isContinuationMark) aynı.
+    /// </summary>
+    internal static bool IsContinuationMark(string token) => token.Length == 2 && "IilL".Contains(token[0]) && ".:;]".Contains(token[1]);
+
+    /// <summary>Zamir "I" ve kısaltmaları ("I", "I'm", "I'll").</summary>
+    private static bool IsPronounI(string word) => word == "I" || word.StartsWith("I'") || word.StartsWith("I’");
+
+    /// <summary>Renkli adın tek büyük harf okunuşu: "G", "L.", "D,", "W:" (A, I, O, U, Y sözcük ya da başka kuralla ayrı).</summary>
+    private static bool IsLetterMark(string token) =>
+        token.Length is 1 or 2 && "BCDEFGHJKLMNPQRSTVWXZ".Contains(token[0]) && (token.Length == 1 || token[1] is '.' or ',' or ':' or ';');
+
+    /// <summary>Tek harf işaretinden sonra cümle başlatan sözcük: büyük harfli sık sözcük ya da zamir ("Yeah", "I", "He's", "In").</summary>
+    private static bool StartsSentence(string word)
+    {
+        var core = word.TrimStart('"', '\'', '“', '‘');
+        if (core.Length == 0 || !char.IsUpper(core[0])) return false;
+        var stem = new string(core.TakeWhile(char.IsLetter).ToArray()).ToLowerInvariant();
+        return CommonWords.Contains(stem) || SentencePronouns.Contains(stem);
+    }
+
+    private static readonly HashSet<string> SentencePronouns = ["i", "he", "she", "we", "they", "let", "nah", "uh"];
 
     [GeneratedRegex(@"^\d+(?:m|km|ft|yd)?[.?!:;]?$")]
     private static partial Regex LeadingNumber();

@@ -133,6 +133,23 @@ class ScreenTextDetectorTest {
         assertTrue(detector.begin(301))
     }
 
+    /** #1803: çözücü kareleri reddederken örnek aralığı üç katına çıkar, sonra normale döner. */
+    @Test
+    fun strainedDecoderSlowsTheSampleGate() {
+        val detector = ScreenTextDetector()
+        detector.pace = ScreenTextDetector.STRAINED_PACE
+        assertTrue(detector.begin(0))
+        detector.finished()
+        assertFalse(detector.begin(299))
+        assertTrue(detector.begin(300))
+        detector.finished()
+        detector.pace = 1
+        assertTrue(detector.begin(400))
+        assertEquals(
+            "otomatik ekran yazısı seyrekleşti: çözücü kareleri reddediyor (örnek aralığı 300 ms)", ScreenTextDetector.paceLine(true))
+        assertEquals("otomatik ekran yazısı normale döndü (örnek aralığı 100 ms)", ScreenTextDetector.paceLine(false))
+    }
+
     @Test
     fun noiseRules() {
         listOf("$1,250", "12:45", "PAUSE", "HONOR", "LIQUOR STORE", "x3 Ammo").forEach {
@@ -155,14 +172,21 @@ class ScreenTextDetectorTest {
         }
         val detector = ScreenTextDetector()
         repeat(20) { i -> val pixels = frames[i % 2]; detector.update(detector.sample(w, h) { x, y -> pixels[y * w + x].toInt() and 0xff }, emptyList(), i * 100L) }
+        // Okunan nokta sayısı kare boyundan bağımsız, sabit (karo başına POINTS²): tam çözünürlükte okumaya dönüş süreye
+        // bakmadan yakalanır (Windows/Mac ile aynı ilke; süre yalnız bilgi).
+        val expected = ScreenTextDetector.COLUMNS * ScreenTextDetector.ROWS * ScreenTextDetector.POINTS * ScreenTextDetector.POINTS
         val times = (0 until 100).map { i ->
             val pixels = frames[i % 2]
+            var reads = 0
             val start = System.nanoTime()
-            detector.update(detector.sample(w, h) { x, y -> pixels[y * w + x].toInt() and 0xff }, emptyList(), 2000L + i * 100L)
-            (System.nanoTime() - start) / 1e6
+            detector.update(detector.sample(w, h) { x, y -> reads++; pixels[y * w + x].toInt() and 0xff }, emptyList(), 2000L + i * 100L)
+            val elapsed = (System.nanoTime() - start) / 1e6
+            assertEquals(expected, reads)
+            elapsed
         }
-        println("ScreenTextDetector 1920x1080: ortalama %.3f ms, en kötü %.3f ms (100 örnek)".format(times.average(), times.max()))
+        println("ScreenTextDetector 1920x1080: $expected nokta, ortalama %.3f ms, en kötü %.3f ms (100 örnek, yalnız bilgi)".format(times.average(), times.max()))
         assertEquals(1, detector.areas.size)
+        assertTrue(expected * 6 < w * h)
     }
 
     // --- Dünya yazısı (poster, plaka, tabela): yanlış pozitif ölçümü ---
