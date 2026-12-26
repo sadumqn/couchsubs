@@ -110,6 +110,19 @@ public sealed partial class RegionWatcher
             state.PhoneKindVotes = 0;
             return;
         }
+        // Kartlı sayfanın (haber makalesi) aynı yazısı başka bölünüşle ya da kenarı kesik okundu: gösterilen kartlar ve
+        // çevirileri kalır; aynı yeni bölünüş PhoneSteady.DegradedTurns okuma sürerse geçer (#1894, CS-A4SNN5; Mac ve Android aynı).
+        if (!state.PhoneScrolling && !string.IsNullOrEmpty(state.RenderedText) && state.RenderedPhoneComplete
+            && ResplitPhoneCards(candidate, state.RenderedLayout, state.RenderedPhoneParagraphs)
+            && HoldDegradedRead(state, candidate))
+        {
+            PhoneNote("PhoneSteady", "kartlı sayfa başka bölünüşle okundu, gösterilen kartlar korundu", string.Join(' ', candidate.Paragraphs));
+            state.Candidate = null;
+            state.Signature = null;
+            state.PhoneEmpties = 0;
+            state.PhoneKindVotes = 0;
+            return;
+        }
         state.DegradedPhoneRead = null;
         state.DegradedPhoneTurns = 0;
         // Uzun mesajdaki birkaç bozuk harf tek okumada gösterilmesin.
@@ -227,8 +240,8 @@ public sealed partial class RegionWatcher
         reading = GamePhoneText.ForTranslation(reading);
         // Okunan satırların türü ve ilk sözcükleri (PhoneRowsLog: özet değişince, en çok 5 sn'de bir; Mac ve Android ile aynı).
         if (area.PhonePose.HasValue
-            && (state.PhoneRowsLog ??= new()).Line(GamePhoneText.Groups(reading), now(), reading.Lines) is { } rows) Log?.Invoke(rows);
-        var candidate = MakeCandidate(reading, area.Region, crop, phone: true);
+            && (state.PhoneRowsLog ??= new()).Line(GamePhoneText.Groups(reading, english), now(), reading.Lines) is { } rows) Log?.Invoke(rows);
+        var candidate = MakeCandidate(reading, area.Region, crop, phone: true, english: english);
         return candidate.Key.Length > 0
             ? candidate with { PhonePage = new GamePhonePage(frame, area.Region, reading) }
             : candidate;
@@ -345,6 +358,18 @@ public sealed partial class RegionWatcher
             if (!matched) return false;
         }
         return worse;
+    }
+
+    /// <summary>Gösterilen ve okunan sayfa kartlı, okuma aynı yazının başka bölünüşü (<see cref="PhoneSteady.ResplitCards"/>).</summary>
+    private static bool ResplitPhoneCards(Candidate candidate, IReadOnlyList<Block>? previous, IReadOnlyList<string>? sources)
+    {
+        if (previous is not { Count: > 0 } || sources is null || candidate.Blocks is not { Count: > 0 } current
+            || PhoneSteady.KindOf(previous.Select(block => block.Phone?.Role).ToList()) != PhoneSteady.PageKind.Cards
+            || PhoneSteady.KindOf(current.Select(block => block.Phone?.Role).ToList()) != PhoneSteady.PageKind.Cards) return false;
+        static string Source(IReadOnlyList<string> paragraphs, Block block) =>
+            string.Join(' ', paragraphs.Skip(block.Start).Take(block.Count).Select(IconText.Plain));
+        return PhoneSteady.ResplitCards([.. previous.Select(block => Source(sources, block))],
+                                        [.. current.Select(block => Source(candidate.Paragraphs, block))]);
     }
 
     private static bool SamePhoneLayout(State state, Candidate candidate, Frame frame)
@@ -666,7 +691,9 @@ public sealed partial class RegionWatcher
         }
         if (Volatile.Read(ref session) != started || state.Shown != candidate.Key) return;
         if (partialPhone) state.Shown = ""; // Sonraki tur, yeni okumanın yalnız eksik kalan balonlarını tamamlar.
+        var complete = !partialPhone && result.All(text => !string.IsNullOrWhiteSpace(text));
         Publish(area, state, started, candidate, result, readyCount, prepared, partialPhone: partialPhone);
+        state.RenderedPhoneComplete = complete;
         state.RenderedPhoneParagraphs = partialPhone || string.IsNullOrEmpty(state.RenderedText) ? null : candidate.Paragraphs;
     }
 
@@ -683,7 +710,7 @@ public sealed partial class RegionWatcher
         lock (map)
         {
             var ids = map.Keys.Where(id => ScreenTextAreas.IsAuto(id) && id != MissionLine.AreaId).ToList();
-            shown = [.. ids.Where(id => map[id].Shown.Length > 0)];
+            shown = [.. ids.Where(id => map[id].HoldsBox)];
             foreach (var id in ids) map.Remove(id);
             // Görev satırının kutusu telefonun alanındaysa (görev yolu telefonun yazısını okumuştu, #1443) o da kalkar.
             if (phoneShield is { } phone && map.TryGetValue(MissionLine.AreaId, out var mission) && mission.Shown.Length > 0

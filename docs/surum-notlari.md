@@ -6,10 +6,27 @@ CouchSubs'ın yeni deneme sürümü. Türkçe dil desteği olmayan PS5 oyunları
 
 **Bu sürümde yeni**
 
-- **Açılış:** Oyun paketleri açılışta arka planda yükleniyor; paket güncellemesi inince uygulama donup kapanmıyor.
-- **Altyazı:** İki karta bölünen konuşmada önceki kartın çevirisi tekrar gösterilmiyor.
-- **Samsung TV:** Yanlışlıkla Android TV olarak kaydedilmiş Samsung TV kendiliğinden düzeltiliyor; yeni adreste bulunup güncelleniyor.
-- **Xbox:** Uygulama kapanınca ya da güncellenince Xbox oturumu açık kalmıyor; sonraki bağlantı takılmıyor.
+- **Yeni ekran düzeni:** Ayarlar sadeleşti: altyazının bütün görünüm ayarları Altyazı'da, TV uygulaması ve TV girişi Cihazlar'daki TV kartında, klavye kısayolları Uygulama'da. Uygulama sürümü Ayarlar'da hep görünüyor. Hata çıkınca Günlüğü Gönder düğmesi hemen yanında. Bilgisayarda ana ekran konsol, TV, oyun ve çeviriyi dört karoda gösteriyor; kurulumda konsol kodu alanı kaydırmadan görünüyor. Telefonda büyük yazı boyutunda taşan ekranlar düzeldi.
+- **Çeviri:** Oyunun dili Fransızca, İspanyolca, Almanca ya da Japoncaysa altyazılar bozulmadan ve gereksiz beklemeden çevriliyor. Bir kartta tek bir yazı çevrilemezse diğerleri yine Türkçe gösteriliyor. Yapay zekâ hizmeti bir kez geç yanıt verirse bir dakika yerine 15 saniye sonra yeniden deneniyor.
+- **Mac ve Windows:** Bağlantı Testi konsolu, çeviriyi ve altyazıyı gerçekten deniyor; olmayan adımda nedenini yazıyor. Kurulumda TV'nin eşleşme kodu artık görünüyor. Oyun paketleri tek tek kapatılıp silinebiliyor, Geçmiş günlere ayrılıyor. Uygulama kapanınca PS5 bağlantısı da kapatılıyor. Altyazının yerini kendiniz ayarlamadıysanız altyazı penceresi oyun penceresinin bulunduğu ekranda açılıyor. Oyunu bir yakalama programının penceresinden okuturken, programın kendi bilgi paneli menü ve harita çevirilerini kapatmıyor.
+- **Mac:** Ekran Kaydı izni eksikse ana ekranda izin kartı çıkıyor.
+- **Windows:** Girişleriniz ve eşleşmeleriniz yedekli saklanıyor, bozulan dosya yüzünden kaybolmuyor. Ekran değişince altyazı penceresi görünen yerde kalıyor.
+- **iPhone ve iPad:** Kurulum bitince çeviri sürerken ekran kilitlenmiyor, uyarılar çeviri ekranında görünüyor. Ağdaki bütün konsollar listeleniyor. Oyunun dilini değiştirmek için çeviriyi durdurmak gerekmiyor.
+- **Android:** Ekrandan çıkınca TV kurulumu yarıda kalmıyor. Çeviri sürerken motor, dil ve paket değişiklikleri hemen uygulanıyor. PS5 eşleşmesindeki hatalar nedenini söylüyor. Eski Android sürümlü telefonlarda TV hata ayıklama iznini her seferinde yeniden sormuyor.
+- **PS4:** Konsol seçiminde artık PS5 / PS4 yazıyor; PS4 de aynı seçenekten kuruluyor.
+- **Türkçe seslendirme (Windows):** Doğal sesleri işlemcisi desteklemeyen bilgisayarlarda anlaşılmaz bir hata kodu yerine nedeni ve ne yapılacağı yazıyor.
+- **Google TV ve Android TV:** TV uygulamasını TV'nin mağazasından kurduysanız mağazada olmayan bir güncelleme artık önerilmiyor. Kurulum ekranı mağazayı dakikalarca beklemiyor.
+- **TV uygulaması:** Samsung TV'de bağlı olmayan HDMI girişi açılmıyor. TV'de seçilen giriş telefonda ve bilgisayarda da kaydediliyor. Yönergeler sayı tuşu olmayan kumandalara da uyuyor.
+
+**beta.134'te gelenler:** Google TV / Android TV Play Store kurulumunda kapalı kalan düğmeler, GTA 6 mesaj kartı aydınlık sahnede, desenli sayfalardaki uzun açıklamalar.
+
+**beta.133'te gelenler:** iPhone'da "Bu telefonda" ekranının donması, TV uygulamasının Play Store'dan kurulumu, Bildirim Merkezi sonrası PS5 bağlantısı, GTA 6 mesaj kartı ve tuş ipuçları.
+
+**beta.132'de gelenler:** Süresi dolan Microsoft girişi, Samsung TV Anynet+ döngüsü, "Bu telefonda" altyazısı tam ekran, Android TV katmanı, bozuk adla yeniden çevirme.
+
+**beta.131'de gelenler:** Üstünü örtsün iç boşluğu ve Sıkı örtü seçeneği, italik yazı onarımı, yan panel kesikleri, GTA 6 telefonu kartlı sayfa.
+
+**beta.130'da gelenler:** Açılışta oyun paketleri, iki karta bölünen konuşma, Samsung TV kaydı, Xbox oturumu.
 
 **beta.129'da gelenler:** Google TV mağazasından kurulmuş TV uygulamasının güncellenmesi, Samsung TV yeni adres, eski LG Full HD TV'ler.
 

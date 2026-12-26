@@ -60,90 +60,116 @@ Not: TV uygulamasının adı "CouchSubs: Türkçe Altyazı". Telefon için "Tür
 geliştirici sayfasında yan yana durur. "Yama" sözcüğü oyun dosyasını değiştiriyor gibi anlaşılırsa (inceleyici
 sorarsa) ad "CouchSubs: Türkçe Altyazı" yapılabilir.
 
-### Tam açıklama: tr-TR (2418 karakter, sınır 4000)
+### Tam açıklama: tr-TR (3312 karakter, sınır 4000)
 
 ```
-CouchSubs, Türkçe dil desteği olmayan PS5 oyunlarına Türkçe yama getirir. Telefonun oyundaki İngilizce altyazıyı okur, Türkçeye çevirir ve TV'de ya da kendi ekranında gösterir. Sen kumandayı bırakmadan, her zamanki gibi oynarsın.
+CouchSubs, Türkçe dil desteği olmayan PS5, PS4 ve Xbox (beta) oyunlarında İngilizce altyazıyı okur, Türkçeye çevirir ve TV'de oyunun üstünde ya da telefon ekranında gösterir. Oyuna da konsola da bir şey kurulmaz; kumanda elinde, her zamanki gibi oynarsın.
 
-NASIL ÇALIŞIR
-• Telefon, PS5'in kendi Uzaktan Oynatma (Remote Play) özelliğiyle ev ağından konsola bağlanır. Bilgisayar gerekmez.
-• Görüntüdeki İngilizce altyazı telefonun içinde, cihaz üstünde okunur. Görüntü kaydedilmez, hiçbir yere gönderilmez.
-• Türkçe çeviri telefonda büyük yazıyla ya da TV'de oyunun üstünde görünür.
+Nasıl çalışır?
+• Telefon, ev ağındaki konsoluna konsolun kendi uzaktan oynatma bağlantısıyla bağlanır. Bilgisayar gerekmez.
+• Görüntüdeki İngilizce altyazı telefonun içinde okunur. Görüntü kaydedilmez, hiçbir yere gönderilmez.
+• Türkçe çeviri telefonda büyük yazıyla ya da akıllı TV'deki CouchSubs uygulamasında oyunun üstünde görünür.
 
-HAZIR TÜRKÇE YAMALAR
-Bu oyunların bütün metni önceden çevrildi. Oyunu açınca yama kendiliğinden seçilir; altyazı beklemeden ve internetsiz gelir:
+Hazır Türkçe yamalar
+Aşağıdaki oyunların metni önceden çevrildi. Oyunu açınca yama kendiliğinden seçilir; yamadaki satırlar beklemeden ve internetsiz gelir:
+• Grand Theft Auto VI (680 binden fazla satır)
 • Grand Theft Auto V
 • Red Dead Redemption 2
 • Elden Ring
 • Mafia: The Old Country
 • Assassin's Creed Shadows
+• Assassin's Creed Valhalla, Odyssey ve Origins
 • Death Stranding 2
-• Marvel's Spider-Man 2
-• Call of Duty: Modern Warfare (2019)
-Yeni yamalar ve düzeltmeler kendiliğinden iner. Listede olmayan oyunlar da çalışır: yamada olmayan satırı seçtiğin çeviri motoru çevirir.
+• Hogwarts Legacy
+• Resident Evil 4, Village ve Requiem
+• Marvel's Spider-Man 2 ve Marvel's Wolverine
+• Call of Duty: Modern Warfare (2019) ve Black Ops 6
+Toplam 30'dan fazla oyun. Yeni yamalar uygulama güncellemesi beklemeden iner. Listede olmayan oyunlar da çalışır; yamada olmayan satırı seçtiğin çeviri motoru çevirir.
 
-ÇEVİRİ MOTORU
-• Ücretsiz: Google ML Kit ile telefonun içinde çeviri. Dil modeli ilk kullanımda bir kez iner, sonra internet gerekmez.
-• İstersen kendi anahtarınla DeepL, Gemini, OpenAI, Claude ya da DeepSeek.
+Altyazının yanında
+• Türkçe seslendirme (dublaj): istersen çeviri sesli de okunur.
+• Konuşana göre renk: konuşanın adı her zaman aynı renkte görünür.
+• Ekran yazıları: görev kutusu, yardım yazısı ve oyun içi telefon mesajları kendi yerinde Türkçeye çevrilir (Ayarlar › Okuma).
+• Altyazının boyutu, rengi, zemini ve konumu ayarlanır.
 
-NE GEREKİR
-• PS5 ve aynı Wi-Fi ağında bir Android telefon (Android 8 ve üstü, 64 bit).
-• Ücretsiz ikinci bir PSN hesabı. Uzaktan Oynatma aynı hesapla bağlanınca oynadığın oturumu devralır; ikinci hesap yalnız görüntüyü alır, sen kendi hesabınla ve kendi kumandanla oynamaya devam edersin. PS Plus gerekmez.
-• Altyazıyı TV'de görmek istersen TV'de CouchSubs TV uygulaması (Android TV, Google TV, LG, Samsung). Altyazıyı telefonda göstermek için başka bir şey gerekmez.
+Çeviri motoru
+• Ücretsiz: telefonun içinde çeviri. Dil modeli ilk kullanımda bir kez iner, sonra internet gerekmez.
+• İstersen kendi DeepL, Gemini ya da başka bir yapay zekâ anahtarınla daha doğal çeviri.
 
-ÜCRETSİZ, HESAPSIZ
+TV'de göstermek için
+LG, Samsung ve Android TV / Google TV'lerde altyazı oyunun üstünde çıkar. Android TV ve Google TV'de CouchSubs'ı TV'nin Play Store'undan kurarsın. LG ve Samsung'da TV uygulamasını telefon ev ağı üzerinden kendisi kurar; TV'de geliştirici modunu bir kez açman yeter, uygulama adımları gösterir.
+
+Ne gerekir?
+• Konsol ve Android telefon aynı Wi-Fi ağında (Android 8 ve üstü, 32 ve 64 bit).
+• Konsolda uzaktan oynatma açık (PS4'te sistem yazılımı 7.0 ve üstü). PS5 ve PS4 için ücretsiz ikinci bir PSN hesabı: aynı hesapla bağlanınca oynadığın oturum devralınır, ikinci hesap yalnız görüntüyü alır. PS Plus gerekmez.
+• Oyunda İngilizce altyazı açık.
+
+Ücretsiz, hesapsız, açık kaynak
 Abonelik, satın alma, reklam ve hesap yok. Ayarların yalnız telefonunda durur. Kaynak kodu açık (AGPL-3.0).
 
-GİZLİLİK
-PSN girişi Sony'nin kendi sayfasında yapılır; şifren uygulamaya geçmez. Anonim kullanım istatistikleri ve hiçbir yamada olmayan İngilizce satırların ortak havuza gönderilmesi ayarlardan kapatılabilir.
+Gizlilik
+PSN girişi Sony'nin kendi sayfasında yapılır; şifren uygulamaya geçmez. Anonim kullanım istatistikleri ve hiçbir yamada olmayan İngilizce satırların ortak havuza gönderilmesi ayarlardan kapatılır.
 
-Kurulum rehberi ve SSS: https://couchsubs.enmeraapps.com
+Kurulum rehberi ve sık sorulan sorular: https://couchsubs.enmeraapps.com
 
-CouchSubs bağımsız bir uygulamadır; Sony Interactive Entertainment ile bağlantılı değildir, onun tarafından onaylanmamış ya da desteklenmemiştir. PlayStation, PS5 ve Remote Play, Sony Interactive Entertainment Inc.'in markalarıdır ve burada yalnız uyumluluğu anlatmak için anılır. Oyun adları sahiplerinin markalarıdır.
+CouchSubs bağımsız bir uygulamadır; Sony Interactive Entertainment, Microsoft ya da herhangi bir oyun yayıncısıyla bağlantılı değildir, onlar tarafından desteklenmez veya onaylanmaz. PlayStation, PS5, PS4 ve PSN, Sony Interactive Entertainment Inc.'in; Xbox, Microsoft Corporation'ın markasıdır. Oyun adları sahiplerinin markalarıdır ve burada yalnız uyumluluğu anlatmak için geçer.
 ```
 
-### Tam açıklama: en-US (2496 karakter)
+### Tam açıklama: en-US (3485 karakter, sınır 4000)
 
 ```
-CouchSubs brings Turkish subtitles to PS5 games that have no Turkish language option. Your phone reads the English subtitles in the game, translates them into Turkish and shows them on your TV or on the phone itself. You keep playing as usual, controller in hand.
+CouchSubs reads the English subtitles of PS5, PS4 and Xbox (beta) games, translates them and shows them on your TV over the game, or on your phone. Nothing is installed on the game or the console; you keep playing as usual, controller in hand.
 
-The app is in Turkish.
+CouchSubs currently translates into Turkish, and the app itself is in Turkish.
 
-HOW IT WORKS
-• The phone connects to your PS5 over your home network with the console's own Remote Play feature. No computer needed.
+How it works
+• Your phone connects to your console over your home network using the console's own remote play connection. No computer needed.
 • The English subtitles in the picture are read on the phone itself. The picture is never stored or uploaded.
-• The Turkish translation appears in large text on the phone, or on the TV over the game.
+• The translation appears in large text on the phone, or over the game in the CouchSubs app on your smart TV.
 
-READY-MADE TURKISH PACKS
-The full text of these games is already translated. The pack is picked automatically when you start the game, so subtitles appear instantly, even offline:
+Ready-made translation packs
+The text of these games is already translated. The pack is picked automatically when you start the game, so its lines appear instantly, even offline:
+• Grand Theft Auto VI (over 680,000 lines)
 • Grand Theft Auto V
 • Red Dead Redemption 2
 • Elden Ring
 • Mafia: The Old Country
 • Assassin's Creed Shadows
+• Assassin's Creed Valhalla, Odyssey and Origins
 • Death Stranding 2
-• Marvel's Spider-Man 2
-• Call of Duty: Modern Warfare (2019)
-New packs and fixes download automatically. Other games work too: lines that are not in a pack are translated by the engine you choose.
+• Hogwarts Legacy
+• Resident Evil 4, Village and Requiem
+• Marvel's Spider-Man 2 and Marvel's Wolverine
+• Call of Duty: Modern Warfare (2019) and Black Ops 6
+More than 30 games in total. New packs download without an app update. Other games work too: lines that are not in a pack are translated by the engine you choose.
 
-TRANSLATION ENGINE
-• Free: on-device translation with Google ML Kit. The language model downloads once on first use, then no internet is needed.
-• Or use your own DeepL, Gemini, OpenAI, Claude or DeepSeek key.
+Beyond subtitles
+• Voice-over (dubbing): the translation can be read aloud.
+• Speaker colors: each speaker's name always appears in the same color.
+• On-screen text: objective boxes, hints and in-game phone messages are translated in place (Ayarlar › Okuma).
+• Subtitle size, color, background and position are adjustable.
 
-WHAT YOU NEED
-• A PS5 and an Android phone on the same Wi-Fi (Android 8 or later, 64-bit).
-• A free second PSN account. Remote Play with the same account takes over the session you are playing; the second account only receives the picture, so you keep playing with your own account and controller. No PS Plus needed.
-• To see subtitles on the TV, the CouchSubs TV app (Android TV, Google TV, LG, Samsung). Nothing else is needed to show them on the phone.
+Translation engine
+• Free: on-device translation. The language model downloads once on first use, then no internet is needed.
+• Or use your own DeepL, Gemini or other AI key for more natural translations.
 
-FREE, NO ACCOUNT
+Showing subtitles on the TV
+On LG, Samsung and Android TV / Google TV sets, subtitles appear over the game. On Android TV and Google TV you install CouchSubs from the TV's own Play Store. On LG and Samsung your phone installs the TV app over the home network; you only turn on developer mode on the TV once, and the app shows you the steps.
+
+What you need
+• Console and Android phone on the same Wi-Fi (Android 8 or later, 32-bit and 64-bit).
+• Remote play turned on for the console (PS4: system software 7.0 or later). For PS5 and PS4, a free second PSN account: connecting with the same account takes over the session you are playing, so the second account only receives the picture. No PS Plus needed.
+• English subtitles turned on in the game.
+
+Free, no account, open source
 No subscription, no purchases, no ads, no account. Your settings stay on your phone. Open source (AGPL-3.0).
 
-PRIVACY
+Privacy
 PSN sign-in happens on Sony's own page; your password never passes through the app. Anonymous usage statistics and sending English lines that are in no pack to the shared pool can be turned off in settings.
 
 Setup guide and FAQ: https://couchsubs.enmeraapps.com
 
-CouchSubs is an independent app. It is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment. PlayStation, PS5 and Remote Play are trademarks of Sony Interactive Entertainment Inc. and are mentioned only to describe compatibility. Game titles are trademarks of their respective owners.
+CouchSubs is an independent app. It is not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Microsoft or any game publisher. PlayStation, PS5, PS4 and PSN are trademarks of Sony Interactive Entertainment Inc.; Xbox is a trademark of Microsoft Corporation. Game titles are trademarks of their respective owners and are mentioned only to describe compatibility.
 ```
 
 **Metinlerin dayanağı (doğrulandı):**
@@ -179,34 +205,38 @@ paket taşıyor ve "3 oyun daha" diyor (`main_packs_games`). Gerçek ekran gör�
 
 ## 3. Görseller
 
-Hepsi `swift scripts/make-play-mobile-assets.swift` (depo kökünden) ile üretilir ve `store/play-mobile/` altındadır:
+İki adımda üretilir: önce uygulamanın ekranları çizilir, sonra `scripts/make-play-mobile-assets.swift` onları mağaza sırasıyla
+`store/play-mobile/` altına koyar.
+
+```sh
+cd couchsubs-android
+gradle --max-workers=2 -Pcouchsubs.skipNative=true -Pcouchsubs.versionName=0.1.0 -Pcouchsubs.screenshots=true \
+  testDebugUnitTest --tests '*VitrinScreenshots*'      # çıktı: app/build/outputs/vitrin/
+cd .. && swift scripts/make-play-mobile-assets.swift
+```
 
 | Dosya | Boyut | Kaynak |
 |---|---|---|
 | `icon.png` | 512×512, 32 bit | `design/logo.svg` (TV'nin Play simgesiyle aynı çizim) |
 | `tr-TR/featureGraphic.png` | 1024×500, 24 bit | logo + "Oyun altyazıları Türkçe, telefonda ve TV'de" |
 | `en-US/featureGraphic.png` | 1024×500, 24 bit | logo + "Game subtitles in Turkish, on phone and TV" |
-| `phoneScreenshots/1-karsilama.png` … `6-hedef.png` | 1080×1920 (9:16), 24 bit | `docs/screenshots/telefon/` |
+| `<dil>/phoneScreenshots/1-…png` … `8-…png` | 1080×1920; altyazı ekranı 1920×1080, 24 bit | `vitrin/telefon/` |
+| `<dil>/sevenInchScreenshots/1-…png` … `4-…png` | 1224×2176; altyazı ekranı 2176×1224, 24 bit | `vitrin/tablet7/` |
+| `<dil>/tenInchScreenshots/1-…png` … `4-…png` | 2560×1440, 24 bit | `vitrin/tablet10/` |
 
-**Ekran görüntüleri nasıl üretildi:** Sitedeki `site/public/img/telefon-*.webp` dosyaları `docs/screenshots/telefon/*.png`'nin
-WebP kopyasıdır (ikisi de 780×1688). Bu oran (≈ 9:19,5) Play'in "uzun kenar kısa kenarın en çok iki katı" kuralını aşar
-(1688/780 = 2,16), bu yüzden doğrudan yüklenemez. Betik PNG kaynağı 1920 yüksekliğe büyütür ve uygulamanın zemin
-rengiyle (`#141518`) 1080 genişliğe ortalar; kırpma yok. 1080×1920 ve 9:16 olduğu için Play'in öneri/öne çıkarma
-şartlarını da karşılar. Sıra: karşılama, ana ekran, çeviri sürüyor, oyun paketleri, ikinci PSN hesabı, altyazı hedefi.
-`09-altyazi.png` alınmadı: telefondaki altyazı ekranı yatay, kaynak dikey tuvalde kesik çizilmiş.
+**Ekran görüntüleri uygulamanın kendisinden:** `VitrinScreenshots` (`couchsubs-android/app/src/test/…/ui/screenshots/`) gerçek
+ekranları (Compose; altyazı ekranı `PhoneSubtitleActivity`) JVM'de çizer: Türkçe ve İngilizce, koyu tema, konsol ve TV bağlı,
+çeviri sürüyor. Tasarım panosu, büyütme ya da çerçeve yok; hepsi 9:16 ya da 16:9 olduğundan Play'in "uzun kenar kısanın en çok iki
+katı" kuralına uyar (betik denetler). Cihaz ve ağ gerekmez, oyun paketleri indirilmeden de çalışır. Aynı test README için
+`vitrin/readme/` altına bugünkü telefon oranında (1080×2340) görüntü yazar.
 
-**Önemli:** `docs/screenshots/telefon/` görüntüleri **tasarım panolarından** üretildi (commit `0529e67`), uygulamanın
-kendisinden alınmadı. Play, görüntülerin uygulamayı doğru göstermesini ister. Yüklemeden önce en az iki tanesinin
-gerçek cihazdan alınması önerilir:
+Telefon sırası: çeviri sürüyor, telefondaki altyazı ekranı, ana ekran, altyazı görünümü, oyun paketleri, altyazı hedefi, konsol
+eşleştirme, Ayarlar. Tablette ilk dördü.
 
-```sh
-adb exec-out screencap -p > ana.png          # telefon bağlıyken, ilgili ekran açıkken
-```
-
-Gerçek görüntüler aynı adlarla `docs/screenshots/telefon/` altına konup betik yeniden çalıştırılırsa aynı biçimde
-çerçevelenir. Ayrıca yatay **telefondaki altyazı** ekranının (`PhoneSubtitleActivity`) gerçek bir görüntüsü (16:9,
-ör. 1920×1080) eklenmesi iyi olur: uygulamanın asıl işini o gösteriyor. Görüntülerde PS5 sistem menüsü, PlayStation
-logoları ya da oyun görüntüsü olmamalı (oyun görüntüsü telif riski taşır; altyazı ekranı düz koyu zemin kullanıyor).
+Görüntülerde olmayanlar (yeni ekran eklenirken de uyulur): oyun görüntüsü, oyun kapağı ya da logosu, PlayStation/Xbox/TV markası
+logosu, kişisel veri, hata ya da uyarı, sürüm adında "beta", tanıtım şeridi. Oyun ve paket adları gerçektir (yayındaki
+paketler; dört platformun vitrininde aynı), düz yazıyla geçer; cümleler deneme modununkidir. Paket kapakları uygulamanın
+kendi çizimidir (renkli zemin ve adın harfleri), oyun görseli içermez.
 
 ## 4. Uygulama içeriği formları (Play Console sırasıyla)
 
@@ -326,6 +356,12 @@ e-posta, telefon, kişiler, mesajlar, fotoğraf/video, ses, dosyalar, takvim, sa
   "Paylaşılır: Evet" işaretlemek. Öneri: işaretlemeyin, gizlilik politikasında açıkça yazıyor.
 - **Paket indirme** (`HttpPackServer`): düz `GET`, kimlik ya da gövde göndermez.
 - **ML Kit çeviri modeli:** ilk kullanımda Google'dan iner (indirme, veri toplama değil).
+- **Sürüm denetimi (Play In-App Updates):** Ayarlar açılınca "güncelleme var mı" sorusu telefondaki Play Store'a gider (yalnız
+  Play'den kurulan sürümde, en çok altı saatte bir). Google'ın belgesine göre işlenen: cihaz bilgisi, uygulama sürümü, yüklü
+  modül listesi; yalnız güncelleme olup olmadığını belirlemek için, şifreli, üçüncü tarafa aktarılmaz
+  (https://developer.android.com/guide/playcore/in-app-updates). "Uygulama bilgileri ve performansı › Teşhis" satırına girer
+  (ML Kit gibi: toplanır, paylaşılmaz, uygulama işlevi). Yayındaki beyanda bu satır zaten var (25 Aralık 2026'da mağaza
+  sayfasından bakıldı), form değişmez.
 
 **Meta neden "paylaşılır":** Meta App Events, Meta'nın kendi koşullarıyla işlenir (salt hizmet sağlayıcı sayılması
 tartışmalı). Uygulama reklam kimliğini toplamıyor, otomatik başlatma ve reklam kimliği manifestte kapalı, olay

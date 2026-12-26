@@ -146,7 +146,11 @@ final class PhoneRegionSession {
         return false
     }
 
-    init(reader: TextReader, translator: TextTranslator, server: RegionSending) {
+    /// Oyunun dili İngilizce mi (`OcrNoise.clean`).
+    private let englishSource: Bool
+
+    init(reader: TextReader, translator: TextTranslator, server: RegionSending, englishSource: Bool = true) {
+        self.englishSource = englishSource
         self.reader = reader
         self.translator = translator
         self.server = server
@@ -232,6 +236,7 @@ final class PhoneRegionSession {
 
     private func read(_ capture: Capture, signature: [UInt8]) async throws -> Page {
         let reader = self.reader, retry = self.retry, anchor = self.anchor, anchored = bubblesAnchored
+        let english = englishSource
         let page = try await ReadQueue.shared.run(priority: .background, detail: ReadQueue.detail("telefon", capture.frame)) {
             let region = capture.region
             let raw = try GamePhoneReader.read(capture.frame, region: region, pose: capture.pose, reader: reader, retry: retry)
@@ -245,7 +250,7 @@ final class PhoneRegionSession {
                     .flatMap { $0.isClose(to: region, tolerance: 0.035) ? $0 : nil } ?? region
                 return anchor.place(capture.frame, region: exact, at: capture.time)
             }
-            let bubbles = ScreenTranslation.withImages(GamePhoneText.groups(reading), from: crop).map { group in
+            let bubbles = ScreenTranslation.withImages(GamePhoneText.groups(reading, english: english), from: crop).map { group in
                 let style = GamePhonePalette.sample(crop, box: group.box)
                 var placed = group
                 placed.box = group.box.placed(in: place)
@@ -329,6 +334,17 @@ final class PhoneRegionSession {
         if fresh, !scrolling, let shown = shownPage, !rendered.isEmpty,
            Self.worseChatRead(Self.chatRows(current), than: Self.chatRows(shown)), holdDegraded(current) {
             note("PhoneSteady", "sohbette eksik okuma, gösterilen balonlar korundu", Self.text(current))
+            page = nil
+            empties = 0
+            kindVotes = 0
+            return
+        }
+        // Kartlı sayfanın (haber makalesi) aynı yazısı başka bölünüşle ya da kenarı kesik okundu: gösterilen kartlar ve
+        // çevirileri kalır; aynı yeni bölünüş `PhoneSteady.degradedTurns` okuma sürerse geçer (#1894, CS-A4SNN5; Windows ve
+        // Android ile aynı).
+        if fresh, !scrolling, let shown = shownPage, !rendered.isEmpty,
+           Self.resplitCards(Self.chatRows(current), than: Self.chatRows(shown)), holdDegraded(current) {
+            note("PhoneSteady", "kartlı sayfa başka bölünüşle okundu, gösterilen kartlar korundu", Self.text(current))
             page = nil
             empties = 0
             kindVotes = 0
@@ -700,6 +716,13 @@ final class PhoneRegionSession {
             }
             return ChatRow(text: text, spot: group.box, role: nil, lineHeight: group.lineHeight, xScale: 16.0 / 9)
         }
+    }
+
+    /// Gösterilen ve okunan sayfa kartlı, okuma aynı yazının başka bölünüşü (`PhoneSteady.resplitCards`).
+    nonisolated static func resplitCards(_ current: [ChatRow], than previous: [ChatRow]) -> Bool {
+        guard PhoneSteady.pageKind(previous.map(\.role)) == .cards, PhoneSteady.pageKind(current.map(\.role)) == .cards
+        else { return false }
+        return PhoneSteady.resplitCards(previous.map(\.text), current.map(\.text))
     }
 
     /// Aynı sohbetin eksik okuması: kalan gruplar aynı sırada ve yerinde, fakat biri düşmüş, kesilmiş ya da komşusuyla

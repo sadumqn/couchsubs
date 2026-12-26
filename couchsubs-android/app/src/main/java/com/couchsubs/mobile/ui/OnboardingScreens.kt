@@ -57,6 +57,7 @@ import com.couchsubs.mobile.remoteplay.ConsoleKind
 import com.couchsubs.mobile.remoteplay.ConsoleTarget
 import com.couchsubs.mobile.remoteplay.ConsoleSearchLog
 import com.couchsubs.mobile.remoteplay.Registration
+import com.couchsubs.mobile.remoteplay.NativeBridge
 import com.couchsubs.mobile.remoteplay.RegistrationException
 import com.couchsubs.mobile.remoteplay.RegistrationFailure
 import com.couchsubs.mobile.settings.SubtitleTarget
@@ -64,6 +65,7 @@ import com.couchsubs.mobile.tv.FoundTv
 import com.couchsubs.mobile.tv.TvBrand
 import com.couchsubs.mobile.tv.TvDiscovery
 import com.couchsubs.mobile.core.ManualAddress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -156,7 +158,9 @@ fun InfoDialog(title: String, body: String, onDismiss: () -> Unit) {
 }
 
 @Composable
-fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null, onDone: () -> Unit) {
+fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null,
+               /** Ağdaki konsollar; ekran görüntüsü testinde örnek liste. */
+               search: () -> List<ConsoleInfo> = { ConsoleDiscovery.discover(null, 3000) }, onDone: () -> Unit) {
     val settings = Services.settings
     var consoles by remember { mutableStateOf<List<ConsoleInfo>?>(null) }
     var host by remember { mutableStateOf(settings.console?.host ?: "") }
@@ -168,12 +172,16 @@ fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null, onDon
     // Elle eklemede konsol türü: 0 Otomatik (adres sorulur, yanıt yoksa iki tür de denenir), 1 PS5, 2 PS4 (#1672).
     var manualKind by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val failures = registrationErrors()
     // Ekrandaki ad: seçili (bulunan) konsolun türü, elle seçilen tür; ikisi de yoksa nötr ("Konsolu eşle").
     val shownKind: ConsoleKind? = consoles?.firstOrNull { it.host == host.trim() }?.kind
         ?: when (manualKind) { 1 -> ConsoleKind.PS5; 2 -> ConsoleKind.PS4; else -> if (manual) null else ConsoleKind.PS5 }
-    LaunchedEffect(Unit) {
-        consoles = withContext(Dispatchers.IO) { ConsoleDiscovery.discover(null, 3000) }
+    // Arama bir kez yapılıp susuyordu: sonradan açılan PS5 için ekrandan çıkıp dönmek gerekiyordu (iPhone'da "Yeniden ara" var).
+    var searchVersion by remember { mutableStateOf(0) }
+    LaunchedEffect(searchVersion) {
+        consoles = null
+        consoles = withContext(Dispatchers.IO) { search() }
         // Eşleştirme olmazsa günlükte konsolun (PS5/PS4) bulunup bulunmadığı da görünsün (Windows/Mac ile aynı satır).
         runCatching { android.util.Log.i("CouchSubsSession", ConsoleSearchLog.line(consoles.orEmpty())) }
         if (host.isEmpty()) consoles?.firstOrNull()?.let { host = it.host }
@@ -209,18 +217,22 @@ fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null, onDon
                     kotlinx.coroutines.delay(CELEBRATION_MS + 100)
                     onDone()
                 } catch (error: RegistrationException) {
+                    // libchiaki'nin ham satırı günlükte (Registration.runSteps); ekranda ne yapılacağı yazar.
                     Haptics.error(view)
-                    problem = ConsoleKind.label(error.console, failures(error.failure)) + (error.detail?.let { " ($it)" } ?: "")
+                    problem = if (!NativeBridge.available) context.getString(R.string.error_native) else error.shown(failures(error.failure))
+                } catch (error: CancellationException) {
+                    throw error
                 } catch (error: Exception) {
+                    android.util.Log.w("CouchSubsSession", "konsol kaydı", error)
                     Haptics.error(view)
-                    problem = error.message
+                    problem = ConsoleKind.label(shownKind, failures(RegistrationFailure.FAILED))
                 } finally {
                     working = false
                 }
             }
         }
     }) {
-        Heading(ConsoleKind.label(shownKind, stringResource(R.string.pair_title)), stringResource(R.string.pair_body), stringResource(R.string.setup_step, 2))
+        Heading(ConsoleKind.label(shownKind, stringResource(R.string.pair_title)), stringResource(R.string.pair_body), setupStep(2, onBack))
         when (val list = consoles) {
             null -> Tile(Modifier.fillMaxWidth()) { Text(stringResource(R.string.pair_searching), style = Tokens.Type.body, color = Tokens.Color.secondary) }
             else -> list.forEach { console ->
@@ -234,6 +246,14 @@ fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null, onDon
                     }
                 }
             }
+        }
+        // Arama bitti: bulunamadıysa ne yapılacağı; adres elle yazılırken de yeniden aranabilir (iPhone ile aynı).
+        if (consoles != null && (consoles.isNullOrEmpty() || manual)) Tile(Modifier.fillMaxWidth()) {
+            if (consoles.isNullOrEmpty()) {
+                Text(stringResource(R.string.pair_none), style = Tokens.Type.headline, color = Tokens.Color.text)
+                Text(stringResource(R.string.pair_none_note), style = Tokens.Type.caption, color = Tokens.Color.secondary)
+            }
+            SecondaryButton(stringResource(R.string.target_search_again), enabled = !working) { searchVersion++ }
         }
         if (manual) Field(host, { host = it; addressError = false }, stringResource(R.string.pair_address), keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri))
         if (manual) Tile(Modifier.fillMaxWidth()) {
@@ -252,7 +272,7 @@ fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null, onDon
             }
             Text(stringResource(R.string.pair_code_note), style = Tokens.Type.caption, color = Tokens.Color.secondary)
         }
-        problem?.let { NoteTile(stringResource(R.string.pair_failed, it)) }
+        problem?.let { NoteTile(it) { LogSendButton() } }
         // PS5 bağlıyken "Uzaktan Oynama bağlandı" yazısı kalıcıdır; bildirim ayarı değil, bu ayar gizler (GitHub #177).
         Text(stringResource(R.string.pair_hide_status), style = Tokens.Type.caption, color = Tokens.Color.secondary)
         if (working) Text(ConsoleKind.label(shownKind, stringResource(R.string.pair_working)), style = Tokens.Type.body, color = Tokens.Color.secondary)
@@ -260,6 +280,17 @@ fun PairScreen(onBack: (() -> Unit)? = null, onSkip: (() -> Unit)? = null, onDon
     paired?.let { SuccessOverlay(stringResource(R.string.perde_paired), it) }
     }
 }
+
+/** "Kurulum · Adım 2/3": yalnız kurulumda yazar; Ayarlar'dan ya da ana ekrandan açılan ekranda ([onBack] var) adım yoktur. */
+@Composable
+internal fun setupStep(step: Int, onBack: (() -> Unit)?): String? = if (onBack == null) stringResource(R.string.setup_step, step) else null
+
+/**
+ * Kayıt hatasının ekrandaki hâli: [text] konsolun adıyla. Konsolun bildirdiği tanınmayan nedenin yalnız kodu eklenir (destek
+ * için); bağlantı kütüphanesinin ham iletisi ekrana çıkmaz.
+ */
+internal fun RegistrationException.shown(text: String): String =
+    ConsoleKind.label(console, text) + (reason?.takeIf { failure == RegistrationFailure.FAILED }?.let { " (%08x)".format(it) } ?: "")
 
 /** Elle eklemede seçilen türün kayıt hedefi: Otomatik (0) null, PS5, PS4 (sürüm bilinmiyor: en yenisi). */
 internal fun manualTarget(choice: Int): Int? = when (choice) {
@@ -293,7 +324,9 @@ fun registrationErrors(): (RegistrationFailure) -> String {
 }
 
 @Composable
-fun TargetScreen(onBack: (() -> Unit)? = null, onTvInstall: (() -> Unit)? = null, onDone: () -> Unit) {
+fun TargetScreen(onBack: (() -> Unit)? = null, onTvInstall: ((TvBrand?) -> Unit)? = null,
+                 /** Ağdaki TV'ler; ekran görüntüsü testinde örnek liste. */
+                 search: () -> List<FoundTv> = { TvDiscovery.search() }, onDone: () -> Unit) {
     val context = LocalContext.current
     val settings = Services.settings
     var target by remember { mutableStateOf(settings.target) }
@@ -305,20 +338,23 @@ fun TargetScreen(onBack: (() -> Unit)? = null, onTvInstall: (() -> Unit)? = null
     var searchVersion by remember { mutableStateOf(0) }
     LaunchedEffect(searchVersion) {
         tvs = null
-        tvs = withContext(Dispatchers.IO) { runCatching { TvDiscovery.search() }.getOrDefault(emptyList()) }
+        tvs = withContext(Dispatchers.IO) { runCatching { search() }.getOrDefault(emptyList()) }
     }
     fun choose(tv: FoundTv) {
         // Android TV'nin adresi bilinmiyorsa (elle seçildi) TV uygulaması telefonu kendisi bulur; kayıt yalnız adla olur.
-        if (tv.host.isNotBlank()) chosen = com.couchsubs.mobile.tv.TvChoice.select(chosen, tv).also { settings.installedTv = it }
-        chosenName = tv.name
-        settings.tvName = tv.name
+        if (tv.host.isNotBlank()) {
+            chosen = com.couchsubs.mobile.tv.TvChoice.select(chosen, tv).also { settings.installedTv = it }
+            settings.tvName = tv.name
+        } else com.couchsubs.mobile.tv.TvAppUpdate.chooseAndroidTv(context)
+        chosen = settings.installedTv
+        chosenName = settings.tvName
         if (!target.showsOnTv) target = SubtitleTarget.TV
     }
     ScreenScaffold(top = { TopBar(onBack = onBack) }, bottom = {
         PrimaryButton(stringResource(R.string.next_continue)) {
             settings.target = target
-            // Seçim yapılmadıysa ağda görülen ilk TV kullanılır (eski davranış).
-            if (chosen == null && target.showsOnTv) tvs?.firstOrNull()?.let { choose(it) }
+            // Seçim yapılmadıysa ağda görülen ilk TV kullanılır (eski davranış); adressiz seçilen Android TV de seçimdir.
+            if (chosen == null && chosenName == null && target.showsOnTv) tvs?.firstOrNull()?.let { choose(it) }
             settings.onboarded = true
             onDone()
         }
@@ -352,11 +388,22 @@ fun TargetScreen(onBack: (() -> Unit)? = null, onTvInstall: (() -> Unit)? = null
                     else if (tvs?.any { it.host == tv.host && it.brand == tv.brand } == true) StatusLabel(stringResource(R.string.target_tv_on_network))
                 }
             }
+            // Google TV ağ aramasında çıkmayabilir (uygulaması telefonu kendisi bulur): Play Store'dan kurulum adımları ve
+            // "TV'de kurdum, devam" buradan açılır (iPhone ile aynı satır).
+            if (onTvInstall != null && listed.none { it.brand == TvBrand.ANDROID_TV })
+                Row(Modifier.fillMaxWidth().clickable { onTvInstall(TvBrand.ANDROID_TV) }.padding(vertical = Tokens.Space.inline),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.target_google_tv), style = Tokens.Type.body, color = Tokens.Color.text)
+                        Text(stringResource(R.string.tvinstall_android_play_title), style = Tokens.Type.caption, color = Tokens.Color.secondary)
+                    }
+                    if (com.couchsubs.mobile.tv.TvChoice.awaitsTv(chosen, chosenName)) SelectedCheck() else Chevron()
+                }
             if (tvs != null) GhostButton(stringResource(R.string.target_search_again)) { searchVersion++ }
             if (chosen != null) Text(stringResource(R.string.target_tv_selected_note), style = Tokens.Type.caption, color = Tokens.Color.secondary)
             Text(stringResource(R.string.target_tv_body), style = Tokens.Type.caption, color = Tokens.Color.secondary)
             // TV uygulamasını bilgisayarsız, bu telefondan kurmak (ilk kurulumda da).
-            if (onTvInstall != null) GhostButton(stringResource(R.string.tvinstall_entry), onClick = onTvInstall)
+            if (onTvInstall != null) GhostButton(stringResource(R.string.tvinstall_entry)) { onTvInstall(null) }
         }
         // Mac ve Windows'taki "İkisi de": altyazı hem TV'de hem bu telefonda görünür.
         Tile(Modifier.fillMaxWidth(), style = if (target == SubtitleTarget.BOTH) TileStyle.ACTIVE else TileStyle.NORMAL, onClick = { target = SubtitleTarget.BOTH }) {

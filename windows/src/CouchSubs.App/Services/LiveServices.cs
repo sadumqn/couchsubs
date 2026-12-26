@@ -57,6 +57,7 @@ public sealed class LiveServices : IAppServices
     public LinePool? Pool { get; } = new(Path.Combine(AppPaths.Data, "pool.json"),
         AppVersion.Current(System.Reflection.Assembly.GetEntryAssembly() ?? typeof(LiveServices).Assembly));
     public string? HistoryFile { get; } = Path.Combine(AppPaths.Data, "history.json");
+    public GraphicsCardGuard GraphicsCards { get; } = new(Path.Combine(AppPaths.Data, "ekran-karti.json"));
     // Kullanım verisi: ölçüm kimliği ve API sırrı derlemeden (CouchSubsGaMeasurementId, CouchSubsGaApiSecret); yoksa kapalı.
     public UsageStats? Usage { get; } = UsageStats.Config.FromBuild() is { } usage
         ? new UsageStats(usage, Path.Combine(AppPaths.Data, "usage-id"),
@@ -141,6 +142,17 @@ public sealed class LiveServices : IAppServices
     public IReadOnlyList<WindowCaptureTarget> CaptureWindows() => RemotePlayWindowStream.ListCaptureWindows();
     public bool RemotePlayInstalled(RemotePlayApp app) => RemotePlayWindowStream.IsInstalled(app);
     public string? RunningRemotePlayApp() => RemotePlayWindowStream.RunningApp();
+    /// <summary>Akışın okuyacağı görünür pencere var mı (yalnız süreç açıksa ya da pencere simge durumundaysa okunamaz).</summary>
+    public bool RemotePlayWindowOpen(RemotePlayApp app) => RemotePlayWindowStream.OverlayTarget(app) != IntPtr.Zero;
+
+    /// <summary>Önce kayıtlı adrese sorulur: elle girilen ya da büyük ağdaki adres genel aramada çıkmayabilir. Yanıt yoksa ağ
+    /// aranır (konsolun adresi değişmiş olabilir; çeviri başlayınca da böyle bulunur).</summary>
+    public async Task<bool> ConsoleAnswersAsync(RegisteredConsole console)
+    {
+        var atHost = await ConsoleDiscovery.DiscoverAsync(console.Host, TimeSpan.FromSeconds(2), kinds: [console.Kind]);
+        if (atHost.Any(found => ConsoleIdentity.IsRegistered(found, console))) return true;
+        return (await DiscoverConsolesAsync()).Any(found => ConsoleIdentity.IsRegistered(found, console));
+    }
 
     public IKeeper MakeKeeper(LgTv tv, string? key, IReadOnlyDictionary<string, string> parameters, Func<bool> appConnected, Action<LgTv> onMoved,
                               Action<string> onKey, Func<int?>? consolePort = null,
@@ -451,8 +463,7 @@ public sealed class LiveServices : IAppServices
             OnApprovalNeeded = Approve,
             LaunchParams = launchParams,
             ReplaceForeign = replaceForeign,
-            // TV'de Play sayfası açılmaz (PlayListed verilmez): Play'deki sürüm geride, Play kopyası başka anahtarla
-            // imzalı; Play'den kurulunca TV eski sürümde kalıp hep "güncelle" deniyordu (16 Ara). APK ile kurulur.
+            // İlk kurulum APK ile (PlayListed verilmez); Play'den kurulmuş kopyaya dokunulmaz (AndroidTvInstaller).
             OnPlayOpened = () => onEvent(new TvInstallEvent(TvInstallEventKind.Progress, Step: "play")),
         };
         try
@@ -473,6 +484,8 @@ public sealed class LiveServices : IAppServices
                 AndroidInstallError.ForeignApp => DevModeError.ForeignApp,
                 AndroidInstallError.NotPaired => DevModeError.NotPaired,
                 AndroidInstallError.PairingFailed => DevModeError.PairingFailed,
+                AndroidInstallError.PlayUpdate => DevModeError.PlayUpdate,
+                AndroidInstallError.PlayCopy => DevModeError.PlayCopy,
                 _ => DevModeError.InstallFailed,
             }, error.Message);
         }
@@ -523,19 +536,21 @@ public sealed class LiveServices : IAppServices
         WindowsOcrReader.DictionaryScore = dictionary ? WindowsSpellCheck.Score : null;
         return reader;
     }
-    public ITextReader? MakeReader(string language, OcrEngine engine)
+    public ITextReader? MakeReader(string language, OcrEngine engine, AdvancedReaderGuard guard)
     {
         var reader = MakeReader(language);
-        // Seçim Windows'a dönünce gelişmiş okuyucunun oturumları bırakılır (ekran kartı belleği boşalır).
-        if (engine != OcrEngine.Advanced)
+        // Seçim Windows'a dönünce ya da gelişmiş okuyucu bu bilgisayarda bırakıldıysa (yavaş, art arda hata) oturumları
+        // bırakılır (ekran kartı belleği boşalır); hat yeniden kurulunca model yeniden yüklenmez (#1958).
+        if (engine != OcrEngine.Advanced || !guard.Opens(hasFallback: reader is not null))
         {
             PaddleOcrReader.ReleaseAll();
             return reader;
         }
         // Sözlük ve bekletme ayarları (yukarıda) iki okuyucuda da geçerlidir; gelişmiş okuyucu açılamazsa Windows'unki kalır.
-        // Okurken art arda hata verirse (ör. DirectML "device removed") oturumları bırakılır ve bu hatta Windows'unki okur.
-        if (advancedOcr.IsInstalled && PaddleOcrReader.Create(advancedOcr.Directory, language) is { } advanced)
-            return new FallbackTextReader(advanced, reader, advanced.Release);
+        // Süreklilikle yavaşsa ya da art arda hata verirse (ör. DirectML "device removed") oturumları bırakılır, Windows'unki okur.
+        // Ekran kartı kilitlenmiş ya da sıfırlanmışsa DirectML açılmaz, gelişmiş okuyucu işlemcide çalışır (#1966).
+        if (advancedOcr.IsInstalled && PaddleOcrReader.Create(advancedOcr.Directory, guard.Cards, language) is { } advanced)
+            return new FallbackTextReader(advanced, reader, guard, advanced.Worker, advanced.Release, advanced.Device, advanced.Card);
         return reader;
     }
 

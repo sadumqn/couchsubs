@@ -20,7 +20,7 @@ struct PlatformScreen: View {
             }
         } content: {
             ScreenTitle(title: "Your console", message: "Choose the console whose subtitles you want translated. You can change it later in Settings.")
-            option(.playstation, title: "PlayStation 5", body: "With Remote Play and a second PSN account.")
+            option(.playstation, title: "PS5 / PS4", body: "With Remote Play and a second PSN account.")
             option(.xbox, title: "Xbox", body: "With home streaming and your own Microsoft account. No second account needed.")
             if chosen == .xbox {
                 MobileNote(text: String(localized: "Xbox support is in Beta. If something goes wrong, tell us and we'll fix it as soon as we can."),
@@ -54,6 +54,7 @@ struct PlatformScreen: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(chosen == platform ? [.isSelected] : [])
     }
 }
 
@@ -213,6 +214,7 @@ struct XboxConsoleScreen: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected == console.id ? [.isSelected] : [])
                 }
             } else {
                 Tile { Text("Looking for your Xboxes…").font(Mobile.TypeScale.body).foregroundStyle(Mobile.Palette.secondary) }

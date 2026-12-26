@@ -7,6 +7,7 @@ import android.content.Context
 import android.util.Log
 import com.couchsubs.mobile.BuildConfig
 import com.couchsubs.mobile.Services
+import com.couchsubs.mobile.core.TvAppSource
 import com.couchsubs.mobile.settings.AppSettings
 import com.couchsubs.mobile.settings.SubtitleTarget
 import com.couchsubs.mobile.tv.android.AndroidTvInstaller
@@ -17,7 +18,6 @@ import com.couchsubs.mobile.tv.lg.TvAppRunningCheck
 import com.couchsubs.mobile.tv.samsung.AdbKey
 import com.couchsubs.mobile.tv.samsung.InstallLog
 import com.couchsubs.mobile.tv.samsung.SamsungCertificates
-import com.couchsubs.mobile.tv.samsung.SamsungDiagnostics
 import com.couchsubs.mobile.tv.samsung.SamsungInstaller
 import com.couchsubs.mobile.tv.samsung.SdbConnection
 import kotlinx.coroutines.Dispatchers
@@ -28,16 +28,22 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Bu telefonun TV uygulamasını kurduğu TV. [port] yalnız Android TV'de (0: 5555). */
-/** [uuid]/[mac]: TV'nin kalıcı kimliği ([FoundTv]); eski kayıtlarda yoktur, TV ilk kez ağda bulununca öğrenilir. */
+/**
+ * [uuid]/[mac]: TV'nin kalıcı kimliği ([FoundTv]); eski kayıtlarda yoktur, TV ilk kez ağda bulununca öğrenilir.
+ * [fromPlay]: Android TV'deki kopya TV'nin Play Store'undan mı kurulmuş (null: bilinmiyor; bkz. [TvAppSource], #1809).
+ */
 data class InstalledTv(val brand: TvBrand, val host: String, val port: Int = 0, val version: String? = null,
-                       val uuid: String? = null, val mac: String? = null)
+                       val uuid: String? = null, val mac: String? = null, val fromPlay: Boolean? = null)
 
 sealed interface TvAppStatus {
     /** Henüz bakılmadı ya da TV'ye ulaşılamadı (geliştirici modu kapalı, TV kapalı). */
     data object Unknown : TvAppStatus
     data class UpToDate(val version: String) : TvAppStatus
-    /** TV'deki sürüm telefondakinden eski: ana ekran güncellemeyi önerir. */
-    data class Outdated(val tv: InstalledTv, val installed: String, val bundled: String) : TvAppStatus
+    /**
+     * TV'deki sürüm telefondakinden eski: ana ekran güncellemeyi önerir. [fromPlay]: TV uygulaması Google Play'den kurulmuş ve
+     * desteklenen en eski sürümden eski ([TvAppSource]); güncelleme TV'deki Play Store'dan yapılır, telefon kurmayı önermez.
+     */
+    data class Outdated(val tv: InstalledTv, val installed: String, val bundled: String, val fromPlay: Boolean = false) : TvAppStatus
     /** LG: paket güncel ama açık uygulama kapatıp açtıktan sonra da eski sürümde (beta.89): "TV'de kapatıp yeniden açın". */
     data class RunningStale(val tv: InstalledTv, val running: String, val installed: String) : TvAppStatus
 }
@@ -54,6 +60,11 @@ object TvAppUpdate {
      * Ekran okuyunca bırakılır.
      */
     @Volatile var pending: InstalledTv? = null
+
+    /** Altyazı hedefi ekranındaki "Android TV / Google TV" satırı: kurulum ekranı bu markayla açılır; okununca bırakılır. */
+    @Volatile var openBrand: TvBrand? = null
+
+    fun takeOpenBrand(): TvBrand? = openBrand.also { openBrand = null }
 
     fun takePending(): InstalledTv? = pending.also { pending = null }
 
@@ -80,6 +91,39 @@ object TvAppUpdate {
         state.value = tv.version?.takeIf { it.isNotEmpty() }?.let { TvAppStatus.UpToDate(it) } ?: TvAppStatus.Unknown
     }
 
+    /**
+     * Android TV uygulaması TV'nin Play Store'undan kuruldu (kurulum ekranındaki önerilen yol): telefon TV'ye bağlanıp kurmadı.
+     * Adressiz Android TV seçilmiş olur ([TvChoice.withoutAddress]), altyazı TV'ye gider ve kurulum biter; TV uygulaması
+     * telefonu ağda kendisi bulur. Eskiden hiçbir şey kaydedilmiyor, ana ekran "Kurulmadı" diyordu (iPhone ile aynı).
+     */
+    fun installedFromStore(context: Context) {
+        val settings = Services.settings
+        TvRelocation.log(context).write("TV kurulumu (Android TV): kullanıcı TV uygulamasını TV'nin Play Store'undan kurdu")
+        chooseAndroidTv(context)
+        // Kayıtlı Android TV kaldıysa kopyası artık mağazadan: telefonun paketi daha yeni diye güncelleme önerilmez (#1809).
+        settings.installedTv?.takeIf { it.brand == TvBrand.ANDROID_TV }?.let {
+            settings.installedTv = it.copy(fromPlay = true)
+            forget()
+        }
+        if (!settings.target.showsOnTv) settings.target = SubtitleTarget.TV
+        settings.onboarded = true
+    }
+
+    /** Adresi bilinmeyen Android TV altyazı hedefi olur; başka markanın kaydı ve sürüm önerisi bırakılır. */
+    fun chooseAndroidTv(context: Context) {
+        val settings = Services.settings
+        val saved = settings.installedTv
+        val kept = TvChoice.withoutAddress(saved)
+        if (kept != null) return
+        if (saved != null) {
+            TvRelocation.log(context).write("Altyazı hedefi Android TV oldu; önceki TV kaydı bırakıldı: ${saved.brand} ${saved.host}")
+            settings.installedTv = null
+            forget()
+        }
+        settings.tvName = "Android TV"
+        com.couchsubs.mobile.service.TranslationService.tvChanged()
+    }
+
     /** Eşli TV kaldırıldı: sürüm önerisi de kalkar. */
     fun forget() {
         pending = null
@@ -98,20 +142,46 @@ object TvAppUpdate {
      * uygulaması bağlanınca bildirdiği sürüm kayıtlı TV'ninki sanılıyor, kayıtlı TV için güncelleme öneriliyor ve kayıttaki
      * sürüm değişiyordu (X, beta.105). Öneri yalnız kayıtlı TV'yi ilgilendirir. Mac, iPhone ve Windows ile aynı.
      */
-    fun reported(context: Context, version: String, host: String = "") {
+    fun reported(context: Context, version: String, host: String = "", fromPlay: Boolean = false) {
         runningVersion = version
         val tv = Services.settings.installedTv ?: return
         if (!concernsInstalled(tv, host, version) { line -> InstallLog(File(context.filesDir, "tvinstall.log")).write(line) }) {
             // Android TV yeni adres almış olabilir: aynı TV ise kayıt taşınır, bildirim yeniden işlenir (#1757).
-            AndroidTvFollow.reportedFromOther(context, host, version)
+            AndroidTvFollow.reportedFromOther(context, host, version, fromPlay)
             // Samsung TV yeni adres almış olabilir (#1862, CS-KR3ECF): aynı TV ise kayıt taşınır, güncelleme önerilir.
             SamsungTvFollow.reportedFromOther(context, host, version)
             return
         }
         if (tv.brand == TvBrand.LG && lgRunningReported(context, tv, version)) return
         val bundled = bundledVersion(context, tv.brand) ?: return
-        state.value = decide(tv, version, bundled) ?: return
-        if (version.isNotEmpty() && tv.version != version) Services.settings.installedTv = tv.copy(version = version)
+        val evidence = if (fromPlay) true else null
+        state.value = decide(tv, version, bundled, evidence) ?: return
+        if (tv.brand == TvBrand.ANDROID_TV) logSource(context, tv, version, bundled, evidence)
+        val updated = tv.copy(version = version.ifEmpty { tv.version }, fromPlay = originOf(tv, version, evidence))
+        if (updated != tv) Services.settings.installedTv = updated
+    }
+
+    /** Kayıttaki kaynak bilgisi: anlaşıldıysa yeni değer, anlaşılamadıysa eskisi; Android TV dışında kullanılmaz. */
+    internal fun originOf(tv: InstalledTv, version: String, evidence: Boolean?): Boolean? =
+        if (tv.brand != TvBrand.ANDROID_TV) tv.fromPlay
+        else when (TvAppSource.of(version, evidence, known(tv))) {
+            TvAppSource.Source.PLAY -> true
+            TvAppSource.Source.ADB -> false
+            TvAppSource.Source.UNKNOWN -> null
+        }
+
+    /** Kayıtlı Android TV'deki kopya için bilinenler; başka markada null. */
+    fun known(tv: InstalledTv?): TvAppSource.Known? =
+        tv?.takeIf { it.brand == TvBrand.ANDROID_TV }?.let { TvAppSource.Known(it.fromPlay, it.version) }
+
+    /** Son yazılan kaynak satırı: TV her bağlandığında aynı satır yeniden yazılmasın. */
+    @Volatile private var lastSourceLine: String? = null
+
+    private fun logSource(context: Context, tv: InstalledTv, version: String, bundled: String, evidence: Boolean?) {
+        val line = TvAppSource.logLine(version, bundled, TvAppSource.of(version, evidence, known(tv)))
+        if (line == lastSourceLine) return
+        lastSourceLine = line
+        InstallLog(File(context.filesDir, "tvinstall.log")).write(line)
     }
 
     /** Sürümünü bildiren son kayıtsız TV'nin adresi (aynı satır her bağlantıda yeniden yazılmasın). */
@@ -192,12 +262,16 @@ object TvAppUpdate {
         }
     }
 
-    /** Akışla bildirilen sürüme göre öneri; boş paket sürümünde null (karar verilmez). */
-    fun decide(tv: InstalledTv, reported: String, bundled: String): TvAppStatus? = when {
-        bundled.isEmpty() -> null
-        com.couchsubs.mobile.core.SubtitleServer.isTvAppOutdated(reported, bundled) ->
-            TvAppStatus.Outdated(tv, reported.ifEmpty { UNREPORTED }, bundled)
-        else -> TvAppStatus.UpToDate(reported)
+    /**
+     * Bildirilen (ya da TV'den okunan) sürüme göre öneri; boş paket sürümünde null (karar verilmez). [evidence]: Android TV'deki
+     * kopyanın kaynağına kanıt (bkz. [TvAppSource.of]). Mağaza kopyası paketten eski diye güncelleme önerilmez (#1809).
+     */
+    fun decide(tv: InstalledTv, reported: String, bundled: String, evidence: Boolean? = null): TvAppStatus? {
+        if (bundled.isEmpty()) return null
+        val source = if (tv.brand == TvBrand.ANDROID_TV) TvAppSource.of(reported, evidence, known(tv)) else TvAppSource.Source.ADB
+        return if (TvAppSource.suggestsUpdate(reported, bundled, source))
+            TvAppStatus.Outdated(tv, reported.ifEmpty { UNREPORTED }, bundled, source == TvAppSource.Source.PLAY)
+        else TvAppStatus.UpToDate(reported)
     }
 
     /**
@@ -213,8 +287,14 @@ object TvAppUpdate {
         if (!running.compareAndSet(false, true)) return
         try {
             val bundled = bundledVersion(context, tv.brand) ?: return
+            // Android TV'de kopyanın imzası da okunur: mağaza kopyası mı, bizim kurduğumuz mu (#1809).
+            var evidence: Boolean? = null
             val presence = try {
-                readPresence(context, tv)
+                if (tv.brand != TvBrand.ANDROID_TV) readPresence(context, tv)
+                else readAndroidTv(context, tv)?.let {
+                    evidence = it.fromPlay
+                    SamsungInstaller.InstalledPresence.Version(it.version)
+                } ?: SamsungInstaller.InstalledPresence.Unknown
             } catch (error: Exception) {
                 Log.i(TAG, "TV'deki sürüm okunamadı (${tv.brand} ${tv.host}): ${error.message}")
                 SamsungInstaller.InstalledPresence.Unknown
@@ -228,8 +308,11 @@ object TvAppUpdate {
                     return
                 }
             }
-            Services.settings.installedTv = tv.copy(version = onTv)
-            state.value = if (SamsungDiagnostics.isNewer(bundled, onTv)) TvAppStatus.Outdated(tv, onTv, bundled) else TvAppStatus.UpToDate(onTv)
+            if (tv.brand == TvBrand.ANDROID_TV) logSource(context, tv, onTv, bundled, evidence)
+            // Okuma sırasında kayıt güncellenmiş olabilir (yeni kablosuz hata ayıklama portu, #1757): port ondan alınır.
+            val saved = Services.settings.installedTv?.takeIf { it.brand == tv.brand && it.host == tv.host } ?: tv
+            Services.settings.installedTv = saved.copy(version = onTv, fromPlay = originOf(tv, onTv, evidence))
+            decide(tv, onTv, bundled, evidence)?.let { state.value = it }
         } finally {
             running.set(false)
         }
@@ -269,32 +352,35 @@ object TvAppUpdate {
     }
 
     private fun readVersion(context: Context, tv: InstalledTv): String? {
-        val log = InstallLog(File(context.filesDir, "tvinstall.log"))
         return when (tv.brand) {
             TvBrand.SAMSUNG -> (readPresence(context, tv) as? SamsungInstaller.InstalledPresence.Version)?.version
             TvBrand.LG -> {
                 val key = LgKeys(File(context.noBackupFilesDir, "lg")).load(tv.host) ?: return null
                 if (!LgInstaller.isDevModeOn(tv.host)) return null
-                val installer = LgInstaller(JschShell(tv.host, key), log = log, host = tv.host)
+                val installer = LgInstaller(JschShell(tv.host, key), log = InstallLog(File(context.filesDir, "tvinstall.log")), host = tv.host)
                 val version = installer.installedVersion()
                 renewLgSessionIfDue(tv.host, installer)
                 version
             }
-            TvBrand.ANDROID_TV -> {
-                val saved = tv.port.takeIf { it > 0 } ?: com.couchsubs.mobile.tv.android.AdbConnection.DEFAULT_PORT
-                // Kablosuz hata ayıklamanın portu TV yeniden başlayınca değişir (#1757): ağda bulunursa kayıt da güncellenir.
-                val port = if (AndroidTvInstaller.isReachable(tv.host, saved)) saved
-                else TvSessionLauncher.followAdbPort(tv.host, saved)?.also { moved ->
-                    log.write(com.couchsubs.mobile.tv.android.AdbMode.portChangedLine(saved, moved))
-                    val current = Services.settings.installedTv
-                    if (current != null && current.brand == TvBrand.ANDROID_TV && current.host == tv.host) {
-                        Services.settings.installedTv = current.copy(port = moved)
-                    }
-                } ?: return null
-                AndroidTvInstaller(tv.host, port, adbKey = { AdbKey.loadOrCreate(File(context.noBackupFilesDir, "adb/adbkey")) }, log = log)
-                    .installedVersion()
-            }
+            TvBrand.ANDROID_TV -> readAndroidTv(context, tv)?.version
         }
+    }
+
+    /** Android TV'deki kopyanın sürümü ve imzasından okunan kaynağı; hata ayıklama kapalıysa ya da uygulama yoksa null. */
+    private fun readAndroidTv(context: Context, tv: InstalledTv): AndroidTvInstaller.InstalledCopy? {
+        val log = InstallLog(File(context.filesDir, "tvinstall.log"))
+        val saved = tv.port.takeIf { it > 0 } ?: com.couchsubs.mobile.tv.android.AdbConnection.DEFAULT_PORT
+        // Kablosuz hata ayıklamanın portu TV yeniden başlayınca değişir (#1757): ağda bulunursa kayıt da güncellenir.
+        val port = if (AndroidTvInstaller.isReachable(tv.host, saved)) saved
+        else TvSessionLauncher.followAdbPort(tv.host, saved)?.also { moved ->
+            log.write(com.couchsubs.mobile.tv.android.AdbMode.portChangedLine(saved, moved))
+            val current = Services.settings.installedTv
+            if (current != null && current.brand == TvBrand.ANDROID_TV && current.host == tv.host) {
+                Services.settings.installedTv = current.copy(port = moved)
+            }
+        } ?: return null
+        return AndroidTvInstaller(tv.host, port, adbKey = { AdbKey.loadOrCreate(File(context.noBackupFilesDir, "adb/adbkey")) }, log = log)
+            .installedCopy()
     }
 
     /** LG geliştirici modunun 1000 saatlik süresini günde en çok bir kez baştan başlatır (masaüstündeki gibi). */

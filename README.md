@@ -2,7 +2,7 @@
 
 # CouchSubs
 
-**PS5 oyunlarına Türkçe yama: Türkçe dil desteği olmayan oyunları Türkçe altyazıyla oynayın.**
+**PS5, PS4 ve Xbox (beta) oyunlarına Türkçe yama: Türkçe dil desteği olmayan oyunları Türkçe altyazıyla oynayın.**
 
 Site, kurulum rehberi ve SSS: **[couchsubs.enmeraapps.com](https://couchsubs.enmeraapps.com)**
 
@@ -24,40 +24,56 @@ https://github.com/user-attachments/assets/bb8569d8-115d-49c7-a772-da2d9e171c17
 
 ## Ekran görüntüleri
 
-**Mac** (uygulamanın kendisi, örnek verilerle):
+Görüntüler uygulamanın kendisinden, örnek verilerle.
 
-| Ana ekran | Kurulum |
+**Mac**
+
+| Ana ekran | Oyunun üstünde altyazı |
 |---|---|
-| <img src="docs/screenshots/mac/ana.png" width="420" alt="Ana ekran"> | <img src="docs/screenshots/mac/kurulum.png" width="420" alt="Kurulum: PS5'i eşle"> |
-| **Ayarlar › Çeviri** | **Ayarlar › Oyun paketleri** |
-| <img src="docs/screenshots/mac/ayarlar-ceviri.png" width="420" alt="Ayarlar: çeviri motoru"> | <img src="docs/screenshots/mac/ayarlar-paketler.png" width="420" alt="Ayarlar: oyun paketleri"> |
+| <img src="docs/screenshots/mac/ana.webp" width="420" alt="Mac: çeviri sürerken ana ekran"> | <img src="docs/screenshots/mac/altyazi-penceresi.webp" width="420" alt="Mac: altyazı penceresi oyunun üstünde"> |
+| **Ayarlar › Çeviri › Paketler** | **Ayarlar › Altyazı** |
+| <img src="docs/screenshots/mac/paketler.webp" width="420" alt="Mac: oyun paketleri"> | <img src="docs/screenshots/mac/ayarlar-altyazi.webp" width="420" alt="Mac: altyazının görünümü ve canlı önizleme"> |
+| **Kurulum: PS5** | **Kurulum: TV** |
+| <img src="docs/screenshots/mac/kurulum-konsol.webp" width="420" alt="Mac: PS5'i bulma ve eşleştirme"> | <img src="docs/screenshots/mac/kurulum-tv.webp" width="420" alt="Mac: TV'yi bulma ve bağlama"> |
 
-**Windows** (tasarım; uygulama aynı düzeni kullanır):
+**Windows**
 
-| Ana ekran | Kurulum |
+| Ana ekran | Oyunun üstünde altyazı |
 |---|---|
-| <img src="docs/screenshots/windows/ana.png" width="420" alt="Windows ana ekran tasarımı"> | <img src="docs/screenshots/windows/kurulum.png" width="420" alt="Windows kurulum tasarımı"> |
-| **Ayarlar › Çeviri** | **Ayarlar › Oyun paketleri** |
-| <img src="docs/screenshots/windows/ceviri.png" width="420" alt="Windows çeviri ayarları tasarımı"> | <img src="docs/screenshots/windows/paketler.png" width="420" alt="Windows oyun paketleri tasarımı"> |
-| **Bilgisayar ekranındaki altyazı penceresi** | |
-| <img src="docs/screenshots/windows/pencere.png" width="420" alt="Altyazı penceresi tasarımı"> | |
+| <img src="docs/screenshots/windows/ana.webp" width="420" alt="Windows: çeviri sürerken ana ekran"> | <img src="docs/screenshots/windows/altyazi-penceresi.webp" width="420" alt="Windows: altyazı penceresi oyunun üstünde"> |
+| **Ayarlar › Çeviri › Paketler** | **Ayarlar › Altyazı** |
+| <img src="docs/screenshots/windows/paketler.webp" width="420" alt="Windows: oyun paketleri"> | <img src="docs/screenshots/windows/ayarlar-altyazi.webp" width="420" alt="Windows: altyazının görünümü ve canlı önizleme"> |
+| **Kurulum: PS5** | **Kurulum: TV** |
+| <img src="docs/screenshots/windows/kurulum-konsol.webp" width="420" alt="Windows: PS5'i bulma ve eşleştirme"> | <img src="docs/screenshots/windows/kurulum-tv.webp" width="420" alt="Windows: TV'yi bulma ve bağlama"> |
 
 Windows'ta oyun paketlerinin kare rozetine tıklayarak kendi **PNG/JPEG oyun kapağınızı** seçebilirsiniz.
 Görsel 128×128 PNG olarak yalnız bilgisayarınızdaki
 `%LOCALAPPDATA%\CouchSubs\covers` klasörüne kaydedilir; sağ tıkla kaldırılabilir. Kapak yoksa
 ACS/COD gibi kısaltma görünür. Uygulama telifli oyun görsellerini indirmez veya dağıtmaz.
 
-**Telefon uygulaması** (Android: [Google Play](https://play.google.com/store/apps/details?id=com.couchsubs.mobile); iPhone yakında; tasarım; o da tamamen ücretsiz, hesap gerekmez; yatay altyazı ekranı:
-[09-altyazi.png](docs/screenshots/telefon/09-altyazi.png)):
+**iPhone ve iPad** ([App Store](https://apps.apple.com/app/id6833558947)):
 
-| | | | |
+| Ana ekran | Çeviri sürüyor | Oyun paketleri | Ayarlar |
 |---|---|---|---|
-| <img src="docs/screenshots/telefon/01-karsilama-1.png" width="180" alt="Karşılama"> | <img src="docs/screenshots/telefon/02-karsilama-2.png" width="180" alt="Karşılama"> | <img src="docs/screenshots/telefon/03-psn.png" width="180" alt="PSN girişi"> | <img src="docs/screenshots/telefon/04-ps5.png" width="180" alt="PS5 eşleme"> |
-| Karşılama | Karşılama | PSN girişi | PS5 eşleme |
-| <img src="docs/screenshots/telefon/05-hedef.png" width="180" alt="Altyazı nerede"> | <img src="docs/screenshots/telefon/06-tur.png" width="180" alt="Kullanım turu"> | <img src="docs/screenshots/telefon/07-ana.png" width="180" alt="Ana ekran"> | <img src="docs/screenshots/telefon/08-calisiyor.png" width="180" alt="Çeviri sürüyor"> |
-| Altyazı nerede | Kullanım turu | Ana ekran | Çeviri sürüyor |
-| <img src="docs/screenshots/telefon/10-paketler.png" width="180" alt="Oyun paketleri"> | <img src="docs/screenshots/telefon/11-cihazlarim.png" width="180" alt="Cihazlarım"> | <img src="docs/screenshots/telefon/12-ayarlar.png" width="180" alt="Ayarlar"> | |
-| Oyun paketleri | Cihazlarım | Ayarlar | |
+| <img src="docs/screenshots/telefon/iphone-ana.webp" width="180" alt="iPhone: ana ekran"> | <img src="docs/screenshots/telefon/iphone-ceviri-suruyor.webp" width="180" alt="iPhone: çeviri sürüyor"> | <img src="docs/screenshots/telefon/iphone-paketler.webp" width="180" alt="iPhone: oyun paketleri"> | <img src="docs/screenshots/telefon/iphone-ayarlar.webp" width="180" alt="iPhone: ayarlar"> |
+| **Altyazının görünümü** | **PS5 eşleştirme** | **Altyazı nerede** | |
+| <img src="docs/screenshots/telefon/iphone-ayarlar-altyazi.webp" width="180" alt="iPhone: Altyazının görünümü"> | <img src="docs/screenshots/telefon/iphone-konsol-eslestirme.webp" width="180" alt="iPhone: PS5 eşleştirme"> | <img src="docs/screenshots/telefon/iphone-altyazi-hedefi.webp" width="180" alt="iPhone: Altyazı nerede"> | |
+
+Altyazıyı telefonda gösterirken telefonu yan tutabilirsiniz:
+
+<img src="docs/screenshots/telefon/iphone-altyazi-ekrani.webp" width="560" alt="iPhone: yatay altyazı ekranı">
+
+| iPad: ana ekran | iPad: çeviri sürüyor |
+|---|---|
+| <img src="docs/screenshots/telefon/ipad-ana.webp" width="360" alt="iPad: ana ekran"> | <img src="docs/screenshots/telefon/ipad-ceviri-suruyor.webp" width="360" alt="iPad: çeviri sürüyor"> |
+
+**Android** ([Google Play](https://play.google.com/store/apps/details?id=com.couchsubs.mobile)):
+
+| Ana ekran | Çeviri sürüyor | Oyun paketleri | Ayarlar |
+|---|---|---|---|
+| <img src="docs/screenshots/telefon/android-ana.webp" width="180" alt="Android: ana ekran"> | <img src="docs/screenshots/telefon/android-ceviri-suruyor.webp" width="180" alt="Android: çeviri sürüyor"> | <img src="docs/screenshots/telefon/android-paketler.webp" width="180" alt="Android: oyun paketleri"> | <img src="docs/screenshots/telefon/android-ayarlar.webp" width="180" alt="Android: ayarlar"> |
+| **Altyazının görünümü** | **PS5 eşleştirme** | **Altyazı nerede** | |
+| <img src="docs/screenshots/telefon/android-ayarlar-altyazi.webp" width="180" alt="Android: Altyazının görünümü"> | <img src="docs/screenshots/telefon/android-konsol-eslestirme.webp" width="180" alt="Android: PS5 eşleştirme"> | <img src="docs/screenshots/telefon/android-altyazi-hedefi.webp" width="180" alt="Android: Altyazı nerede"> | |
 
 ## İndir
 
@@ -66,10 +82,13 @@ ACS/COD gibi kısaltma görünür. Uygulama telifli oyun görsellerini indirmez 
 | **Mac** (macOS 13+, Apple Silicon ve Intel) | **[CouchSubs-macos.dmg](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-macos.dmg)** |
 | **Windows** 10 / 11 (64 bit) | **[CouchSubs-windows-Setup.exe](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-windows-Setup.exe)** |
 
-**Android telefon** (Android 8+, 64 bit; bilgisayar gerekmez): **[Google Play'den indirin](https://play.google.com/store/apps/details?id=com.couchsubs.mobile)** (Play Store'da
+**Android telefon** (Android 8+, 32 ve 64 bit; bilgisayar gerekmez): **[Google Play'den indirin](https://play.google.com/store/apps/details?id=com.couchsubs.mobile)** (Play Store'da
 "CouchSubs: Türkçe Yama"). Daha önce siteden APK kurduysanız Play sürümünden önce onu silin.
 
-TV uygulamasını ayrıca indirmeniz gerekmez: bilgisayar uygulaması TV'nize kendisi kurar. Uygulama yeni sürümleri
+**iPhone ve iPad** (iOS 16+; bilgisayar gerekmez): **[App Store'dan indirin](https://apps.apple.com/app/id6833558947)**.
+
+TV uygulamasını ayrıca indirmeniz gerekmez: LG ve Samsung'da CouchSubs TV'nize kendisi kurar, Android TV / Google TV'de
+TV'nin Play Store'undan kurulur. Uygulama yeni sürümleri
 kendisi bulur ve tek tıkla günceller. Kurulum istemeyenler için zip paketleri de duruyor:
 [Mac](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-macos.zip) ·
 [Windows](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-windows-x64.zip).
@@ -84,13 +103,13 @@ kendisi bulur ve tek tıkla günceller. Kurulum istemeyenler için zip paketleri
 | **LG** (webOS 4 ve üstü) | Gerçek TV'de denendi. Uygulamayı CouchSubs kendisi kurar |
 | **Samsung** (Tizen, 2019 ve sonrası) | Gerçek TV'de denendi (75" Neo QLED). Uygulamayı CouchSubs kendisi kurar; bir kez Samsung hesabıyla giriş istenir |
 | **Samsung** (Tizen 2.4–4.0, 2016–2018) | Deneysel: kullanıcılar UE43MU7000U'da (2017) ve 40KU7000'de (2016) elle kurup çalıştırdı; CouchSubs'ın kendi kurulumu bu TV'lerde henüz denenmedi ([ayrıntı](docs/tv-kurulum.md#20162018-samsung-tvler-deneysel)) |
-| **Android TV / Google TV** (Vestel, Arçelik, Beko, Grundig, Philips ve diğerleri) | Gerçek TV'de denendi. Uygulamayı CouchSubs ağ üzerinden kendisi kurar |
+| **Android TV / Google TV** (Vestel, Arçelik, Beko, Grundig, Philips ve diğerleri) | Gerçek TV'de denendi. Uygulama TV'nin Play Store'undan kurulur; Play Store yoksa CouchSubs ağ üzerinden kendisi kurar |
 | Vestel, Arçelik, Beko, Grundig'in Linux modelleri, Philips Saphi ve Titan OS | Desteklenmiyor: uygulama kurmanın bir yolunu bulamadık |
 
 Bilgisayar tarafında Mac ve Windows gerçek cihazla denendi. Geri bildiriminiz çok değerli.
 
-TV'de yapmanız gereken tek şey geliştirici modunu açmak. Adımları bilgisayar uygulaması ekranda gösterir ve TV'yi
-kendisi bekler. Resimli rehber isterseniz: [docs/tv-kurulum.md](docs/tv-kurulum.md)
+Android TV / Google TV'de uygulamayı Play Store'dan kurmanız yeter. LG ve Samsung'da yapmanız gereken tek şey geliştirici
+modunu açmak; adımları CouchSubs ekranda gösterir ve TV'yi kendisi bekler. Resimli rehber isterseniz: [docs/tv-kurulum.md](docs/tv-kurulum.md)
 
 ## Nasıl çalışır
 
@@ -106,9 +125,10 @@ yalnız altyazıyı okumak için kullanır. Siz oyunu HDMI'dan, gecikmesiz oynam
 
 ## Gerekenler
 
-- **PS5** ve yukarıdaki listeden bir **TV**, bilgisayarla aynı ev ağında
-- Ücretsiz **ikinci bir PlayStation Network hesabı** (kendi hesabınızla Remote Play kolunuzu
-  kapatırdı; ikinci hesapla oyununuz kesilmez)
+- **PS5**, **PS4** (sistem yazılımı 7.0 ve üstü) ya da **Xbox** Series / One (beta) ve yukarıdaki listeden bir **TV**,
+  bilgisayarla aynı ev ağında
+- PlayStation için ücretsiz **ikinci bir PlayStation Network hesabı** (kendi hesabınızla Remote Play kolunuzu
+  kapatırdı; ikinci hesapla oyununuz kesilmez). Xbox'ta kendi Microsoft hesabınızla giriş yaparsınız
 - Bilgisayar, şunlardan biri:
   - **Mac:** macOS 13 Ventura veya üstü, Apple Silicon (M1 ve sonrası) ya da Intel. Apple'ın ücretsiz çevirisi
     macOS 26 ister; daha eski macOS'ta oyun paketleri, Gemini (ücretsiz anahtar), DeepL ya da yapay zekâ çevirisi kullanılır
@@ -122,11 +142,13 @@ yalnız altyazıyı okumak için kullanır. Siz oyunu HDMI'dan, gecikmesiz oynam
      kısayol koyar. "Windows bilgisayarınızı korudu" uyarısı çıkarsa **Ek bilgi › Yine de çalıştır**'a basın. Güvenlik
      duvarı sorarsa **Özel ağlar**'a izin verin.
 2. Kurulum sihirbazını izleyin: ikinci PSN hesabıyla giriş, PS5 eşleme, TV seçimi.
-3. TV adımında uygulama, TV'nizin markasına göre geliştirici modunu nasıl açacağınızı gösterir. Açtığınızda TV
-   uygulamasını kendisi kurar:
+3. TV adımında uygulama, TV'nizin markasına göre ne yapacağınızı gösterir. LG ve Samsung'da geliştirici modunu
+   açtığınızda TV uygulamasını kendisi kurar:
    - **LG:** TV ekranındaki 6 karakterli parolayı bir kez yazarsınız.
    - **Samsung:** tarayıcıda bir kez Samsung hesabınızla giriş yaparsınız (Samsung uygulamayı TV'nize özel imzalatır).
-   - **Android TV:** TV'de "hata ayıklamaya izin verilsin mi?" sorusuna **İzin ver** dersiniz.
+   - **Android TV / Google TV:** en kolayı TV'nin Play Store'u: "CouchSubs" diye aratıp **Yükle**'ye basarsınız,
+     güncellemeleri de Play Store getirir. Play Store'u olmayan TV'lerde (ya da Katman modu için) hata ayıklamayı açarsınız;
+     uygulama ağ üzerinden kurulur, TV'de "hata ayıklamaya izin verilsin mi?" sorusuna **İzin ver** dersiniz.
 
 **Bilmeniz gerekenler**
 
@@ -137,13 +159,13 @@ yalnız altyazıyı okumak için kullanır. Siz oyunu HDMI'dan, gecikmesiz oynam
   Değiştirme**'yi kapatın. Samsung TV'yi yeniden başlatmak için güç tuşunu TV kapanıp Samsung logosuyla
   yeniden açılana kadar (yaklaşık 5 saniye) basılı tutun ya da fişini 30 saniye çekin; TV kapanınca bırakırsanız
   yalnız bekleme moduna geçer.
-- Altyazı, oyunda altyazı açıksa okunabilir. Bölgeyi **Ayarlar › Altyazı alanı**'ndan oyuna göre ayarlayabilirsiniz.
+- Altyazı, oyunda altyazı açıksa okunabilir. Bölgeyi **Ayarlar › Okuma › Okuma Alanı**'ndan oyuna göre ayarlayabilirsiniz.
 - **Kısayollar** (yalnız çeviri sürerken, CouchSubs arka plandayken de çalışır): **Num 9** ya da
   **Ctrl+Shift+9** (Mac'te **⌃⇧9**) ekranı çevirir, **Num 1–3** / **Ctrl+Shift+1–3** ek alanları, **Num 5** /
   **Ctrl+Shift+5** serbest alanı çevirir, **Num 0** / **Ctrl+Shift+0** canlı altyazıyı duraklatır, **Num 7** /
   **Ctrl+Shift+7** altyazı penceresinde tıklamaları geçirir, **Num 8** / **Ctrl+Shift+8** ayarlardaki görüntüyü
   yeniler. Sayı tuş takımı olmayan klavyede harflerin üstündeki rakamlar Ctrl+Shift (Mac'te ⌃⇧) ile kullanılır.
-  Windows'ta ve Mac'te tuşlar **Ayarlar › Kısayollar**'dan değiştirilebilir. Önceki sürümden gelen Mac'lerde **⌥⌘T** (ekranı
+  Windows'ta ve Mac'te tuşlar **Ayarlar › Uygulama › Klavye Kısayolları**'ndan değiştirilebilir. Önceki sürümden gelen Mac'lerde **⌥⌘T** (ekranı
   çevir) ve **⌥⌘L** (tıklamalar) da çalışmayı sürdürür.
 - Çeviri makine çevirisidir; bazı cümleler kusurlu olabilir.
 
@@ -262,34 +284,37 @@ CouchSubs, Sony Interactive Entertainment ile bağlantılı değildir ve onun ta
 
 ## English
 
-CouchSubs reads the English subtitles of PS5 games in real time, translates them and shows the translation
+CouchSubs reads the English subtitles of PS5, PS4 and Xbox (beta) games in real time, translates them and shows the translation
 on your TV on top of the game picture. You keep playing on the TV with your own controller; text recognition
 and default translation run on your computer, and game frames are never uploaded. English subtitle lines not found
 in game packs may be sent to the shared pool (enabled by default, opt-out in Settings). Choosing online translation
 also sends subtitle text to the selected provider. See [Privacy](PRIVACY.md) for details.
 
-**You need:** a PS5 and a supported TV on the same network as your computer, a free second
-PlayStation Network account, and either a Mac on macOS 13 Ventura or later (Apple Silicon or Intel) or a 64-bit Windows 10 (2004)
+**You need:** a PS5, a PS4 (system software 7.0 or later) or an Xbox Series / One (beta) and a supported TV on the same
+network as your computer, a free second PlayStation Network account (not needed for Xbox), and either a Mac on macOS 13 Ventura or later (Apple Silicon or Intel) or a 64-bit Windows 10 (2004)
 or 11 PC. Apple's free on-device translation needs macOS 26; on older macOS the game packs, Gemini (free key), DeepL or
 AI translation are used.
 
 **TVs:** LG, Samsung (2019 and later; 2016–2018 models experimental) and Android TV / Google TV such as Vestel,
-Arçelik, Beko, Grundig and Philips, all tested on real TVs. CouchSubs installs the TV app on all of them. Mac and
+Arçelik, Beko, Grundig and Philips, all tested on real TVs. On LG and Samsung, CouchSubs installs the TV app itself; on Android TV / Google TV you get it
+from the TV's Play Store. Mac and
 Windows are tested on real hardware.
 
-**Download:** [Mac (DMG)](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-macos.dmg) · [Windows (installer)](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-windows-Setup.exe) · [Android phone (Google Play)](https://play.google.com/store/apps/details?id=com.couchsubs.mobile). The app finds new versions and updates itself.
+**Download:** [Mac (DMG)](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-macos.dmg) · [Windows (installer)](https://github.com/yorulmazsinan/couchsubs/releases/latest/download/CouchSubs-windows-Setup.exe) · [Android phone (Google Play)](https://play.google.com/store/apps/details?id=com.couchsubs.mobile) · [iPhone and iPad (App Store)](https://apps.apple.com/app/id6833558947). The app finds new versions and updates itself.
 
-**Screenshots:** the Mac app ([main screen](docs/screenshots/mac/ana.png),
-[setup](docs/screenshots/mac/kurulum.png), [translation settings](docs/screenshots/mac/ayarlar-ceviri.png),
-[game packs](docs/screenshots/mac/ayarlar-paketler.png)), the Windows design
-([main screen](docs/screenshots/windows/ana.png), [setup](docs/screenshots/windows/kurulum.png),
-[translation](docs/screenshots/windows/ceviri.png), [game packs](docs/screenshots/windows/paketler.png),
-[subtitle window](docs/screenshots/windows/pencere.png)) and the design of the phone app
-([docs/screenshots/telefon](docs/screenshots/telefon)). Everything is free, game packs included; no account is needed.
+**Screenshots** (the app itself, with sample data): Mac ([main screen](docs/screenshots/mac/ana-en.webp), [subtitle window](docs/screenshots/mac/altyazi-penceresi-en.webp),
+[game packs](docs/screenshots/mac/paketler-en.webp), [subtitle settings](docs/screenshots/mac/ayarlar-altyazi-en.webp), [setup](docs/screenshots/mac/kurulum-konsol-en.webp)),
+Windows ([main screen](docs/screenshots/windows/ana-en.webp), [subtitle window](docs/screenshots/windows/altyazi-penceresi-en.webp),
+[game packs](docs/screenshots/windows/paketler-en.webp), [subtitle settings](docs/screenshots/windows/ayarlar-altyazi-en.webp), [setup](docs/screenshots/windows/kurulum-konsol-en.webp)),
+iPhone ([home](docs/screenshots/telefon/iphone-ana-en.webp), [translating](docs/screenshots/telefon/iphone-ceviri-suruyor-en.webp),
+[game packs](docs/screenshots/telefon/iphone-paketler-en.webp), [settings](docs/screenshots/telefon/iphone-ayarlar-en.webp))
+and Android ([home](docs/screenshots/telefon/android-ana-en.webp), [translating](docs/screenshots/telefon/android-ceviri-suruyor-en.webp),
+[game packs](docs/screenshots/telefon/android-paketler-en.webp), [settings](docs/screenshots/telefon/android-ayarlar-en.webp)). Everything is free, game packs included; no account is needed.
 
 **Setup:** open the app and follow the setup assistant. On the TV step it shows how to turn on developer mode for your
 TV brand and then installs the TV app by itself (LG: type the on-screen passphrase once; Samsung: sign in with a
-Samsung account once; Android TV: allow debugging on the TV). Guide: [docs/tv-setup.md](docs/tv-setup.md).
+Samsung account once; Android TV / Google TV: install "CouchSubs" from the TV's Play Store, or on TVs without the Play
+Store allow debugging on the TV). Guide: [docs/tv-setup.md](docs/tv-setup.md).
 On Windows, if SmartScreen appears, choose **More info › Run anyway**.
 
 **Local AI translation:** in **Settings › Translation** choose **Local model** to translate with a model running on your
@@ -300,7 +325,7 @@ stays on your computer; **Test connection** checks the server and the model. Whi
 
 **Shortcuts** (while translating, even with CouchSubs in the background): on Windows **Num 9** or **Ctrl+Shift+9**
 translates the screen; Num 1–3, 5, 0, 7 and 8 also work as Ctrl+Shift+1–3, 5, 0, 7 and 8, so laptops without a numeric
-keypad can use them (on a Mac the same keys with **⌃⇧**). The keys can be changed in **Settings › Keyboard shortcuts**
+keypad can use them (on a Mac the same keys with **⌃⇧**). The keys can be changed in **Settings › App › Keyboard Shortcuts**
 on Windows and Mac. Macs upgraded from an earlier version keep **⌥⌘T** and **⌥⌘L** as the second keys.
 
 Copyright (C) 2026 Sinan Yorulmaz. Licensed under the [GNU AGPL-3.0](LICENSE) (forks must keep this notice, see

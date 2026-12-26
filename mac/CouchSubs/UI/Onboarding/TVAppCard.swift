@@ -4,6 +4,27 @@ import AppKit
 import CouchSubsCore
 import SwiftUI
 
+/// Kurulu TV uygulamasının markaya göre notu: LG'de geliştirici modunun süresi, Samsung'da Anynet+ (TV kartındaki "TV
+/// Uygulaması" satırının altında ve TV uygulaması kartında).
+struct TVAppReadyHints: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        switch model.tv?.brand ?? .lg {
+        case .lg:
+            if let hours = model.devModeHoursLeft {
+                HintText(text: "Developer Mode: \(hours) hours left. CouchSubs extends it by itself each time you use it.")
+            } else {
+                HintText(text: "CouchSubs extends Developer Mode by itself each time you use it.")
+            }
+        case .samsung:
+            HintText(text: "If the TV keeps switching to HDMI 1 or another source while the CouchSubs TV app is open, turn off Anynet+ (HDMI-CEC) and Auto Source Switching on the TV: Settings › All Settings › Connection › External Device Manager.")
+        case .androidTV:
+            EmptyView()
+        }
+    }
+}
+
 /// TV uygulamasını geliştirici moduyla kurma adımları (LG, Samsung, Android TV). Yapılacak bir şey yoksa görünmez.
 struct TVAppCard: View {
     @EnvironmentObject private var model: AppModel
@@ -27,15 +48,7 @@ struct TVAppCard: View {
             case .upToDate(let version):
                 Card(title: "CouchSubs TV app") {
                     DoneLabel(text: String(format: String(localized: "The TV app is ready (version %@)."), version))
-                    if brand == .lg {
-                        if let hours = model.devModeHoursLeft {
-                            HintText(text: "Developer Mode: \(hours) hours left. CouchSubs extends it by itself each time you use it.")
-                        } else {
-                            HintText(text: "CouchSubs extends Developer Mode by itself each time you use it.")
-                        }
-                    } else if brand == .samsung {
-                        HintText(text: "If the TV keeps switching to HDMI 1 or another source while the CouchSubs TV app is open, turn off Anynet+ (HDMI-CEC) and Auto Source Switching on the TV: Settings › All Settings › Connection › External Device Manager.")
-                    }
+                    TVAppReadyHints()
                     // Uygulama "hazır" görünüp TV'de yoksa ya da açılmıyorsa (TV uygulaması bağlı değil) yeniden kurulabilir (#352, #389).
                     if model.canReinstallTVApp {
                         Button("Reinstall the TV app") { Task { await model.reinstallTVApp() } }.buttonStyle(.secondary)
@@ -165,7 +178,7 @@ struct TVAppCard: View {
     /// Kurulum hatasında günlük (tvinstall.log) üç markada da Finder'da gösterilir ya da panoya kopyalanır
     /// (telefonlardaki "Kurulum günlüğünü paylaş"ın karşılığı).
     private var logActions: some View {
-        HStack(spacing: Theme.space("s")) {
+        DSFlow(spacing: DS.space("xs")) {
             Button("Show the install log") { Self.showLogInFinder() }.buttonStyle(.secondary)
             Button(logCopied ? "Copied" : "Copy the log") {
                 let log = TVInstallLog.tail()
@@ -174,6 +187,7 @@ struct TVAppCard: View {
                 NSPasteboard.general.setString(log, forType: .string)
                 logCopied = true
             }.buttonStyle(.secondary)
+            LogSendButton(compact: true)
         }
     }
 
@@ -227,6 +241,10 @@ struct TVAppCard: View {
         case .androidTV:
             Card(title: "CouchSubs TV app") {
                 Text("The TV app is not installed. CouchSubs installs it over the network once debugging is on.")
+                // 22 Ara: önerilen yol TV'nin Play Store'u (Windows TvAppCard ile aynı metinler).
+                Text("Recommended: install from the TV's Play Store").fontWeight(.semibold)
+                HintText(text: "On the TV, open the Play Store, search for “CouchSubs”, press Install and open the app. It finds this computer by itself and the Play Store brings the updates; no debugging is needed.")
+                HintText(text: "No Play Store on the TV, or want Overlay mode (the TV app from the Play Store does not have it)? Turn on debugging and CouchSubs installs it from this computer:")
                 HintText(text: "1. On the TV, open Settings › Device Preferences › About (Google TV: Settings › System › About).")
                 HintText(text: "2. Press OK on Build 7 times until it says you are a developer.")
                 HintText(text: "3. Go back to Device Preferences (Google TV: System) › Developer options and turn on USB debugging. Turn on Network debugging too if you see it.")
@@ -274,7 +292,8 @@ struct TVAppCard: View {
     /// `address`: TV'nin göreceği bu Mac'in adresi; Samsung "TV kabul etmedi" hatasındaki adım satırına yazılır.
     static func message(for error: DevModeError, brand: TVBrand, reason: String?, address: String? = nil) -> String {
         // Soru penceresinin metni; "Vazgeç"ten sonra kartta da bu kalır ("Yeniden dene" yine sorar).
-        if error == .foreignApp { return message(for: error, brand: brand) }
+        // Mağaza kopyası: sorun yok, yapılacak bir şey de yok; günlük isteme satırı eklenmez (Windows ile aynı).
+        if error == .foreignApp || error == .playCopy { return message(for: error, brand: brand) }
         var text = message(for: error, brand: brand, hasReason: reason != nil)
         let samsung = brand == .samsung
         // LG "ipk verified failed" (-5): saat yerindeyse de ne yapılacağı söylenir (iPhone, Windows, Android aynı).
@@ -287,6 +306,8 @@ struct TVAppCard: View {
         // Android TV'ye ulaşılamadı: yeni TV'lerde 5555 kapalıdır, çözüm kablosuz hata ayıklama (#1433; Windows ile aynı).
         if brand == .androidTV, error == .unreachable {
             text += "\n\n" + String(localized: "If the TV runs Android 11 or later (for example a Google TV), its USB/network debugging port (5555) may be closed: turn on Developer options › Wireless debugging on the TV and use Connect with a pairing code below.")
+            // Play Store'dan kurulmuş TV uygulamasında hata ayıklama gerekmez (22 Ara; Windows PlayStoreHint ile aynı).
+            text += "\n\n" + String(localized: "If you installed the TV app from the Play Store on the TV, update it from the Play Store too; no debugging is needed.")
         }
         if let reason {
             let label = samsung ? String(localized: "Details:") : String(localized: "TV says:")
@@ -363,6 +384,12 @@ struct TVAppCard: View {
             String(localized: "The connection to the TV dropped during the install. Keep the TV on and on the same network as this computer, then try again.")
         case .foreignApp:
             String(localized: "Another app on this TV is using the CouchSubs identity. Remove it and install CouchSubs?")
+        // 22 Ara: Play'den kurulmuş eski kopya kaldırılmaz; güncellemesi TV'deki Play Store'dan (Windows PlayUpdateMessage ile aynı).
+        case .playUpdate:
+            String(localized: "CouchSubs on the TV was installed from Google Play, so it is updated from the Play Store on the TV too. Open the Play Store on the TV, search for “CouchSubs” and choose Update (a new version can take a few hours to show up on Play). Only the TV app this computer installs has Overlay mode: if you want it, uninstall CouchSubs on the TV (Settings › Apps › See all apps › CouchSubs › Uninstall) and install it here again.")
+        // #1809: mağaza kopyası çalışıyor; mağazada yenisi yoksa yapılacak bir şey yok (Windows PlayCopyMessage ile aynı).
+        case .playCopy:
+            String(localized: "CouchSubs on the TV was installed from the TV's Play Store, and its updates come from there too. If the store shows no update, you don't need to do anything: the TV app keeps working. Only the TV app this computer installs has Overlay mode: if you want it, uninstall CouchSubs on the TV (Settings › Apps › See all apps › CouchSubs › Uninstall) and install it here again.")
         }
     }
 }

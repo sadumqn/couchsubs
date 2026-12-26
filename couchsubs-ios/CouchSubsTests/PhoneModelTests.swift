@@ -160,6 +160,18 @@ final class PhoneModelTests: XCTestCase {
         model.stop()
     }
 
+    /// TV'de kumandayla seçilen giriş "TV girişi" ayarına yazılır; başka TV'nin seçimi yazılmaz.
+    func testInputChosenOnTheTVIsSaved() async throws {
+        let model = makeModel()
+        try await model.pair(LGTV(name: "LG", host: "192.168.1.30", brand: .lg))
+        model.settings.style.hdmiInput = 1
+        model.tvInputChosen(3, from: "192.168.1.41")
+        XCTAssertEqual(model.settings.style.hdmiInput, 1)
+        model.tvInputChosen(3, from: "192.168.1.30")
+        XCTAssertEqual(model.settings.style.hdmiInput, 3)
+        model.stop()
+    }
+
     /// #985: Android TV DHCP'den yeni adres aldı. Kurulum TV'yi yeni adreste bulup kaydı güncelliyordu ama çeviri sürerken
     /// çalışan bekçi eski adresi tutuyor, TV uygulaması hep eski adreste açılmaya çalışılıyordu. Bekçi yeni adresle yeniden
     /// kurulur; eski bekçinin geç gelen açma sonucu yok sayılır.
@@ -312,6 +324,170 @@ final class PhoneModelTests: XCTestCase {
         XCTAssertFalse(model.isRunning)
         XCTAssertTrue(services.stream.stopped)
         XCTAssertEqual(awake, [true, false])
+    }
+
+    /// PS5 eşli, altyazı bu telefonda, çeviri sürüyor.
+    private func runningModel(store: AppStore = EphemeralStore()) async throws -> PhoneModel {
+        let model = PhoneModel(services: services, store: store, defaults: defaults)
+        try await model.completePSNLogin(redirect: URL(string: "https://example.com")!)
+        try await model.register(host: "192.168.1.20", pin: "12345678")
+        model.settings.output = .computer
+        await model.start()
+        XCTAssertTrue(model.isRunning)
+        return model
+    }
+
+    /// Çeviri sürerken konsol türü değişince eski konsolun oturumu sürüyordu. Artık durur (yeni konsol kurulu değilse
+    /// yeniden başlamaz); aynı tür yeniden seçilince çeviri sürer.
+    func testChangingThePlatformEndsTheOldConsolesSession() async throws {
+        let model = try await runningModel()
+        model.choosePlatform(.playstation)
+        XCTAssertTrue(model.isRunning)
+        XCTAssertFalse(services.stream.stopped)
+        model.choosePlatform(.xbox)
+        XCTAssertFalse(model.isRunning)
+        XCTAssertTrue(services.stream.stopped)
+        XCTAssertTrue(model.isXbox)
+        XCTAssertEqual(defaults.string(forKey: XboxStoreKey.platform), ConsolePlatform.xbox.rawValue)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertFalse(model.isRunning, "Xbox kurulu değil: çeviri kendiliğinden başlamaz")
+        model.stop()
+    }
+
+    func testMicrosoftSignOutForgetsTheTokenAndLeavesAPS5SessionAlone() async throws {
+        let store = EphemeralStore()
+        let model = try await runningModel(store: store)
+        store.save("jeton", for: XboxStoreKey.userToken)
+        model.signOutXbox()
+        XCTAssertFalse(model.xboxSignedIn)
+        XCTAssertNil(store.load(String.self, for: XboxStoreKey.userToken))
+        XCTAssertTrue(model.isRunning, "PS5 oturumu Microsoft girişine bağlı değil")
+        model.stop()
+    }
+
+    /// "Bu telefonda" altyazı ekranı kapatılsa da ana sekmeye her dönüşte yeniden açılıyordu: oturumda bir kez açılır.
+    func testSubtitleScreenOpensOncePerSession() async throws {
+        let model = try await runningModel()
+        XCTAssertTrue(model.opensSubtitleScreen())
+        XCTAssertFalse(model.opensSubtitleScreen())
+        model.stop()
+        XCTAssertFalse(model.opensSubtitleScreen())
+        await model.start()
+        XCTAssertTrue(model.opensSubtitleScreen())
+        model.stop()
+        // Altyazı telefonda değilse açılmaz; sonradan telefona alınınca bir kez açılır.
+        model.settings.output = .obs
+        await model.start()
+        XCTAssertFalse(model.opensSubtitleScreen())
+        model.settings.output = .computer
+        XCTAssertTrue(model.opensSubtitleScreen())
+        model.stop()
+    }
+
+    /// Kurulum bir kez bittiyse PSN'den çıkan ya da Microsoft girişinin süresi dolan kullanıcı sonraki açılışta "Hoş
+    /// geldiniz"e düşmez; eksik adım ana ekranda istenir.
+    func testFinishedSetupOpensTheHomeScreenEvenWhenSignedOut() async throws {
+        let store = EphemeralStore()
+        let model = try await runningModel(store: store)
+        model.stop()
+        model.step = .done
+        model.signOutPSN()
+        XCTAssertNil(model.accountId)
+        let reopened = PhoneModel(services: services, store: store, defaults: defaults)
+        XCTAssertEqual(reopened.step, .done)
+        XCTAssertFalse(reopened.canStart)
+        reopened.choosePlatform(.xbox)
+        XCTAssertEqual(PhoneModel(services: services, store: store, defaults: defaults).step, .done, "Xbox seçili, giriş yok")
+        // Kurulumu baştan başlatan yine karşılamadan başlar.
+        reopened.resetSetup()
+        XCTAssertEqual(PhoneModel(services: services, store: store, defaults: defaults).step, .welcome)
+    }
+
+    func testLaunchStep() {
+        XCTAssertEqual(PhoneModel.launchStep(setupComplete: true, platformChosen: true, skipped: false), .done)
+        XCTAssertEqual(PhoneModel.launchStep(setupComplete: true, platformChosen: false, skipped: true), .done)
+        // Uygulama silinip yeniden kuruldu: Anahtar Zinciri "kurulum bitti" diyor ama konsol türü bilinmiyor.
+        XCTAssertEqual(PhoneModel.launchStep(setupComplete: true, platformChosen: false, skipped: false), .welcome)
+        XCTAssertEqual(PhoneModel.launchStep(setupComplete: false, platformChosen: true, skipped: false), .welcome)
+        XCTAssertEqual(PhoneModel.launchStep(setupComplete: false, platformChosen: true, skipped: true), .output)
+    }
+
+    /// "Erişim anahtarını yenile" çeviri yokken TV bekçisini kuruyor, TV'de CouchSubs kendiliğinden açılıyordu.
+    func testRotatingTheKeyStartsTheKeeperOnlyWhileTranslating() async throws {
+        let model = makeModel()
+        try await model.completePSNLogin(redirect: URL(string: "https://example.com")!)
+        try await model.register(host: "192.168.1.20", pin: "12345678")
+        try await model.pair(LGTV(name: "LG", host: "192.168.1.30", brand: .lg))
+        let old = model.subtitleAccessKey
+        model.rotateSubtitleKey()
+        XCTAssertNotEqual(model.subtitleAccessKey, old)
+        XCTAssertTrue(services.keepers.isEmpty)
+        await model.start()
+        XCTAssertEqual(services.keepers.count, 1)
+        model.rotateSubtitleKey()
+        XCTAssertEqual(services.keepers.count, 2)
+        XCTAssertFalse(services.keepers[0].keeper.running)
+        XCTAssertTrue(services.keepers[1].keeper.running)
+        model.stop()
+    }
+
+    /// Başka bir TV seçilince ya da kurulum sıfırlanınca önceki TV'deki uygulamanın kaydı kalıyor; sürüm denetimi ve kurulum
+    /// ekranı eski TV'ye bakıyordu.
+    func testAnotherTVOrResetForgetsTheInstalledTVApp() async throws {
+        let model = makeModel()
+        await model.tvAppInstalled(brand: .samsung, host: "192.168.1.50", port: nil, version: "0.9.80")
+        // Aynı TV yeniden eşlenince kayıt kalır.
+        try await model.pair(LGTV(name: "Samsung", host: "192.168.1.50", brand: .samsung))
+        XCTAssertEqual(model.installedTVApp?.version, "0.9.80")
+        // Aynı marka, başka adres.
+        try await model.pair(LGTV(name: "Samsung", host: "192.168.1.51", brand: .samsung))
+        XCTAssertNil(model.installedTVApp)
+        XCTAssertNil(defaults.data(forKey: StoreKey.tvAppInstalled))
+        // Başka marka; TV'nin Play Store'undan kurulan (adressiz) Android TV de.
+        await model.tvAppInstalled(brand: .lg, host: "192.168.1.30", port: nil, version: "0.9.80")
+        XCTAssertEqual(model.installedTVApp?.brand, .lg)
+        try await model.tvAppInstalledFromStore()
+        XCTAssertNil(model.installedTVApp)
+        XCTAssertEqual(model.tv, LGTV(name: "Android TV", host: "", brand: .androidTV))
+        // Adressiz Android TV seçimi aynı TV'nin kaydını (ADB kapısı, sürüm) silmez.
+        await model.tvAppInstalled(brand: .androidTV, host: "192.168.1.40", port: 41_234, version: "0.9.149")
+        try await model.pair(LGTV(name: "Android TV", host: "", brand: .androidTV))
+        XCTAssertEqual(model.installedTVApp?.port, 41_234)
+        model.resetSetup()
+        XCTAssertNil(model.installedTVApp)
+        XCTAssertNil(defaults.data(forKey: StoreKey.tvAppInstalled))
+        model.stop()
+    }
+
+    /// PS5/PS4 eşlemesi: elle yazılan adres, listeden seçilen konsol, yoksa bulunan ilk konsol.
+    func testConsolePickPrefersTypedThenSelectedThenFirst() {
+        let found = [ConsoleInfo(host: "192.168.1.20", name: "PS5", isAwake: true), ConsoleInfo(host: "192.168.1.21", name: "PS4", isAwake: true)]
+        XCTAssertEqual(ConsolePick.host(typed: "", selected: nil, found: found), "192.168.1.20")
+        XCTAssertEqual(ConsolePick.host(typed: " ", selected: "192.168.1.21", found: found), "192.168.1.21")
+        XCTAssertEqual(ConsolePick.host(typed: "192,168,1,30", selected: "192.168.1.21", found: found), "192.168.1.30")
+        XCTAssertEqual(ConsolePick.host(typed: "", selected: "192.168.1.99", found: found), "192.168.1.20", "seçilen artık ağda yok")
+        XCTAssertEqual(ConsolePick.host(typed: "", selected: "192.168.1.99", found: []), "")
+    }
+
+    /// Çeviri sürerken TV'ye kurulum bitince ekran zamanlayıcısı açılıyor, telefon kilitlenip çeviri duruyordu.
+    func testInstallEndingWhileTranslatingKeepsTheScreenOn() async throws {
+        let model = makeModel()
+        var awake = false
+        model.keepScreenAwake = { awake = $0 }
+        try await model.completePSNLogin(redirect: URL(string: "https://example.com")!)
+        try await model.register(host: "192.168.1.20", pin: "12345678")
+        model.settings.output = .computer
+        await model.start()
+        model.installStarted()
+        model.installEnded()
+        XCTAssertTrue(awake)
+        model.stop()
+        XCTAssertFalse(awake)
+        // Çeviri yokken kurulum bitince ekran bırakılır.
+        model.installStarted()
+        XCTAssertTrue(awake)
+        model.installEnded()
+        XCTAssertFalse(awake)
     }
 
     /// "Ekranı Karart" (#1584): parlaklık saklanır ve en aza iner; dokununca, arka plana geçince, çeviri durunca eski değer
@@ -681,6 +857,27 @@ final class TVRelocationTests: XCTestCase {
         let used = await model.useTVAddress(" 192.168.1.156 ")
         XCTAssertTrue(used)
         XCTAssertEqual(model.tv, LGTV(name: "LG TV", host: new, brand: .lg))
+    }
+
+    /// "TV'de kurdum, devam" (Play Store): adressiz Android TV kaydı oluşur, kurulum ilerler; sunucu açık, eşleşme açık.
+    func testStoreInstallPairsAnAddresslessAndroidTV() async throws {
+        let model = makeModel()
+        XCTAssertFalse(model.hasTV)
+        try await model.tvAppInstalledFromStore()
+        XCTAssertEqual(model.tv, LGTV(name: "Android TV", host: "", brand: .androidTV))
+        XCTAssertTrue(model.hasTV)
+        XCTAssertTrue(model.settings.output.showsOnTV)
+        XCTAssertFalse(model.asksTVInput)
+        XCTAssertTrue(model.tvPairingOpened)
+    }
+
+    func testStoreInstallKeepsASavedAndroidTVAndReplacesOtherBrands() async throws {
+        let model = try await pairedModel()
+        try await model.tvAppInstalledFromStore()
+        XCTAssertEqual(model.tv, LGTV(name: "Android TV", host: "", brand: .androidTV))
+        try await model.pair(LGTV(name: "Android TV", host: new, brand: .androidTV))
+        try await model.tvAppInstalledFromStore()
+        XCTAssertEqual(model.tv?.host, new)
     }
 
     func testRemovePairingForgetsTheTV() async throws {

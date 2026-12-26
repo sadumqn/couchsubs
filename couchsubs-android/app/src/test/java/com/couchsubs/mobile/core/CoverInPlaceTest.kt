@@ -86,6 +86,10 @@ class CoverInPlaceTest {
             val screen = frame.optJSONObject("screen") ?: return@mapNotNull null
             val id = frame.getString("id")
             val fixture = JSONObject(File(directory, "ocr/screen/$id.json").readText())
+            // Bilgi kutusu kareleri (#1897) kendi denemesinde: InfoBoxTest.
+            if (fixture.getJSONArray("areas").let { list -> (0 until list.length()).any { InfoBox.isBox(list.getJSONObject(it).getString("id")) } }) {
+                return@mapNotNull null
+            }
             val clear = screen.optJSONArray("clear")?.let { list -> (0 until list.length()).map { box(list.getJSONArray(it)) } } ?: emptyList()
             val areas = fixture.getJSONArray("areas").let { list ->
                 (0 until list.length()).map { list.getJSONObject(it) }.filter { it.getJSONArray("lines").length() > 0 }.map { area ->
@@ -141,8 +145,8 @@ class CoverInPlaceTest {
     fun menusCardsAndPromptsAreCoveredInPlaceByDefault() {
         val shots = shots()
         // #1717: dört portreli harita kartı karesi ve simgeli alt başlıklı etkinlik kartı (Xbox); yalnız kartın çevresi
-        // denetlenir (within).
-        assertEquals(8, shots.size)
+        // denetlenir (within). #1385: kitap açıkken okuma paneli (yalnız panel denetlenir).
+        assertEquals(10, shots.size)
         for (shot in shots) {
             val first = drawn(shot, false)
             val second = drawn(shot, false)
@@ -313,6 +317,10 @@ class CoverInPlaceTest {
         assertEquals(listOf(null, null, null), RegionWatcher.inPlaceKinds(others, false, fixed = true))
         assertEquals(others, RegionWatcher.inPlaceKinds(others, true, fixed = true))
         assertEquals(others, RegionWatcher.inPlaceKinds(others, false, fixed = false))
+        // Tuş çubuğu (en az iki tuş istemi): tuşunun simgesi yazı okunan "CLOSE LE" de örtülür (#1385); tek istem yetmez.
+        assertEquals(listOf(null, null, null), RegionWatcher.inPlaceKinds(others, false, prompts = 2))
+        assertEquals(others, RegionWatcher.inPlaceKinds(others, false, prompts = 1))
+        assertEquals(others, RegionWatcher.inPlaceKinds(others, true, prompts = 2))
     }
 
     /**

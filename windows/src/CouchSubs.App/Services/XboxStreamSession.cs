@@ -15,7 +15,9 @@ using Microsoft.Web.WebView2.Wpf;
 namespace CouchSubs.App.Services;
 
 /// <summary>Receives Xbox WebRTC video in an off-screen WebView2 and passes decoded frames to the normal OCR pipeline.</summary>
-internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, string token, Action<string> tokenUpdated, bool legacyFrameRate, bool playAudio) : IStreamSession
+/// <param name="signInExpired">Microsoft yenileme jetonu kesin reddedildi (#1910): uygulama kayıtlı jetonu siler.</param>
+internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, string token, Action<string> tokenUpdated, bool legacyFrameRate, bool playAudio,
+    Action? signInExpired = null) : IStreamSession
 {
     // Oynatıcı sayfası yalnız WebRTC el sıkışma komutlarını çağırabilir; giriş ve token dönen komutlar ona kapalı.
     // Canlı tutma isteğini artık uygulama gönderir (bkz. StartKeepalive).
@@ -60,6 +62,11 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
     /// </summary>
     private FrameCadence cadence = new();
     private readonly SystemCpuLoad cpu = new();
+    /// <summary>Sayfanın kareyi en çok indireceği genişlik; 10 sn'lik özete göre 1280, 1600 ya da 1920 (#1958). Arayüz iş parçacığında değişir.</summary>
+    private readonly XboxFrameWidth frameWidth = new();
+    /// <summary>Son özetten bu yana çözülen kareler: sayı, çözme süresi ve istenen kare aralığı toplamı (<see cref="decodeGate"/>).</summary>
+    private readonly object decodeGate = new();
+    private (int Frames, double DecodeMs, double IntervalMs) decoded;
 
     public void UseCadence(FrameCadence value) => cadence = value;
 
@@ -110,6 +117,11 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
     private readonly XboxRetryPlan retries = new();
     /// <summary>İlk karenin anı (yayın ne kadar sağlıklı sürdü).</summary>
     private long streamingSince;
+    /// <summary>Bu bilgisayarın ağının durumu: kopma ondansa Xbox için tanınan hak harcanmaz, deneme ağ dönünce yapılır (CS-FP6D4M).</summary>
+    private readonly DeviceNetwork network = DeviceNetwork.Shared;
+    /// <summary>Bu bağlantı denemesinin başı ve son karenin anı; kopmanın bilgisayarın ağından olup olmadığı bunlarla bilinir.</summary>
+    private long attemptAt;
+    private long lastFrameAt;
     private string? endReason;
     /// <summary>Bağlantıyı bitiren olayın türü (<see cref="endReason"/> ile birlikte yazılır, bkz. <see cref="End"/>).</summary>
     private XboxEndCause? endCause;
@@ -142,8 +154,13 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
             string? reason = null;
             var cause = XboxEndCause.Network;
             var permanent = false;
+            // Microsoft yenileme jetonu kesin reddedildi (#1910): yeniden bağlanmak aynı yere çıkar.
+            var signInExpiredNow = false;
             // WebRTC bağlandı ama Xbox'tan tek kare gelmeden bitti (Xbox kapattı ya da ilk kare sınırı doldu).
             var noFirstFrame = false;
+            // Kopma sırasında bu bilgisayarın kendi ağı yoktu.
+            DeviceNetwork.DropCause? outage = null;
+            Volatile.Write(ref attemptAt, network.NowMs);
             try
             {
                 StateChanged?.Invoke(SessionState.Connecting);
@@ -187,7 +204,10 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
             {
                 reason = error.Message;
                 cause = endCause ?? CauseOf(error);
-                Log($"kopma: {reason}");
+                outage = DeviceOutage();
+                signInExpiredNow = MicrosoftSignIn.Expired(reason);
+                // Jeton reddinde günlüğe yalnız tek satır (aşağıda); ham yanıt (başlıklarla birlikte) yazılmaz.
+                if (!signInExpiredNow) Log($"kopma: {reason}");
             }
             finally
             {
@@ -210,11 +230,22 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
                 await StopRemoteAsync();
             }
             if (cancel.IsCancellationRequested) break;
+            if (signInExpiredNow)
+            {
+                // Microsoft girişinin süresi doldu (#1910, CS-3URWP2): eskiden "Xbox yayını kapattı, yeniden bağlanılıyor"
+                // deniyor ve her denemede aynı hata geliyordu. Yeniden denenmez; jeton silinir, ana ekranda giriş istenir.
+                SubtitleLog.Write(MicrosoftSignIn.LogLine);
+                Volatile.Write(ref gaveUp, true);
+                signInExpired?.Invoke();
+                StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Refused, MicrosoftSignIn.Message(Localizer.Current)));
+                break;
+            }
             Log(XboxEndCauses.Line(cause, reason));
             var since = Interlocked.Exchange(ref streamingSince, 0);
             endReason = null;
             endCause = null;
-            var delay = retries.Failed(permanent, noFirstFrame, since == 0 ? null : Environment.TickCount64 - since, reason);
+            var delay = retries.Failed(permanent, noFirstFrame, since == 0 ? null : Environment.TickCount64 - since, reason,
+                deviceNetwork: outage is not null);
             if (noFirstFrame && XboxStop.IsAudioOnly(reason))
                 Log(XboxStop.AudioOnlyLine);
             else if (noFirstFrame)
@@ -223,21 +254,67 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
             if (delay is null)
             {
                 var limited = retries.DropLimitReached;
-                Log(limited ? XboxEndCauses.LimitLine
+                var deviceNetwork = retries.DeviceNetworkLimitReached;
+                Log(deviceNetwork ? DeviceNetworkState.LimitLine
+                    : limited ? XboxEndCauses.LimitLine
                     : permanent ? "kalıcı hata: yeniden denenmiyor, yayın durdu"
                     : noFirstFrame ? $"{XboxRetryPlan.MaxNoPictureAttempts} bağlantıda da görüntü gelmedi: yeniden denenmiyor, yayın durdu"
                     : "yeniden bağlanma denendi: yeniden denenmiyor, yayın durdu");
                 Volatile.Write(ref gaveUp, true);
                 // Sessiz yeniden bağlanma sınırı dolduysa: "Xbox bağlantısı koptu, Yeniden bağlan" (#1252).
-                StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Refused, XboxStop.Message(Localizer.Current, reason, noFirstFrame, limited)));
+                StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Refused, XboxStop.Message(Localizer.Current, reason, noFirstFrame, limited, deviceNetwork)));
                 break;
             }
-            Log(XboxEndCauses.RetryLine(retries.Failures, retries.MaxRetries, delay.Value));
+            // Bu bilgisayarın ağı koptu: Xbox'ın hakkından düşülmedi, ekranda Xbox değil bilgisayarın ağı yazar.
+            var deviceDrop = retries.DeviceNetworkAttempt > 0;
+            Log(deviceDrop && outage is { } found ? DeviceNetworkState.DropLine(found.Seconds, found.Offline, retries.DeviceNetworkAttempt)
+                : XboxEndCauses.RetryLine(retries.Failures, retries.MaxRetries, delay.Value));
             // Ekranda kapanmanın türü kısa metinle (sunucu kapattı / yanıt yok / bağlantı koptu); ham neden günlükte.
             StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Other,
-                Localizer.Current[noFirstFrame ? XboxStop.NoPictureRetrying : XboxEndCauses.RetryMessage(cause)]));
-            try { await Task.Delay(delay.Value, cancel.Token); }
+                Localizer.Current[deviceDrop ? DeviceNetworkText.Lost : noFirstFrame ? XboxStop.NoPictureRetrying : XboxEndCauses.RetryMessage(cause)]));
+            try
+            {
+                await Task.Delay(delay.Value, cancel.Token);
+                if (!await DeviceNetworkReadyAsync()) break;
+            }
             catch (OperationCanceledException) { break; }
+        }
+    }
+
+    /// <summary>Bu bağlantı bilgisayarın kendi ağı koptuğu için mi bitti (ya da görüntü bu yüzden mi durdu).</summary>
+    private DeviceNetwork.DropCause? DeviceOutage() =>
+        network.Cause(Volatile.Read(ref lastFrameAt) is > 0 and var frame ? frame : null, Volatile.Read(ref attemptAt));
+
+    /// <summary>
+    /// Yeniden denemeden önce: bu bilgisayarın ağı yoksa dönmesi beklenir, ağsız yapılan deneme boşa gidiyordu. Ağ varken hemen
+    /// döner. Ağ <see cref="DeviceNetworkState.MaxWaitMs"/> içinde dönmezse yayın durur (false).
+    /// </summary>
+    private async Task<bool> DeviceNetworkReadyAsync()
+    {
+        var since = network.NowMs;
+        var told = false;
+        while (true)
+        {
+            var step = network.NextRetryStep(since);
+            switch (step.Kind)
+            {
+                case DeviceNetworkState.RetryStepKind.Ready:
+                    if (told) Log(DeviceNetworkState.ReturnedLine(network.LastOutageSeconds));
+                    return true;
+                case DeviceNetworkState.RetryStepKind.GiveUp:
+                    Log(DeviceNetworkState.WaitLimitLine);
+                    Volatile.Write(ref gaveUp, true);
+                    StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Refused, XboxStop.Message(Localizer.Current, null, deviceNetwork: true)));
+                    return false;
+                default:
+                    if (!told && network.IsOffline)
+                    {
+                        told = true;
+                        StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Other, Localizer.Current[DeviceNetworkText.Lost]));
+                    }
+                    await Task.Delay(TimeSpan.FromMilliseconds(step.Ms), cancel.Token);
+                    break;
+            }
         }
     }
 
@@ -413,7 +490,11 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
                     break;
                 case "pipe":
                     // Oynatıcının 10 sn'lik özeti: yakalama ana iş parçacığını ne kadar tuttu, kare onayı aralıkları (#1314).
-                    Log(XboxPlayerPipe.Describe(message));
+                    Log(XboxPlayerPipe.Describe(message, frameWidth.Width));
+                    (int Frames, double DecodeMs, double IntervalMs) work;
+                    lock (decodeGate) (work, decoded) = (decoded, default);
+                    if (frameWidth.Report(XboxPlayerPipe.Measure(message, work.Frames, work.DecodeMs, work.IntervalMs), Environment.TickCount64) is { } resized)
+                        Log(resized);
                     break;
                 case "ice":
                     // RTCPeerConnection.iceConnectionState: görüntü bekçisi asıl ICE durumunu görür (Mac/iPhone, Android gibi).
@@ -517,7 +598,11 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
                 case "picture":
                     // Oynatıcının saniyelik bildirimi: video öğesine yeni kare geldiyse görüntü akıyor.
                     var callbacks = message.GetProperty("callbacks").GetInt64();
-                    if (callbacks > pictureCallbacks) pictureWatch?.FrameArrived(Environment.TickCount64);
+                    if (callbacks > pictureCallbacks)
+                    {
+                        Volatile.Write(ref lastFrameAt, network.NowMs);
+                        pictureWatch?.FrameArrived(Environment.TickCount64);
+                    }
                     pictureCallbacks = callbacks;
                     break;
                 case "stats":
@@ -582,6 +667,9 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
         watch = new XboxFirstFrameWatch();
         lastAudioOnly = false;
         connectedAt = Environment.TickCount64;
+        // Yeni bağlantı 1280 genişlikte başlar; önceki bağlantının ölçümü sayılmaz (#1958).
+        frameWidth.Connected(connectedAt);
+        lock (decodeGate) decoded = default;
         var view = browser;
         watchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         watchTimer.Tick += (_, _) =>
@@ -628,6 +716,7 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
         StopPictureWatch();
         var current = pictureWatch = new XboxPictureWatch();
         current.FrameArrived(Environment.TickCount64);
+        Volatile.Write(ref lastFrameAt, network.NowMs);
         var ended = browserEnded;
         pictureTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         pictureTimer.Tick += (_, _) =>
@@ -638,7 +727,8 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
             {
                 case XboxPictureVerdictKind.Warn:
                     Log($"görüntü kesildi ({XboxPictureWatch.WarnAfterMs / 1000} sn kare yok ya da bağlantı takıldı); toparlanması bekleniyor");
-                    StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Other, Localizer.Current["No picture from the Xbox. Reconnecting…"]));
+                    StateChanged?.Invoke(SessionState.Disconnected(DisconnectKind.Other,
+                        DeviceOutage() is null ? Localizer.Current["No picture from the Xbox. Reconnecting…"] : Localizer.Current[DeviceNetworkText.Lost]));
                     break;
                 case XboxPictureVerdictKind.Recovered:
                     Log("görüntü yeniden geliyor");
@@ -683,7 +773,10 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
                 }
                 if (bytes != null)
                 {
+                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
                     var frame = DecodeJpeg(bytes, streamSize);
+                    var decodeMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    lock (decodeGate) decoded = (decoded.Frames + 1, decoded.DecodeMs + decodeMs, decoded.IntervalMs + cadence.IntervalMs);
                     Interlocked.Increment(ref connectionFrames);
                     FrameReceived?.Invoke(frame);
                 }
@@ -699,7 +792,7 @@ internal sealed class XboxStreamSession(XboxBridge bridge, XboxConsole console, 
                 var next = cadence.IntervalMs;
                 view?.Dispatcher.InvokeAsync(() =>
                 {
-                    try { if (browser == view) view.CoreWebView2?.PostWebMessageAsJson($"{{\"kind\":\"frameDone\",\"nextMs\":{next}}}"); }
+                    try { if (browser == view) view.CoreWebView2?.PostWebMessageAsJson($"{{\"kind\":\"frameDone\",\"nextMs\":{next},\"maxWidth\":{frameWidth.Width}}}"); }
                     catch { /* Oynatıcı bu arada kapandı. */ }
                 });
             }

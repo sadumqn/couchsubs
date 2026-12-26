@@ -31,7 +31,7 @@ Windows Güvenlik Duvarı'nda kontrol edin; güvenlik duvarını bütünüyle ka
 **Bilgisayarsız: telefondan kurulum ve güncelleme.** Bilgisayarınız yoksa TV uygulamasını CouchSubs telefon
 uygulamasından ([Google Play](https://play.google.com/store/apps/details?id=com.couchsubs.mobile) ya da iPhone) da
 kurabilirsiniz; Android telefon da iPhone da Samsung, LG ve Android TV'ye kurar:
-**Ayarlar › TV uygulaması › TV uygulamasını bu telefondan kur** (aynı giriş ilk kurulumdaki altyazı hedefi adımında da
+**Ayarlar › Cihazlar › TV Uygulaması** satırındaki **Kur** (güncellemede **Güncelle**, sonra **Yeniden Kur**; aynı giriş ilk kurulumdaki altyazı hedefi adımında da
 var). Telefon ağdaki TV'yi bulup markayı kendisi seçer; her markanın adımları aşağıdaki "Telefondan kurulum"
 bölümlerindedir. Bilgisayar uygulaması gibi telefon da uygulama açılınca ve TV her bağlandığında TV'deki CouchSubs'ın
 sürümüne bakar; telefondaki sürüm daha yeniyse ana ekranda **TV uygulamasını güncelle** çıkar, tek dokunuşla
@@ -78,7 +78,7 @@ Modu kapatıp yeniden açarsanız TV yeni anahtar üretir ve parola bir kez daha
 ### Telefondan kurulum
 
 1. Yukarıdaki 1. ve 2. adımlarla geliştirici modunu açın.
-2. Telefonda **Ayarlar › TV uygulaması › TV uygulamasını bu telefondan kur**'a basın; LG seçili değilse üstten
+2. Telefonda **Ayarlar › Cihazlar › TV Uygulaması** satırında **Kur**'a basın; LG seçili değilse üstten
    **LG**'yi seçin. Listeden TV'yi seçin (geliştirici modu açıksa "Geliştirici modu açık" yazar) ya da adresini yazın.
 3. TV'de Developer Mode uygulamasında **Key Server**'ı açın, ekrandaki 6 karakterli **Passphrase**'i telefona yazıp
    **Kur ve aç**'a basın. Telefon anahtarı alır, uygulamayı kurar ve açar. Parola yalnız ilk kurulumda gerekir.
@@ -155,7 +155,7 @@ tam yeniden başlamadığını, Host PC IP başka bir cihazınsa hangi adresin y
 
 Samsung TV ve akıllı monitörler için (Android TV için aşağıdaki Android TV bölümüne bakın):
 
-1. Telefonda **Ayarlar › TV uygulaması › TV uygulamasını bu telefondan kur**'a basın; Samsung seçili değilse üstten
+1. Telefonda **Ayarlar › Cihazlar › TV Uygulaması** satırında **Kur**'a basın; Samsung seçili değilse üstten
    **Samsung**'u seçin.
 2. TV'de geliştirici modunu yukarıdaki gibi açın; **Host PC IP** olarak ekranda yazan **telefonun** adresini girin ve
    TV'yi yeniden başlatın.
@@ -211,7 +211,18 @@ Gerçek TV'de denendi. Bazı TV'ler HDMI görüntüsünü başka uygulamaya verm
 görünür ama arkası siyah kalır. Lütfen [Issues](https://github.com/yorulmazsinan/couchsubs/issues) sayfasından
 TV modelinizle birlikte yazın.
 
-### 1. TV'de hata ayıklamayı açın
+### Önerilen: TV'nin Play Store'u
+
+1. TV'de **Play Store**'u açın ve **CouchSubs** diye aratın.
+2. **CouchSubs: Türkçe Altyazı**'yı seçip **Yükle**'ye basın.
+3. Uygulamayı TV'de açın. Telefon ya da bilgisayar aynı ağdayken çeviriyi başlatın; TV uygulaması onu kendisi bulur.
+   TV bağlanmak isterse telefonda ya da bilgisayarda onaylayın.
+
+Güncellemeleri TV'nin Play Store'u getirir; hata ayıklama gerekmez. Play'den kurulan uygulama eski kaldıysa telefon ve
+bilgisayar "TV'deki Play Store'dan güncelleyin" der, onun üstüne kurmaya çalışmaz. Play Store'dan kurulan TV uygulamasında
+**Katman** modu yoktur. Play Store'u olmayan TV'lerde ya da Katman modu için aşağıdaki hata ayıklama yolunu kullanın.
+
+### 1. TV'de hata ayıklamayı açın (Play Store yoksa)
 
 1. **Ayarlar › Cihaz Tercihleri › Hakkında**'ya girin (Google TV'de **Ayarlar › Sistem › Hakkında**).
 2. **Yapı numarası**'nın üstünde Tamam tuşuna 7 kez basın. "Geliştiricisiniz" uyarısı çıkar.
@@ -271,7 +282,7 @@ açılır; TV, PS5'i kendi HDMI girişinde (kendi görüntü ayarları, oyun mod
 geldi" dediği için uygulama bunu fark edemiyordu, altyazı yalnız Katman seçilince geliyordu. Google Play'den kurulan
 kopyada Katman yoktur; orada Otomatik uygulamanın içinde kalır.
 
-PS5'i CouchSubs'ın içinde görmek isterseniz bilgisayarda ya da telefonda Ayarlar'daki **Görüntü modu**'ndan
+PS5'i CouchSubs'ın içinde görmek isterseniz bilgisayarda ya da telefonda Ayarlar › Uygulama › Gelişmiş › **Görüntü modu**'ndan
 **Uygulama içinde**'yi seçin. Bazı TV'ler (ör. Sony Bravia) bu görüntüyü HDMI girişi olarak değil uygulama olarak
 işler: uygulama açıkken görüntü modu değişebilir, oyun modu ya da HDR kapanabilir; o zaman Otomatik'e ya da Katman'a
 dönün.
@@ -303,7 +314,7 @@ ses düzeyini kısmaz; HDMI sesi TV'nin kendi uygulama içi oynatıcısında ça
 harici ses cihazı bağlıyken PS5 sesi sıkıştırılmış (Dolby/DTS) gönderiyor, TV kendi girişinde bunu cihaza olduğu gibi
 geçiriyor, uygulama içindeki yolda geçirmiyor. Şunları sırayla deneyin:
 
-1. **Android TV:** Görüntü modunu **Katman** yapın (bilgisayarda ya da telefonda Ayarlar › TV'de › **Görüntü modu**).
+1. **Android TV:** Görüntü modunu **Katman** yapın (bilgisayarda ya da telefonda Ayarlar › Uygulama › Gelişmiş › **Görüntü modu**).
    Katmanda PS5 TV'nin kendi HDMI girişinde açılır, ses de TV'nin kendi yolundan gelir (#57). Katman, bilgisayarın ya
    da telefonun kurduğu TV uygulamasında vardır; Google Play'den kurulan kopyada yoktur.
 2. TV'nin dijital ses çıkışını **Otomatik** ya da **PCM** yapın (**Geçiş/Pass Through/Bitstream** değil). LG: **Ayarlar ›
@@ -340,7 +351,7 @@ Bilinenler:
 - CouchSubs Uzaktan Oynatma'dan gelen sesi istemcide atar (`CHIAKI_AUDIO_DISABLED`); PS5'e ses için bir istek ya da
   bayrak gönderilmez. libchiaki'de PS5'in TV sesini koruyan ya da kesen bir seçenek yok.
 - Sony'nin [Uzaktan Oynatma ayarları](https://www.playstation.com/en-us/support/games/remote-play-settings/)
-  sayfasında (Ayarlar › Sistem › Uzaktan Oynatma) ses ile ilgili bir seçenek yok.
+  sayfasında (Ayarlar › Sistem › Uzaktan Oynama) ses ile ilgili bir seçenek yok.
 - Kullanıcı bildirimlerinde Uzaktan Oynatma sürerken TV'den ses geliyor: Android TV'de Katman modunda (#57) ve LG
   QNED86T6A'da TV hoparlöründe (#373; aynı TV'de Bluetooth ses cihazında ses yoktu).
 - Xbox başka: uzaktan oynatma sürerken TV'nin sesini kendisi kapatır ve sesi yalnız bağlanan cihaza verir (#379).
@@ -357,7 +368,7 @@ CouchSubs TV'yi ağda bulamazsa (bazı TV'ler ağdan hata ayıklamaya izin verme
 
 ### Telefondan kurulum
 
-1. Telefonda **Ayarlar › TV uygulaması › TV uygulamasını bu telefondan kur**'a basın; Android TV seçili değilse üstten
+1. Telefonda **Ayarlar › Cihazlar › TV Uygulaması** satırında **Kur**'a basın; Android TV seçili değilse üstten
    **Android TV**'yi seçin.
 2. TV'de hata ayıklamayı yukarıdaki gibi açın ve iki yoldan birini seçin:
    - **USB/ağ hata ayıklama:** Listeden TV'yi seçin (5555 portu açıksa "Ağ hata ayıklaması açık" yazar) ya da adresini

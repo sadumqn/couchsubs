@@ -44,6 +44,8 @@ public class CoverInPlaceTests
             if (!frame.TryGetProperty("screen", out var screen)) continue;
             var id = frame.GetProperty("id").GetString()!;
             using var fixture = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "ocr", "screen", id + ".json")));
+            // Bilgi kutusu kareleri (#1897) kendi denemesinde: InfoBoxTests.
+            if (fixture.RootElement.GetProperty("areas").EnumerateArray().Any(area => InfoBox.IsBox(area.GetProperty("id").GetString()!))) continue;
             var clear = screen.TryGetProperty("clear", out var zones) ? zones.EnumerateArray().Select(Box).ToList() : [];
             var areas = new List<(CropRegion, Reading, bool)>();
             foreach (var area in fixture.RootElement.GetProperty("areas").EnumerateArray())
@@ -78,8 +80,8 @@ public class CoverInPlaceTests
     {
         var shots = Shots();
         // #1717: dört portreli harita kartı karesi ve simgeli alt başlıklı etkinlik kartı (Xbox); yalnız kartın çevresi
-        // denetlenir (Within).
-        Assert.Equal(8, shots.Count);
+        // denetlenir (Within). #1385: kitap açıkken okuma paneli (yalnız panel denetlenir).
+        Assert.Equal(10, shots.Count);
         foreach (var shot in shots)
         {
             var first = Blocks(shot, false);
@@ -267,6 +269,10 @@ public class CoverInPlaceTests
                      RegionWatcher.InPlaceKinds(others, true, fixedArea: true));
         Assert.Equal([ScreenTextKind.Other, ScreenTextKind.Other, ScreenTextKind.Other],
                      RegionWatcher.InPlaceKinds(others, false, fixedArea: false));
+        // Tuş çubuğu (en az iki tuş istemi): tuşunun simgesi yazı okunan "CLOSE LE" de örtülür (#1385); tek istem yetmez.
+        Assert.Equal([null, null, null], RegionWatcher.InPlaceKinds(others, false, prompts: 2));
+        Assert.Equal([ScreenTextKind.Other, ScreenTextKind.Other, ScreenTextKind.Other], RegionWatcher.InPlaceKinds(others, false, prompts: 1));
+        Assert.Equal([ScreenTextKind.Other, ScreenTextKind.Other, ScreenTextKind.Other], RegionWatcher.InPlaceKinds(others, true, prompts: 2));
     }
 
     /// <summary>

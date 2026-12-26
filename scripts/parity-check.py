@@ -27,7 +27,7 @@ CORE_SETTINGS = ROOT / "core" / "Sources" / "CouchSubsCore" / "Pipeline" / "AppS
 IOS_SCREENS = [ROOT / "couchsubs-ios" / "CouchSubs" / "UI" / name for name in ("Profile.swift", "SettingsPages.swift", "DubbingTile.swift", "LocalAISection.swift")] + [
     ROOT / "mac" / "CouchSubs" / "UI" / name for name in ("DubbingVoiceText.swift", "LocalAIText.swift", "KeySavedNoteText.swift", "Yeni/SubtitlePalette.swift")]
 ANDROID_SCREENS = [ROOT / "couchsubs-android" / "app" / "src" / "main" / "java" / "com" / "couchsubs" / "mobile" / "ui" / name
-                   for name in ("ProfileScreens.kt", "SettingsPages.kt", "DubbingTile.kt", "LocalAiSection.kt", "PairedTvCard.kt")]
+                   for name in ("ProfileScreens.kt", "SettingsPages.kt", "SettingRows.kt", "DubbingTile.kt", "LocalAiSection.kt", "PairedTvCard.kt")]
 CORE_STYLE = ROOT / "core" / "Sources" / "CouchSubsCore" / "SubtitleServer.swift"
 WIN_STYLE = ROOT / "windows" / "src" / "CouchSubs.Core" / "SubtitleServer.cs"
 ANDROID_STYLE = ROOT / "couchsubs-android" / "app" / "src" / "main" / "java" / "com" / "couchsubs" / "mobile" / "core" / "SubtitleServer.kt"
@@ -49,6 +49,21 @@ _DROID_TESTS = "couchsubs-android/app/src/test/java/com/couchsubs/mobile/core/"
 # ve ortak deneme dosyasını okuyan testi olmalı. (platform, dosya, düzenli ifade) üçlüleri; biri eksikse denetim kırmızı.
 # Android'de "RECENTER 13" gibi yanlış okunmuş tuş simgesi kutuda kalıyordu: markFree yalnız Mac ve Windows'taydı (#860).
 CAPABILITIES = {
+    "Kopma bu cihazın kendi ağındansa Xbox'ın yeniden bağlanma hakkı harcanmaz, deneme ağ dönünce yapılır, metin cihazın ağını söyler (DeviceNetwork, CS-FP6D4M; device-network.json)": [
+        ("mac", _CORE + "DeviceNetwork.swift", r"public mutating func cause\(lastFrameMs: Int\?, attemptMs: Int\) -> Outage\?"),
+        ("windows", _WIN + "DeviceNetwork.cs", r"public Interruption\? Cause\(long\? lastFrameMs, long attemptMs\)"),
+        ("android", _DROID + "DeviceNetwork.kt", r"fun cause\(lastFrameMs: Long\?, attemptMs: Long\): Outage\?"),
+        ("mac", _CORE + "Xbox/XboxSessionMachine.swift", r"func failForDeviceNetwork"),
+        ("windows", "windows/src/CouchSubs.Shell/XboxSessionHealth.cs", r"int\? FailedForDeviceNetwork\(\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/xbox/XboxSessionMachine.kt", r"fun failForDeviceNetwork"),
+        ("mac", "remoteplay/Sources/XboxStream/XboxStreamSession.swift", r"func deviceNetworkReady\(\) async -> Bool"),
+        ("windows", "windows/src/CouchSubs.App/Services/XboxStreamSession.cs", r"Task<bool> DeviceNetworkReadyAsync\(\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/xbox/XboxStreamSession.kt", r"fun deviceNetworkReady\(\): Boolean"),
+        ("mac", _CORE_TESTS + "DeviceNetworkTests.swift", r"device-network"),
+        ("windows", _WIN_TESTS + "DeviceNetworkTests.cs", r"device-network\.json"),
+        ("windows", "windows/tests/CouchSubs.Shell.Tests/XboxDeviceNetworkTests.cs", r"device-network\.json"),
+        ("android", _DROID_TESTS + "DeviceNetworkTest.kt", r"fixtures/device-network\.json"),
+    ],
     "Ekranı Karart (#1584): yalnız çeviri sürerken kararır, parlaklık saklanıp açılınca geri yüklenir; dokununca, çeviri durunca, arka plana geçince açılır; otomatik karartma oturumda bir kez (ScreenDimmer)": [
         ("mac", _CORE + "ScreenDimmer.swift", r"public mutating func dim\(brightness: Double\?, translating: Bool\) -> Bool"),
         ("windows", _WIN + "ScreenDimmer.cs", r"public bool Dim\(double\? brightness, bool translating\)"),
@@ -107,9 +122,9 @@ CAPABILITIES = {
         ("mac", _CORE + "Interjection.swift", r"public static func isOnly\(_ text: String\) -> Bool"),
         ("windows", _WIN + "Interjection.cs", r"public static bool IsOnly\(string text\)"),
         ("android", _DROID + "Interjection.kt", r"fun isOnly\(text: String\): Boolean"),
-        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"if Interjection\.isOnly\(source\)"),
-        ("windows", _WIN + "SubtitlePipeline.cs", r"if \(Interjection\.IsOnly\(source\)\) return ShowOriginal\(request\)"),
-        ("android", _DROID + "SubtitlePipeline.kt", r"if \(Interjection\.isOnly\(source\)\) return showOriginal\(request\)"),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"if english, Interjection\.isOnly\(source\)"),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"if \(English && Interjection\.IsOnly\(source\)\) return ShowOriginal\(request\)"),
+        ("android", _DROID + "SubtitlePipeline.kt", r"if \(english && Interjection\.isOnly\(source\)\) return showOriginal\(request\)"),
         ("mac", _CORE_TESTS + "InterjectionTests.swift", r"func testSharedInterjectionCases"),
         ("windows", _WIN_TESTS + "InterjectionTests.cs", r"void SharedInterjectionCases"),
         ("android", _DROID_TESTS + "InterjectionTest.kt", r"fun sharedInterjectionCases"),
@@ -348,6 +363,27 @@ CAPABILITIES = {
         ("windows", _WIN_TESTS + "UiCommandsTests.cs", r"ui-commands\.json"),
         ("android", _DROID_TESTS + "UiCommandsTest.kt", r"ui-commands\.json"),
     ],
+    # #1385: elde tutulan kitabın sayfası altyazı, ekran yazısı ve telefon sayılmaz; okuma panelinin yazısı çevrilir.
+    "Elde tutulan basılı sayfa (PrintedPage, onPage / OnPage)": [
+        ("mac", _CORE + "ScreenTextDetector.swift", r"PrintedPage\.tiles\("),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"PrintedPage\.split\("),
+        ("mac", _CORE + "RegionWatcher.swift", r"PrintedPage\.split\("),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"pipeline\.onPage"),
+        ("mac", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"pipeline\.onPage"),
+        ("windows", _WIN + "ScreenTextDetector.cs", r"PrintedPage\.Tiles\("),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"PrintedPage\.Split\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"PrintedPage\.Split\("),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"regionWatcher\.OnPage"),
+        ("android", _DROID + "ScreenTextDetector.kt", r"PrintedPage\.tiles\("),
+        ("android", _DROID + "SubtitlePipeline.kt", r"PrintedPage\.split\("),
+        ("android", _DROID + "Areas.kt", r"PrintedPage\.split\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"onPage = detector::onPage"),
+    ],
+    "Ortak deneme dosyası printed-page.json": [
+        ("mac", _CORE_TESTS + "PrintedPageTests.swift", r"printed-page\.json"),
+        ("windows", _WIN_TESTS + "PrintedPageTests.cs", r"printed-page\.json"),
+        ("android", _DROID_TESTS + "PrintedPageTest.kt", r"printed-page\.json"),
+    ],
     # Sinan Bey beta.100 (3380-3383): menünün geçmiş listesi altyazı sanılmaz, satır parçaları birleşir, kesik satır
     # çevrilmez, liste kayınca eski kutular kalkar; her platformun altyazı hattında ve ekran yazısında olmalı.
     "Menü geçmiş listesi (IsHistoryList, JoinedPieces, CutAtAreaEdge, ListMoved, NoteList)": [
@@ -421,6 +457,16 @@ CAPABILITIES = {
         ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"public bool XboxReadsWindow =>"),
         ("windows", "windows/src/CouchSubs.App/Views/Steps/XboxLoginStep.xaml.cs", r"Controller\.UseXboxWindow\(\)"),
     ],
+    # Yalnız masaüstü (#1909): OBS projektörü ikinci monitörde okunurken altyazı penceresi ana ekranda açılıyordu. Telefonlarda
+    # altyazı penceresi yoktur.
+    "Kayıtlı yer yokken altyazı penceresi okunan oyun penceresinin ekranında açılır (yalnız masaüstü; #1909; overlay-screen.json)": [
+        ("mac", _CORE + "OverlayScreenChoice.swift", r"public static func choose\(saved: Bool, readsWindow: Bool"),
+        ("windows", "windows/src/CouchSubs.Shell/OverlayPlacement.cs", r"public static OverlayScreenChoice ChooseScreen\(bool saved, bool readsWindow"),
+        ("mac", "mac/CouchSubs/UI/SubtitleOverlay.swift", r"OverlayScreenChoice\.choose\("),
+        ("windows", "windows/src/CouchSubs.App/Views/SubtitleOverlayWindow.cs", r"GameWindowOverlay\.ChooseScreen\("),
+        ("mac", _CORE_TESTS + "OverlayScreenChoiceTests.swift", r"func testSharedOverlayScreenCases"),
+        ("windows", "windows/tests/CouchSubs.Shell.Tests/OverlayPlacementTests.cs", r"void SharedOverlayScreenCases"),
+    ],
     # GitHub #854/#882: HUD kırıntısı görev sayılmaz, kırıntı konuşmayı attırmaz, ilk karede bozuk sözcük düzeltilir.
     "Okuma kırıntısı (isCrumb) ve bozuk sözcük düzeltmesi (repairsWords)": [
         ("mac", _CORE + "OcrNoise.swift", r"static func isCrumb\("),
@@ -447,9 +493,9 @@ CAPABILITIES = {
         ("mac", _CORE + "OcrNoise.swift", r"static func isMisreadIll\("),
         ("windows", _WIN + "OcrNoise.cs", r"static bool IsMisreadIll\("),
         ("android", _DROID + "OcrNoise.kt", r"fun isMisreadIll\("),
-        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"joiningRows\(\)\.withoutLeadingMarks\(\)"),
-        ("windows", _WIN + "SubtitlePipeline.cs", r"JoiningRows\(\)\.WithoutLeadingMarks\(\)"),
-        ("android", _DROID + "SubtitlePipeline.kt", r"joiningRows\(\)\.withoutLeadingMarks\(\)"),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"joiningRows\(\)\.withoutLeadingMarks\(english: english\)"),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"JoiningRows\(\)\.WithoutLeadingMarks\(English\)"),
+        ("android", _DROID + "SubtitlePipeline.kt", r"joiningRows\(\)\.withoutLeadingMarks\(english\)"),
         ("mac", _CORE + "SubtitleStabilizer.swift", r"static func isPart\("),
         ("windows", _WIN + "SubtitleStabilizer.cs", r"static bool IsPartOf\("),
         ("android", _DROID + "SubtitleStabilizer.kt", r"fun isPart\("),
@@ -521,9 +567,9 @@ CAPABILITIES = {
         ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"static func isPrefixedReread\("),
         ("windows", _WIN + "SubtitlePipeline.cs", r"internal static bool IsPrefixedReread\("),
         ("android", _DROID + "SubtitlePipeline.kt", r"internal fun isPrefixedReread\("),
-        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"Self\.isPrefixedReread\(source, of: sent\.source\)"),
-        ("windows", _WIN + "SubtitlePipeline.cs", r"IsPrefixedReread\(source, sent\.Source\)"),
-        ("android", _DROID + "SubtitlePipeline.kt", r"isPrefixedReread\(source, sent\.source\)"),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"Self\.isPrefixedReread\(source, of: sent\.source, english: english\)"),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"IsPrefixedReread\(source, sent\.Source, English\)"),
+        ("android", _DROID + "SubtitlePipeline.kt", r"isPrefixedReread\(source, sent\.source, english\)"),
         ("mac", _CORE + "SpeakerPrefix.swift", r"\?\\\)\?\[:："),
         ("windows", _WIN + "SpeakerPrefix.cs", r"\?\\\)\?\[:："),
         ("android", _DROID + "SpeakerPrefix.kt", r"\?\\\\\)\?\[:："),
@@ -535,9 +581,9 @@ CAPABILITIES = {
         ("mac", _CORE + "OcrNoise.swift", r"static func withoutTrailingMark\("),
         ("windows", _WIN + "OcrNoise.cs", r"public static string WithoutTrailingMark\("),
         ("android", _DROID + "OcrNoise.kt", r"fun withoutTrailingMark\("),
-        ("mac", _CORE + "Reading.swift", r"cleaned\.withoutTrailingMarks\(\)"),
-        ("windows", _WIN + "Reading.cs", r"cleaned\.WithoutTrailingMarks\(\)"),
-        ("android", _DROID + "Reading.kt", r"cleaned\.withoutTrailingMarks\(\)"),
+        ("mac", _CORE + "Reading.swift", r"cleaned\.withoutTrailingMarks\(english: english\)"),
+        ("windows", _WIN + "Reading.cs", r"cleaned\.WithoutTrailingMarks\(english\)"),
+        ("android", _DROID + "Reading.kt", r"cleaned\.withoutTrailingMarks\(english\)"),
         ("mac", _CORE_TESTS + "SpeakerMarkTests.swift", r"func testReadingDropsTrailingCloser"),
         ("windows", _WIN_TESTS + "SpeakerMarkTests.cs", r"void ReadingDropsTrailingCloser"),
         ("android", _DROID_TESTS + "SpeakerMarkTest.kt", r"fun readingDropsTrailingCloser"),
@@ -864,7 +910,7 @@ CAPABILITIES = {
         ("mac", _CORE + "GameSense.swift", r"public func startXbox\(lastChosen:"),
         ("mac", _CORE + "GameChoice.swift", r"sense\.startXbox\(lastChosen: lastPlayed\)"),
         ("mac", "mac/CouchSubs/AppModel.swift", r"gameChoice\.start\(console: consoleName, xbox: isXbox[,)]"),
-        ("mac", "mac/CouchSubs/UI/Yeni/HomeStatus.swift", r"choice\.xboxNeedsGame"),
+        ("mac", "mac/CouchSubs/UI/Yeni/HomeView.swift", r"choice\.xboxNeedsGame"),
         ("mac", _CORE_TESTS + "GameSenseTests.swift", r"func testXboxStartUsesTheLastChosenGameOrLogsThatTheGameIsUnknown\("),
         ("ios", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"gameChoice\.start\(console: consoleName, xbox: xbox != nil[,)]"),
         ("ios", "couchsubs-ios/CouchSubs/UI/GameAsk.swift", r"choice\.xboxNeedsGame"),
@@ -1038,6 +1084,36 @@ CAPABILITIES = {
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/tv/samsung/SamsungInstaller.kt", r"fun installedPresence\(\)"),
         ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/ui/TvInstallScreen.kt", r"R\.string\.tvinstall_host_pc_steps"),
     ],
+    "Oyunun dili İngilizce değilse İngilizceye özgü okuma kuralları (harf onarımı, bozuk okuma bekletmesi, okunurluk) kapalı; dil hatta ve ekran yazısı izleyicisine verilir (source-language.json)": [
+        ("mac", _CORE + "OcrLetters.swift", r"static func repair\(_ line: String, english: Bool = true\)"),
+        ("windows", _WIN + "OcrLetters.cs", r"static string Repair\(string line, bool english = true\)"),
+        ("android", _DROID + "OcrLetters.kt", r"fun repair\(line: String, english: Boolean = true\)"),
+        ("mac", "mac/CouchSubs/AppModel.swift", r"(?s)SubtitlePipeline\(.*?sourceLanguage: settings\.sourceLanguage\).*RegionWatcher\([^{]*?sourceLanguage: settings\.sourceLanguage\)"),
+        ("iphone", "couchsubs-ios/CouchSubs/PhoneModel.swift", r"(?s)SubtitlePipeline\(.*?sourceLanguage: settings\.sourceLanguage\).*RegionWatcher\([^{]*?sourceLanguage: settings\.sourceLanguage\)"),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"new SubtitlePipeline\(.*sourceLanguage: settings\.SourceLanguage\)"),
+        ("windows", "windows/src/CouchSubs.Shell/AppController.cs", r"new RegionWatcher\(.*sourceLanguage: settings\.SourceLanguage\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"(?s)RegionWatcher\(\{ crop.{0,900}?sourceLanguage = settings\.sourceLanguage\)"),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/service/TranslationService.kt", r"SubtitlePipeline\(.*sourceLanguage = settings\.sourceLanguage\)"),
+        ("mac", _CORE_TESTS + "SourceLanguageTests.swift", r"func testLinesReachTheTranslatorUnchangedAndInTime"),
+        ("windows", _WIN_TESTS + "SourceLanguageTests.cs", r"Task LinesReachTheTranslatorUnchangedAndInTime"),
+        ("android", _DROID_TESTS + "SourceLanguageTest.kt", r"fun linesReachTheTranslatorUnchangedAndInTime"),
+    ],
+    "Kartta çevrilemeyen parça öbürlerini düşürmez: hazır parçalar çizilir, eksik parça 5 sn'den 60 sn'ye artan aralıkla yeniden istenir (RegionWatcher partialRetry)": [
+        ("mac", _CORE + "RegionWatcher.swift", r"static func partialRetry\("),
+        ("windows", _WIN + "RegionWatcher.cs", r"PartialRetry\(int "),
+        ("android", _DROID + "Areas.kt", r"fun partialRetry\("),
+        ("mac", _CORE_TESTS + "RegionPartialTests.swift", r"func testReadyPartsAreDrawnAndTheMissingOneIsRetriedWithBackoff"),
+        ("windows", _WIN_TESTS + "RegionPartialTests.cs", r"Task ReadyPartsAreDrawnAndTheMissingOneIsRetriedWithBackoff"),
+        ("android", _DROID_TESTS + "RegionPartialTest.kt", r"fun readyPartsAreDrawnAndTheMissingOneIsRetriedWithBackoff"),
+    ],
+    "Bulut yapay zekâda geçici hata sonrası bekleme 15, 30, en çok 60 sn; hizmet çevirince sıfırlanır (temporaryPause)": [
+        ("mac", _CORE + "AITranslation.swift", r"static func temporaryPause\("),
+        ("windows", "windows/src/CouchSubs.Translation/AiTranslator.cs", r"static TimeSpan TemporaryPause\("),
+        ("android", "couchsubs-android/app/src/main/java/com/couchsubs/mobile/translation/OnlineTranslators.kt", r"fun temporaryPause\("),
+        ("mac", _CORE_TESTS + "AITranslationTests.swift", r"func testTemporaryErrorPausesGrowAndReset"),
+        ("windows", "windows/tests/CouchSubs.Translation.Tests/AiTranslatorTests.cs", r"Task TemporaryErrorPausesGrowAndReset"),
+        ("android", "couchsubs-android/app/src/test/java/com/couchsubs/mobile/translation/RateLimitTest.kt", r"fun temporaryErrorPausesGrowAndReset"),
+    ],
     # Telefon ısınması (X, iPhone 15 Pro): iPhone'da okuma sınırsızdı, iki telefonda da ısıya bakılmıyordu. Masaüstünde
     # FrameCadence işlemci yüküne göre zaten seyrekleşir; Windows'ta güvenilir ısı bilgisi olmadığından yalnız telefonlarda.
     "Telefonda altyazı okuması saniyede en çok 5, ısı yüksekken 2, kritikken 1; ısı değişimi arka plan süresiyle günlüğe (ReadPace)": [
@@ -1057,9 +1133,9 @@ CAPABILITIES = {
         ("mac", _CORE + "SpeakerPrefix.swift", r"public static func collapsingRepeatedName\(_ text: String\) -> String"),
         ("windows", _WIN + "SpeakerPrefix.cs", r"public static string CollapsingRepeatedName\(string text\)"),
         ("android", _DROID + "SpeakerPrefix.kt", r"fun collapsingRepeatedName\(text: String\): String"),
-        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"learnedPrompts\.filter\(seen\)\.withLatinLetters\(\)"),
-        ("windows", _WIN + "SubtitlePipeline.cs", r"learnedPrompts\.Filter\(seen\)\.WithLatinLetters\(\)"),
-        ("android", _DROID + "SubtitlePipeline.kt", r"learnedPrompts\.filter\(seen\)\.withLatinLetters\(\)"),
+        ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"learnedPrompts\.filter\(seen\)\.withLatinLetters\(english: english\)"),
+        ("windows", _WIN + "SubtitlePipeline.cs", r"learnedPrompts\.Filter\(seen\)\.WithLatinLetters\(English\)"),
+        ("android", _DROID + "SubtitlePipeline.kt", r"learnedPrompts\.filter\(seen\)\.withLatinLetters\(english\)"),
         ("mac", _CORE + "Pipeline/SubtitlePipeline.swift", r"\.withoutRepeatedNames\(\)"),
         ("windows", _WIN + "SubtitlePipeline.cs", r"\.WithoutRepeatedNames\(\)"),
         ("android", _DROID + "SubtitlePipeline.kt", r"\.withoutRepeatedNames\(\)"),

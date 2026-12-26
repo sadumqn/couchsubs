@@ -322,13 +322,13 @@ class AndroidTvTest {
                 service.startsWith("shell:dumpsys") ->
                     if (restored) multiProfile.replace("User 0: ceDataInode=0 installed=false", "User 0: ceDataInode=0 installed=true")
                     else multiProfile
-                service == AndroidTvInstaller.INSTALL_EXISTING_COMMAND -> { restored = true; "Package com.couchsubs.tv installed for user: 0\n" }
+                service == AndroidTvInstaller.installExistingCommand() -> { restored = true; "Package com.couchsubs.tv installed for user: 0\n" }
                 else -> ""
             }
         }).start()
         val result = installer(adbd, key, mutableListOf()).ensureInstalled({ apk }, "0.9.18")
         assertEquals(AndroidTvInstaller.Result("0.9.18", false), result)
-        assertTrue(adbd.opened.contains(AndroidTvInstaller.INSTALL_EXISTING_COMMAND))
+        assertTrue(adbd.opened.contains(AndroidTvInstaller.installExistingCommand()))
         assertFalse(adbd.opened.any { it.startsWith("exec:cmd package install ") })
         assertTrue(adbd.opened.any { it.startsWith("shell:am start -n") })
         adbd.join()
@@ -343,7 +343,7 @@ class AndroidTvTest {
                 service.startsWith("shell:dumpsys") ->
                     if (installed) multiProfile.replace("User 0: ceDataInode=0 installed=false", "User 0: ceDataInode=0 installed=true")
                     else multiProfile
-                service == AndroidTvInstaller.INSTALL_EXISTING_COMMAND -> "Error: unknown command\n"
+                service == AndroidTvInstaller.installExistingCommand() -> "Error: unknown command\n"
                 service.startsWith("exec:cmd package install ") -> { installed = true; "Success\n" }
                 else -> ""
             }
@@ -389,7 +389,7 @@ class AndroidTvTest {
         assertEquals(AndroidTvInstaller.Result("0.9.18", true), result)
         assertTrue(adbd.approvalAsked)
         assertTrue(InstallStep.APPROVE_ON_TV in steps)
-        assertEquals(listOf("shell:dumpsys package com.couchsubs.tv", "exec:cmd package install -r -S ${apk.size}",
+        assertEquals(listOf("shell:dumpsys package com.couchsubs.tv", AndroidTvInstaller.CURRENT_USER_COMMAND, "exec:cmd package install -r -S ${apk.size}",
             "shell:appops set com.couchsubs.tv SYSTEM_ALERT_WINDOW allow", "shell:dumpsys package com.couchsubs.tv",
             "shell:am start -n com.couchsubs.tv/.MainActivity"), adbd.opened)
 
@@ -448,8 +448,100 @@ class AndroidTvTest {
     }
 
     @Test
-    fun outdatedPlayCopyIsReplacedWithoutAsking() {
-        // Play'den kurulmuş 0.9.140 (Play imzalı): bizim APK'mız onun üstüne kurulamıyordu, TV hep "güncelle" diyordu.
+    fun workingPlayCopyIsLeftAloneWithoutWaiting() {
+        // Play'den kurulmuş kopya (Play imzalı) kaldırılmaz, üstüne APK kurulmaz. #1809 (CS-XDRMVH): mağazada güncelleme yokken
+        // Play sayfası açılıp dört dakika bekleniyordu; artık beklenmez, sayfa açılmaz, sürüm hemen bildirilir.
+        val key = tempKey()
+        val adbd = FakeAdbd(services = { service, _ ->
+            when {
+                service.startsWith("shell:dumpsys") -> dumpsys("0.9.140", "com.android.vending", AndroidTvInstaller.PLAY_SIGNATURE_HASH)
+                else -> ""
+            }
+        }).start()
+        val steps = mutableListOf<InstallStep>()
+        val error = expect<AndroidInstallException> { installer(adbd, key, steps).ensureInstalled({ apk }, "0.9.144") }
+        assertEquals(AndroidInstallError.REPLACE_NEEDED, error.error)
+        assertTrue(error.installedFromPlay)
+        assertEquals("0.9.140", error.installedVersion)
+        assertFalse(InstallStep.OPEN_PLAY in steps)
+        assertFalse(adbd.opened.any { it == AndroidTvInstaller.OPEN_PLAY_COMMAND })
+        assertFalse(adbd.opened.any { it.contains("uninstall") || it.startsWith("exec:cmd package install") || it.contains("pm install") })
+        adbd.join()
+    }
+
+    @Test
+    fun tooOldPlayCopyIsSentToThePlayStore() {
+        // Desteklenen en eski sürümden eski mağaza kopyası: TV'de Play sayfası açılır, beklenmeden kullanıcıya söylenir.
+        val key = tempKey()
+        val adbd = FakeAdbd(services = { service, _ ->
+            when {
+                service == AndroidTvInstaller.OPEN_PLAY_COMMAND -> "Starting: Intent { act=android.intent.action.VIEW }\n"
+                service.startsWith("shell:dumpsys") -> dumpsys("0.9.139", "com.android.vending", AndroidTvInstaller.PLAY_SIGNATURE_HASH)
+                else -> ""
+            }
+        }).start()
+        val error = expect<AndroidInstallException> { installer(adbd, key).ensureInstalled({ apk }, "0.9.149") }
+        assertEquals(AndroidInstallError.REPLACE_NEEDED, error.error)
+        assertEquals("0.9.139", error.installedVersion)
+        assertTrue(adbd.opened.any { it == AndroidTvInstaller.OPEN_PLAY_COMMAND })
+        assertFalse(adbd.opened.any { it.contains("uninstall") || it.startsWith("exec:cmd package install") })
+        adbd.join()
+    }
+
+    @Test
+    fun installsOnlyForTheOpenProfile() {
+        // #1809: seçeneksiz `pm install` bütün profillere kuruyor; TV ayarlarından kaldırılınca kopya öbür profillerde kalıyor,
+        // Play Store kuramıyordu.
+        val key = tempKey()
+        var installed: String? = null
+        val adbd = FakeAdbd(services = { service, _ ->
+            when {
+                service.startsWith("shell:dumpsys") -> dumpsys(installed)
+                service == AndroidTvInstaller.CURRENT_USER_COMMAND -> "10\n"
+                service.startsWith("exec:cmd package install") -> { installed = "0.9.149"; "Success\n" }
+                else -> ""
+            }
+        }).start()
+        assertTrue(installer(adbd, key).ensureInstalled({ apk }, "0.9.149").installed)
+        assertEquals(listOf("exec:cmd package install -r --user 10 -S ${apk.size}"), adbd.opened.filter { it.contains("package install") })
+        adbd.join()
+    }
+
+    @Test
+    fun oldInstallCommandIsUsedWhenTheTvRefusesTheProfileOption() {
+        val key = tempKey()
+        var installed: String? = null
+        val adbd = FakeAdbd(services = { service, _ ->
+            when {
+                service.startsWith("shell:dumpsys") -> dumpsys(installed)
+                service == AndroidTvInstaller.CURRENT_USER_COMMAND -> "0\n"
+                service.contains("--user") -> "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]\n"
+                service.startsWith("exec:cmd package install") -> { installed = "0.9.149"; "Success\n" }
+                else -> ""
+            }
+        }).start()
+        assertTrue(installer(adbd, key).ensureInstalled({ apk }, "0.9.149").installed)
+        assertEquals(listOf("exec:cmd package install -r --user 0 -S ${apk.size}", "exec:cmd package install -r -S ${apk.size}"),
+            adbd.opened.filter { it.contains("package install") })
+        adbd.join()
+    }
+
+    @Test
+    fun copyIsLookedUpInTheOpenProfile() {
+        val inSecond = multiProfile
+        assertNull(AndroidTvInstaller.installedVersionFromDumpsys(inSecond))
+        assertEquals("0.9.18", AndroidTvInstaller.installedVersionFromDumpsys(inSecond, "10"))
+        assertEquals(AndroidTvInstaller.InstalledCopy("0.9.18", false), AndroidTvInstaller.installedCopyFromDumpsys(inSecond, "10"))
+        assertEquals(AndroidTvInstaller.InstalledCopy("0.9.140", true),
+            AndroidTvInstaller.installedCopyFromDumpsys(dumpsys("0.9.140", "com.android.vending", AndroidTvInstaller.PLAY_SIGNATURE_HASH)))
+        assertEquals(AndroidTvInstaller.InstalledCopy("0.9.140", null), AndroidTvInstaller.installedCopyFromDumpsys(dumpsys("0.9.140", signatureHash = null)))
+        assertNull(AndroidTvInstaller.installedCopyFromDumpsys(dumpsys("2.0.0", signatureHash = "1f2e3d4c")))
+        assertNull(AndroidTvInstaller.installedCopyFromDumpsys(dumpsys(null)))
+    }
+
+    @Test
+    fun playCopyIsReplacedOnlyWithConsent() {
+        // Kullanıcı "TV'deki kopyayı kaldırıp kur" dedi (Katman modu yalnız APK'da): Play kopyası kaldırılıp APK kurulur.
         val key = tempKey()
         var removed = false
         val adbd = FakeAdbd(services = { service, _ ->
@@ -463,14 +555,31 @@ class AndroidTvTest {
             }
         }).start()
         val steps = mutableListOf<InstallStep>()
-        val result = installer(adbd, key, steps).ensureInstalled({ apk }, "0.9.144")
+        val result = installer(adbd, key, steps).ensureInstalled({ apk }, "0.9.144", allowReplace = true)
         assertTrue(result.installed)
         assertEquals("0.9.144", result.version)
         assertTrue(removed)
-        assertTrue(InstallStep.UNINSTALLING in steps)
-        // Kaldırma kurulumdan önce: boşuna bir APK gönderimi ve imza hatası yok.
+        assertFalse(InstallStep.OPEN_PLAY in steps)
         val opened = adbd.opened
         assertTrue(opened.indexOfFirst { it.contains("uninstall") } < opened.indexOfFirst { it.startsWith("exec:cmd package install") })
+        adbd.join()
+    }
+
+    @Test
+    fun ourApkCopyIsStillUpdatedWithApk() {
+        // ADB ile kurulmuş kendi APK'mız (bizim imza): eski davranış, APK ile güncellenir, Play sayfası açılmaz.
+        val key = tempKey()
+        var updated = false
+        val adbd = FakeAdbd(services = { service, _ ->
+            when {
+                service.startsWith("shell:dumpsys") -> dumpsys(if (updated) "0.9.149" else "0.9.140")
+                service.startsWith("exec:cmd package install") -> { updated = true; "Success\n" }
+                else -> ""
+            }
+        }).start()
+        val result = installer(adbd, key).ensureInstalled({ apk }, "0.9.149")
+        assertTrue(result.installed)
+        assertFalse(adbd.opened.any { it == AndroidTvInstaller.OPEN_PLAY_COMMAND || it.contains("uninstall") })
         adbd.join()
     }
 
@@ -485,6 +594,7 @@ class AndroidTvTest {
         }).start()
         val result = installer(adbd, key).ensureInstalled({ apk }, "0.9.144")
         assertFalse(result.installed)
+        assertTrue(result.fromPlay)
         assertEquals("0.9.150", result.version)
         assertFalse(adbd.opened.any { it.contains("uninstall") || it.startsWith("exec:") })
         adbd.join()

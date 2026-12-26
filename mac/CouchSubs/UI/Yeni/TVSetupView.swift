@@ -20,6 +20,8 @@ struct TVSetupStep: View {
 
     @EnvironmentObject private var model: AppModel
     @State private var tvs: [LGTV] = []
+    /// IP adresiyle eklenenler; arama bitince de listede kalır.
+    @State private var manual: [LGTV] = []
     @State private var searching = false
     @State private var pairingHost: String?
     @State private var pairingBrand: TVBrand?
@@ -30,7 +32,7 @@ struct TVSetupStep: View {
         HStack(alignment: .top, spacing: DS.space("l")) {
             VStack(spacing: DS.space("l")) {
                 listCard
-                TVManualAddCard(tvs: $tvs)
+                TVManualAddCard(tvs: $tvs, manual: $manual)
                 otherChoices
             }
             .frame(maxWidth: .infinity)
@@ -55,6 +57,9 @@ struct TVSetupStep: View {
             if model.hasTV, model.tvApp == .unknown { Task { await model.refreshTVApp() } }
             await search()
         }
+        // TV'de CouchSubs açılınca kodu karta gelsin diye eşleştirme adım boyunca açık tutulur.
+        .onAppear { if Self.preview == nil { model.holdTVPairing() } }
+        .onDisappear { model.releaseTVPairing() }
     }
 
     private var currentPairingHost: String? { pairingHost }
@@ -254,7 +259,7 @@ struct TVSetupStep: View {
 
     private func search() async {
         searching = true
-        tvs = await model.discoverTVs()
+        tvs = LGTV.merged(found: await model.discoverTVs(), manual: manual)
         searching = false
     }
 
@@ -303,6 +308,7 @@ struct TVBrandMark: View {
 /// "TV Listede Yok mu?": marka seçici, tam yuvarlak IP kutusu ve kutunun içinde küçük Ekle; IP biçimi denetlenir.
 struct TVManualAddCard: View {
     @Binding var tvs: [LGTV]
+    @Binding var manual: [LGTV]
     @State private var brand: TVBrand = .lg
     @State private var host = ""
     @State private var error: String?
@@ -342,7 +348,8 @@ struct TVManualAddCard: View {
         }
         error = nil
         if !tvs.contains(where: { $0.host == address }) {
-            tvs.append(LGTV(name: TVBrandMark.name(brand), host: address, brand: brand))
+            manual.append(LGTV(name: TVBrandMark.name(brand), host: address, brand: brand))
+            tvs = LGTV.merged(found: tvs, manual: manual)
         }
         host = ""
     }
@@ -432,6 +439,15 @@ struct TVChecklistCard: View {
     var body: some View {
         DSCard(scrolls: false) {
             DSCardHeader("Before Installing, on the TV")
+            if brand == .androidTV {
+                // 22 Ara: önerilen yol TV'nin Play Store'u; hata ayıklama Play Store'u olmayan TV'ler ve Katman modu için
+                // (Windows TvAppCard ile aynı metinler).
+                VStack(alignment: .leading, spacing: DS.space("xs")) {
+                    Text("Recommended: install from the TV's Play Store").font(.dsSmall.weight(.semibold)).foregroundStyle(Color.dsText)
+                    Text("On the TV, open the Play Store, search for “CouchSubs”, press Install and open the app. It finds this computer by itself and the Play Store brings the updates; no debugging is needed.").font(.dsSmall).foregroundStyle(Color.dsText).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                    Text("No Play Store on the TV, or want Overlay mode (the TV app from the Play Store does not have it)? Turn on debugging and CouchSubs installs it from this computer:").dsMuted().fixedSize(horizontal: false, vertical: true)
+                }
+            }
             VStack(alignment: .leading, spacing: DS.space("s")) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     TVChecklistRow(number: index + 1, text: item.0, how: item.1)
@@ -531,7 +547,7 @@ private struct TVChecklistRow: View {
 // MARK: Hata kutusu
 
 /// Hata kutusu: kırmızımsı ince kenarlık, başlık (ne oldu), açıklama paragrafları (neden ve çözüm, numaralı), altta
-/// düğmeler ve her zaman "Günlüğü Kopyala".
+/// düğmeler ve her zaman "Günlüğü Kopyala" ile "Günlüğü Gönder" (dar kartta alt satıra geçer).
 struct DSErrorBox<Actions: View>: View {
     let title: LocalizedStringKey
     let message: String
@@ -557,9 +573,10 @@ struct DSErrorBox<Actions: View>: View {
                         .textSelection(.enabled)
                 }
             }
-            HStack(spacing: DS.space("xs")) {
+            DSFlow(spacing: DS.space("xs")) {
                 actions
                 Button(copied ? "Log Copied" : "Copy Log") { copyLog() }.buttonStyle(DSButtonStyle(kind: .compact))
+                LogSendButton(compact: true)
             }
             .padding(.top, DS.space("xxs"))
         }
@@ -606,6 +623,8 @@ enum TVErrorTitle {
         case .tvNotResponding: "The TV Isn't Responding"
         case .notPaired: "The TV Doesn't Know This Computer"
         case .pairingFailed: "Pairing Didn't Work"
+        case .playUpdate: "Update It From the TV's Play Store"
+        case .playCopy: "The TV App Is From the Play Store"
         }
     }
 }

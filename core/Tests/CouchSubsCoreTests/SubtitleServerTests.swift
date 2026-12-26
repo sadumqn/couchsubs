@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import Network
 import XCTest
 @testable import CouchSubsCore
 
@@ -75,6 +76,59 @@ final class SubtitleServerTests: XCTestCase {
         XCTAssertEqual(SubtitleServer.hdmiPort("4"), 4)
     }
 
+    /// Yalnız kumandayla seçilen giriş (hdmiBy=tv) uygulamaya bildirilir; TV'nin kendi açtığı giriş ve OBS bildirilmez.
+    func testReportsOnlyTheInputChosenOnTheTV() async throws {
+        XCTAssertEqual(SubtitleServer.chosenInput(hdmi: "2", by: "tv"), 2)
+        XCTAssertNil(SubtitleServer.chosenInput(hdmi: "2", by: nil))
+        XCTAssertNil(SubtitleServer.chosenInput(hdmi: "2", by: "auto"))
+        XCTAssertNil(SubtitleServer.chosenInput(hdmi: "7", by: "tv"))
+        XCTAssertNil(SubtitleServer.chosenInput(hdmi: nil, by: "tv"))
+        let server = SubtitleServer(port: 0)
+        let chosen = LockedList()
+        server.onTVInputChosen = { port, _ in chosen.append(port) }
+        let port = try await server.start()
+        defer { server.stop() }
+        for query in ["hdmi=1", "viewer=obs&hdmi=4&hdmiBy=tv", "hdmi=3&hdmiBy=tv"] {
+            let (bytes, _) = try await URLSession.shared.bytes(from: URL(string: "http://127.0.0.1:\(port)/events?\(query)")!)
+            if query.hasSuffix("3&hdmiBy=tv") { try await waitUntil { !chosen.values.isEmpty } }
+            bytes.task.cancel()
+        }
+        XCTAssertEqual(chosen.values, [3])
+    }
+
+    private final class LockedList: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [Int] = []
+        func append(_ value: Int) { lock.withLock { list.append(value) } }
+        var values: [Int] { lock.withLock { list } }
+    }
+
+    /// İsteğini tamamlamayan bağlantı süre dolunca kapanır; açık /events akışı ve tamamlanan istek etkilenmez.
+    func testClosesConnectionsThatNeverFinishTheirRequest() async throws {
+        let server = SubtitleServer(port: 0)
+        server.requestTimeout = 0.5
+        let port = try await server.start()
+        defer { server.stop() }
+        let (stream, _) = try await URLSession.shared.bytes(from: URL(string: "http://127.0.0.1:\(port)/events?v=0.9.150")!)
+        try await waitUntil { server.connectedClients == 1 }
+
+        let closed = LockedList()
+        let half = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(port))!, using: .tcp)
+        half.start(queue: .global())
+        half.send(content: Data("GET /hello HTTP/1.1\r\nHost: x\r\n".utf8), completion: .idempotent)
+        half.receive(minimumIncompleteLength: 1, maximumLength: 64) { data, _, isComplete, error in
+            if data == nil, isComplete || error != nil { closed.append(1) }
+        }
+        let started = Date()
+        try await waitUntil { !closed.values.isEmpty }
+        XCTAssertGreaterThan(Date().timeIntervalSince(started), 0.3)
+        half.cancel()
+
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(server.connectedClients, 1, "akış açık kalmalı")
+        stream.task.cancel()
+    }
+
     /// TV uygulaması sürümünü akışla bildirir; bildirmeyen TV (0.9.69'den eski) eski sayılır, OBS sayılmaz (#884, #891).
     func testRemembersTheTVAppVersionAndTreatsSilentTVsAsOld() async throws {
         let server = SubtitleServer(port: 0)
@@ -89,7 +143,14 @@ final class SubtitleServerTests: XCTestCase {
         XCTAssertEqual(server.tvAppVersion, "")
         let (fresh, _) = try await URLSession.shared.bytes(from: URL(string: "http://127.0.0.1:\(port)/events?v=0.9.69&hdmi=2")!)
         try await waitUntil { server.tvAppVersion == "0.9.69" }
-        obs.task.cancel(); old.task.cancel(); fresh.task.cancel()
+        XCTAssertFalse(server.tvAppFromPlay)
+        // Google Play'den kurulmuş TV uygulaması (TV 0.9.149+) store=play bildirir (22 Ara).
+        let (play, _) = try await URLSession.shared.bytes(from: URL(string: "http://127.0.0.1:\(port)/events?v=0.9.149&store=play")!)
+        try await waitUntil { server.tvAppFromPlay }
+        obs.task.cancel(); old.task.cancel(); fresh.task.cancel(); play.task.cancel()
+        XCTAssertTrue(SubtitleServer.isPlayStore("play"))
+        XCTAssertFalse(SubtitleServer.isPlayStore(nil))
+        XCTAssertFalse(SubtitleServer.isPlayStore("sideload"))
         XCTAssertEqual(SubtitleServer.tvAppVersion("0.9.70<script>"), "")
         XCTAssertTrue(SubtitleServer.isTVAppOutdated(reported: "", bundled: "0.9.69"))
         XCTAssertTrue(SubtitleServer.isTVAppOutdated(reported: "0.9.49", bundled: "0.9.69"))
@@ -296,6 +357,40 @@ final class SubtitleServerTests: XCTestCase {
         XCTAssertEqual((ok as? HTTPURLResponse)?.statusCode, 204)
         let (_, unknown) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/ack?c=nope")!)
         XCTAssertEqual((unknown as? HTTPURLResponse)?.statusCode, 404)
+    }
+
+    /// Mağazadan kurulmuş Android TV kopyasına bu cihazdaki paketin sürümü bildirilmez: TV'nin paneli mağazada olmayan sürüm için
+    /// "TV uygulaması eski" demesin (#1809). Bu cihazın kurduğu kopyaya ve öbür markalara bildirilir.
+    func testLinkLeavesOutTheVersionForStoreCopies() async throws {
+        let server = SubtitleServer(port: 0)
+        server.latestTVAppVersion = "0.9.149"
+        let port = try await server.start()
+        defer { server.stop() }
+        func latest(_ query: String, _ agent: String) async throws -> String? {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/events?\(query)")!)
+            request.setValue(agent, forHTTPHeaderField: "User-Agent")
+            let (bytes, _) = try await URLSession.shared.bytes(for: request)
+            var previous = ""
+            for try await line in bytes.lines {
+                if previous == "event: link", line.hasPrefix("data:") {
+                    return (try JSONSerialization.jsonObject(with: Data(line.dropFirst(5).utf8)) as? [String: Any])?["latest"] as? String
+                }
+                previous = line
+            }
+            return nil
+        }
+        let androidTV = "Mozilla/5.0 (Linux; Android 11; iFFALCON) AppleWebKit/537.36"
+        let unknown = try await latest("v=0.9.140", androidTV)
+        XCTAssertNil(unknown)
+        let store = try await latest("v=0.9.148&store=play", androidTV)
+        XCTAssertNil(store)
+        let sideloaded = try await latest("v=0.9.144", androidTV)
+        XCTAssertEqual(sideloaded, "0.9.149")
+        server.knownTVApp = (host: "127.0.0.1", known: .init(fromPlay: false, version: "0.9.140"))
+        let known = try await latest("v=0.9.140", androidTV)
+        XCTAssertEqual(known, "0.9.149")
+        let samsung = try await latest("v=0.9.140", "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.5)")
+        XCTAssertEqual(samsung, "0.9.149")
     }
 
     /// `link` olayı bu cihazdaki TV paketinin sürümünü (`latest`) taşır; TV daha eskiyse paneli "TV uygulaması eski" der.

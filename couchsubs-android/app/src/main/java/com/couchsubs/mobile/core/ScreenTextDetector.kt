@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 package com.couchsubs.mobile.core
 
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -97,6 +98,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         const val STABLE_MS = 300L
         const val GONE_MS = 700L
         const val SAMPLE_GAP_MS = 100L
+        /** Basılı sayfanın karosu ([onPage]) son görüldükten sonra bu kadar sayfada sayılır. */
+        const val PAGE_HOLD_MS = 500L
         /** Çözücü kareleri reddederken örnek aralığı bu kadar uzar ([pace]). */
         const val STRAINED_PACE = 3
 
@@ -263,6 +266,36 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             val edge = panel.width.toDouble() / COLUMNS
             return if (panel.left) region.copy(right = minOf(region.right, edge)) else region.copy(left = maxOf(region.left, 1 - edge))
         }
+        /** Aday karoların bileşenleri: 4-komşuluk, ayrıca aynı satırda arada en çok bir boş karo. */
+        internal fun components(candidate: BooleanArray): List<List<Int>> {
+            val seen = BooleanArray(TILES)
+            val result = mutableListOf<List<Int>>()
+            val stack = ArrayDeque<Int>()
+            for (start in 0 until TILES) {
+                if (!candidate[start] || seen[start]) continue
+                val members = mutableListOf<Int>()
+                seen[start] = true
+                stack.addLast(start)
+                while (stack.isNotEmpty()) {
+                    val index = stack.removeLast()
+                    members.add(index)
+                    val column = index % COLUMNS
+                    val row = index / COLUMNS
+                    val next = intArrayOf(
+                        if (column > 0) index - 1 else -1, if (column < COLUMNS - 1) index + 1 else -1,
+                        if (column > 1) index - 2 else -1, if (column < COLUMNS - 2) index + 2 else -1,
+                        if (row > 0) index - COLUMNS else -1, if (row < ROWS - 1) index + COLUMNS else -1,
+                    )
+                    for (n in next) if (n >= 0 && candidate[n] && !seen[n]) {
+                        seen[n] = true
+                        stack.addLast(n)
+                    }
+                }
+                result.add(members)
+            }
+            return result
+        }
+
         private const val WORDS = POINTS * POINTS / 64 // 576 bit maske: 9 × 64
         private const val TILES = COLUMNS * ROWS
 
@@ -294,6 +327,10 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val ink: IntArray = IntArray(0), val inkMasks: LongArray = LongArray(0),
         /** Soluk yazı kuralı bu karede uygulanır mı: gerçek siyah var ya da görüntü açılmış ([DimTone.hasBlack]). */
         val dimAllowed: Boolean = false,
+        /** Kâğıt tonlu noktaların ortalaması ([PrintedPage]). */
+        val paperTone: DoubleArray = DoubleArray(0),
+        /** GTA 6 bilgi kutusunun yeri ([InfoBox.find], #1897); yoksa null. */
+        val infoBox: TextBox? = null,
     )
 
     private class Tile {
@@ -317,6 +354,25 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
     private var counter = 0
     private var lastSample: Long? = null
     private var busy = false
+
+    /**
+     * Karonun basılı sayfada ([PrintedPage]) son görüldüğü an; [PAGE_HOLD_MS] sürer: tek örneklik ıskada (sayfa çevrilirken
+     * parlayan kâğıt) sayfanın yazısı alan olmasın, menü sayılmasın.
+     */
+    private val pageSeen = arrayOfNulls<Long>(TILES)
+
+    /** Son örnekte sayfanın yetiştiği yer ([PrintedPage.reach]); sayfa yoksa null. */
+    private var pageReach: PrintedPage.Reach? = null
+
+    /**
+     * Kutunun (kareye oranla) ortası basılı sayfanın üstünde ya da yanında mı ([PrintedPage.reach], #1385). Orada yalnız koyu
+     * yazı sayfanındır ([PrintedPage.split]): okuma panelinin ve altyazının açık yazısı kalır.
+     */
+    fun onPage(box: TextBox): Boolean {
+        val column = ((box.left + box.right) / 2 * COLUMNS).toInt()
+        val row = ((box.top + box.bottom) / 2 * ROWS).toInt()
+        return synchronized(lock) { pageReach?.let { column in it.left..it.right && row in it.top..it.bottom } ?: false }
+    }
 
     /**
      * Örnek aralığının çarpanı: 1 olağan, [STRAINED_PACE] çözücü kareleri reddederken (#1803, CS-NYQ2CP: Galaxy S7 Edge'de
@@ -452,6 +508,7 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val paperDeviation = FloatArray(TILES)
         val ink = IntArray(TILES)
         val inkMasks = LongArray(TILES * WORDS)
+        val paperTone = DoubleArray(TILES)
         if (width <= 0 || height <= 0) {
             return Sample(masks, bright, dark, deviation, darkSum, darkSquares, brightSum, brightSquares, means, lit, paper, paperDeviation, ink, inkMasks)
         }
@@ -515,11 +572,12 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             means[tile] = mean.toFloat()
             if (paper[tile] > 0) {
                 val paperMean = paperSum.toDouble() / paper[tile]
+                paperTone[tile] = paperMean
                 paperDeviation[tile] = kotlin.math.sqrt(maxOf(0.0, paperSquares.toDouble() / paper[tile] - paperMean * paperMean)).toFloat()
             }
         }
         return Sample(masks, bright, dark, deviation, darkSum, darkSquares, brightSum, brightSquares, means, lit, paper, paperDeviation, ink, inkMasks,
-            dimAllowed)
+            dimAllowed, paperTone, InfoBox.find(width, height) { x, y -> InfoBox.full(luma(x.coerceIn(0, width - 1), y.coerceIn(0, height - 1))) })
     }
 
     /**
@@ -547,7 +605,18 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val dimOnly = BooleanArray(TILES)
         val paper = BooleanArray(TILES)
         val paperInSubtitle = BooleanArray(TILES)
-        val surface = BooleanArray(TILES)
+        // Basılı sayfanın karoları aday olmaz: ne alan ne menü bileşeni ne de kâğıt kartı ([PrintedPage], #1385).
+        val surface = BooleanArray(TILES) { measured && paperSurface(sample.paper[it], sample.paperDeviation[it]) }
+        if (sample.paperTone.size == TILES) {
+            val written = BooleanArray(TILES) { paperText(sample.paper[it], sample.paperDeviation[it], sample.ink[it]) }
+            val page = PrintedPage.tiles(surface, written, sample.paperTone)
+            for (index in page.indices) if (page[index]) pageSeen[index] = now
+        }
+        val onPage = BooleanArray(TILES) { index -> pageSeen[index]?.let { now - it <= PAGE_HOLD_MS } ?: false }
+        pageReach = PrintedPage.reach(onPage)
+        // GTA 6 bilgi kutusu (#1897, [InfoBox]): kendi alanıdır, karoları aday olmaz, o durdukça menü açılmaz.
+        noteInfoBox(sample.infoBox, now, excluded + listOfNotNull(subtitle))
+        val boxed = infoBox?.let { padded(it) }
         for (index in 0 until TILES) {
             val tile = tiles[index]
             val at = index * WORDS
@@ -579,11 +648,12 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             val dim = measured && sample.dimAllowed && dimText(sample.lit[index], dark, sample.darkSum[index])
             val textLike = normal || (dark in MIN_BRIGHT..MAX_BRIGHT && bright >= MIN_DARK) || dim || (menu && outlined(bright, dark))
             inverse[index] = !normal && !dim
-            if (measured) surface[index] = paperSurface(sample.paper[index], sample.paperDeviation[index])
             if (now - tile.stableSince < STABLE_MS || tile.rejected != null) continue
+            if (onPage[index]) continue
             val x = (index % COLUMNS + 0.5) / COLUMNS
             val y = (index / COLUMNS + 0.5) / ROWS
             if (excluded.any { x >= it.left && x <= it.right && y >= it.top && y <= it.bottom }) continue
+            if (boxed != null && touches(index, boxed)) continue
             val atSubtitle = subtitle != null && x >= subtitle.left && x <= subtitle.right && y >= subtitle.top && y <= subtitle.bottom
             if (!textLike) {
                 if (paperLike && now - tile.inkSince >= STABLE_MS) {
@@ -636,7 +706,12 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val evidence = all0.filter { members -> !members.all { tiles[it].hud } } + cards
         val hudDropped = evidence.size < all0.size && evidence.size < MENU_COMPONENTS
         // Konuşma satırı az önce okundu ([noteDialogue]): menü yok (#1240).
-        val spoken = dialogueAt?.let { now - it <= DIALOGUE_MS } == true
+        // Bilgi kutusu ekranda (#1897): oyun sürüyor. Dükkânın tabelaları ve ürün yazıları kutuyla birlikte belirip menü
+        // sanılıyor, tabelalar çevrilip altyazı bekletiliyordu. Kutu kalkınca da aynı yazılardan menü açılmaz ([menuFloor]); kutu
+        // son görüldükten sonra beliren yazılardan (oyuncu duraklatma menüsünü açtı) açılır.
+        val playing = infoBox != null && !menu
+        if (playing) menuFloor = infoTrack.seenAt
+        val spoken = playing || dialogueAt?.let { now - it <= DIALOGUE_MS } == true
         // Süresi dolan menünün yazıları yeniden menü sayılmaz; menü ancak sonradan beliren yazılarla açılır.
         val floor = menuFloor
         // Önceki örnekte menü harita düzeniyle sürüyordu ([MapHold]): düzen bitince menü de biter, menüye girildiğindeki
@@ -747,7 +822,7 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
                 autos.add(Auto("auto-${++counter}", region, now, members.toMutableSet(), menu))
             }
         }
-        return autos.map { it.area() }
+        return listOfNotNull(infoBox?.let { ExtraArea(InfoBox.AREA_ID, InfoBox.AREA_NAME, it) }) + autos.map { it.area() }
     }
 
     /**
@@ -797,6 +872,47 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         autos.removeAll { it.menu }
     }
 
+    /** Ekrandaki bilgi kutusunun yeri ([InfoBox]); yoksa null. */
+    private var infoBox: CropRegion? = null
+    private val infoTrack = InfoBox.Track()
+
+    /** Bilgi kutusu izlenir; en az yarısı altyazı alanının, kullanıcının ek alanının ya da telefonun içindeyse kendi alanı olmaz. */
+    private fun noteInfoBox(found: TextBox?, now: Long, avoid: List<CropRegion>) {
+        val free = infoTrack.next(found, now)?.let { CropRegion(it.top, it.bottom, it.left, it.right) }?.takeIf { box ->
+            avoid.none { other ->
+                val w = minOf(box.right, other.right) - maxOf(box.left, other.left)
+                val h = minOf(box.bottom, other.bottom) - maxOf(box.top, other.top)
+                w > 0 && h > 0 && w * h >= 0.5 * (box.right - box.left) * (box.bottom - box.top)
+            }
+        }
+        if ((free == null) != (infoBox == null)) notes.add(free?.let { InfoBox.foundLine(it) } ?: InfoBox.GONE_LINE)
+        infoBox = free
+        if (free == null) return
+        // Kutu varken ekranda menü yok: tabelalardan açılmış menü hemen biter ([noteDialogue] gibi). Harita düzeni kalır.
+        if (menu && mapHold.panel == null) {
+            menu = false
+            menuFloor = now
+            menuAnchors = emptySet()
+            autos.removeAll { it.menu }
+        }
+        // Kutunun parçalarından kurulmuş alan kalkar; kutuyu kendi alanı okur.
+        val place = padded(free)
+        autos.removeAll { auto -> auto.tiles.any { touches(it, place) } }
+    }
+
+    /** Yarım karo genişletilmiş yer: [touches] kutuya değen her karoyu verir. */
+    private fun padded(r: CropRegion): CropRegion {
+        val x = 0.5 / COLUMNS
+        val y = 0.5 / ROWS
+        return CropRegion(r.top - y, r.bottom + y, r.left - x, r.right + x)
+    }
+
+    private fun touches(index: Int, place: CropRegion): Boolean {
+        val x = (index % COLUMNS + 0.5) / COLUMNS
+        val y = (index / COLUMNS + 0.5) / ROWS
+        return x >= place.left && x <= place.right && y >= place.top && y <= place.bottom
+    }
+
     private var listAt: Long? = null
 
     /**
@@ -819,6 +935,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
 
     private fun resetLocked(): Unit = synchronized(lock) {
         listAt = null
+        infoBox = null
+        infoTrack.reset()
         for (index in 0 until TILES) tiles[index] = Tile()
         autos.clear()
         menu = false
@@ -826,6 +944,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         menuFloor = null
         dialogueAt = null
         lastSample = null
+        pageSeen.fill(null)
+        pageReach = null
         busy = false
         mapPanelSeen = null
         mapPanelNow = null
@@ -1058,36 +1178,6 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             if (darker < PAPER_CARD_RING * ring) null else written
         }
     }
-
-    /** Aday karoların bileşenleri: 4-komşuluk, ayrıca aynı satırda arada en çok bir boş karo. */
-    private fun components(candidate: BooleanArray): List<List<Int>> {
-        val seen = BooleanArray(TILES)
-        val result = mutableListOf<List<Int>>()
-        val stack = ArrayDeque<Int>()
-        for (start in 0 until TILES) {
-            if (!candidate[start] || seen[start]) continue
-            val members = mutableListOf<Int>()
-            seen[start] = true
-            stack.addLast(start)
-            while (stack.isNotEmpty()) {
-                val index = stack.removeLast()
-                members.add(index)
-                val column = index % COLUMNS
-                val row = index / COLUMNS
-                val next = intArrayOf(
-                    if (column > 0) index - 1 else -1, if (column < COLUMNS - 1) index + 1 else -1,
-                    if (column > 1) index - 2 else -1, if (column < COLUMNS - 2) index + 2 else -1,
-                    if (row > 0) index - COLUMNS else -1, if (row < ROWS - 1) index + COLUMNS else -1,
-                )
-                for (n in next) if (n >= 0 && candidate[n] && !seen[n]) {
-                    seen[n] = true
-                    stack.addLast(n)
-                }
-            }
-            result.add(members)
-        }
-        return result
-    }
 }
 
 /** Otomatik alanda okunan yazı gürültü mü (sayaç, saat, para, tek sözcüklük etiket). Windows ve Mac ile aynı kurallar. */
@@ -1113,8 +1203,11 @@ object ScreenTextNoise {
         if (letters <= 0) return false
         val odd = words.filter { word ->
             val body = word.trim { it in ".,:;!?()[]'’\"/" }
-            val mixedCase = body.split('-').any { isMixedCase(it) }
-            val mixedSymbols = body.any { it.isLetter() } && body.any { !it.isLetter() && !it.isDigit() && it !in "-'’&" }
+            val mixedCase = body.split('-', '/').any { isMixedCase(it) }
+            // Eğik çizgiyle bitişik sözcükler olağandır ("brother/soon-to-be", #1385); "brth/r" değil.
+            val slashed = body.split('/').all { part -> part.count { it.isLetter() } >= 2 }
+            val mixedSymbols = body.any { it.isLetter() } &&
+                body.any { !it.isLetter() && !it.isDigit() && it !in "-'’&" && !(it == '/' && slashed) }
             mixedCase || mixedSymbols
         }.sumOf { word -> word.count { it.isLetter() } }
         return odd > 0.3 * letters
@@ -1175,7 +1268,8 @@ object ScreenTextNoise {
  * - Satır başındaki menü simgesi okuması ("• Store", "? Help", "pi Settings") ve kısa etiketin sonundaki simge çöpü
  *   ("ADD MARKER O", "RADIO CONTROLS •") çeviriye taşınmaz; tuş adları (L3, R1) kalır.
  * - Menü dışında: yalnız büyük harfli, kısa ve gövdesiz satırlar (yer adı "KELI", yayıncı logosu "GAMING",
- *   "REPUBLIC OF") atılır; küçük harfli gövdesi olan kutunun başlığı ("ROB VICKI'S BOSS") kalır. Haritanın kartında
+ *   "REPUBLIC OF") atılır; küçük harfli gövdesi olan kutunun başlığı ("ROB VICKI'S BOSS") ve uzun paragrafın başlığı
+ *   ("CHAPTER 4") kalır. Haritanın kartında
  *   ([MissionCard]) tanınan satırlar kalır: kartın kısa ayrıntı etiketleri ("BUY IN", "RATING") atılıyor, başlıkla açıklama
  *   arasındaki satırlar düşünce kart bölünüyordu (#1717; Mac ve Windows bu süzgeci uygulamıyor).
  */
@@ -1195,8 +1289,25 @@ object AutoText {
         val median = if (heights.size >= 3) heights[heights.size / 2] else null
         return Reading(lines.filterIndexed { i, l ->
             val small = median != null && l.box != null && l.box.bottom - l.box.top < 0.5 * median && l.text.none { it.isLowerCase() }
-            (i in card || (!small && keep(l.text, menu, body))).also { kept -> if (!kept) tally?.drop("logo", l.text) }
+            (i in card || isPrompt(l.text) || (!small && (keep(l.text, menu, body) || isHeading(l, lines, place))))
+                .also { kept -> if (!kept) tally?.drop("logo", l.text) }
         })
+    }
+
+    /**
+     * Uzun düz paragrafın ([RegionWatcher.isFlat]) hemen üstünde, aynı sol hizada duran büyük harfli satır onun başlığıdır
+     * ("CHAPTER 4", okuma paneli, #1385), logo ya da yer adı değil. Mac ve Windows bu süzgeci uygulamıyor, çeviriyor.
+     */
+    private fun isHeading(line: TextLine, lines: List<TextLine>, place: TextBox?): Boolean {
+        val box = line.box ?: return false
+        if (place == null || line.text.count { it.isLetter() } < 4) return false
+        val aspect = (place.right - place.left) * 16 / maxOf(1e-6, (place.bottom - place.top) * 9)
+        val below = lines.filter { it.box != null && it.box.top >= box.bottom && it.text.any(Char::isLowerCase) }.sortedBy { it.box!!.top }
+            .take(RegionWatcher.FLAT_ROWS)
+        val first = below.firstOrNull()?.box ?: return false
+        val height = first.bottom - first.top
+        return first.top - box.bottom <= 3 * height && abs(first.left - box.left) * aspect <= RegionWatcher.FLAT_LEFT * height &&
+            RegionWatcher.isFlat(below, aspect)
     }
 
     private fun isLatin(c: Char) = c in 'A'..'Z' || c in 'a'..'z' || c in "ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝàáâãäåçèéêëìíîïñòóôõöùúûüýÿĞğİıŞş"
@@ -1255,6 +1366,20 @@ object AutoText {
         }
         text = cleaned
         return line.copy(text = text, box = box, words = null, icons = null)
+    }
+
+    /**
+     * Tuş ipucu ("THROW (R2)", "RECENTER L3", "DROP", "PUT DOWN", simgeli "DIVE ￼"): kısa ve büyük harfli olsa da logo ya da
+     * yer adı değildir, atılmaz. #1897 (CS-6C2Y28, Android beta.131, GTA 6, "Tuş ipuçlarını da çevir" açık): sağ alttaki
+     * tuş ipuçları menü dışında bu süzgeçte atılıyor, hiç çevrilmiyordu; Mac ve Windows otomatik alanda tuşlu etiketleri
+     * zaten tutuyor. Ölçüt: simge işareti, tuş adıyla ipucu kalıbı ([ButtonPrompts.isPrompt], [ButtonPrompts.isBarPiece]) ya da
+     * arayüz sözlüğündeki bir komut ([UiCommands.translateCommand]).
+     */
+    internal fun isPrompt(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.none { it.isLetter() }) return false
+        return ButtonIcons.MARKER in trimmed || ButtonPrompts.isPrompt(trimmed) || ButtonPrompts.isBarPiece(trimmed) ||
+            UiCommands.translateCommand(trimmed) != null
     }
 
     private fun keep(text: String, menu: Boolean, body: Boolean): Boolean {

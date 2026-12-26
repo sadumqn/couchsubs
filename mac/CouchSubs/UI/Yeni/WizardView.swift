@@ -27,6 +27,8 @@ struct WizardView: View {
         .dsMotionGate(translating: model.isRunning)
         .environment(\.dsMotionOff, !model.settings.transitionAnimations)
         .newLook()
+        // TV'nin kodu sihirbazın her adımında onaylanabilir ("Deneyelim" eşleştirmeyi açıyor ama pencere yalnız ana ekrandaydı).
+        .tvPairingAlert(model, shown: model.step != .tv)
     }
 }
 
@@ -176,7 +178,8 @@ private struct WizardFrame: View {
             VStack(alignment: .leading, spacing: DS.space("xl")) {
                 DSPageTitle(eyebrow: WizardText.eyebrow(model.step, xbox: model.isXbox),
                             title: WizardText.title(model.step, xbox: model.isXbox),
-                            message: WizardText.message(model.step, xbox: model.isXbox, hasTV: model.hasTV))
+                            message: WizardText.message(model.step, xbox: model.isXbox, hasTV: model.hasTV,
+                                                        onTV: model.settings.output.showsOnTV))
                 StepBody().frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .padding(.horizontal, DS.space("wizardSide"))
@@ -279,6 +282,8 @@ private struct WizardFooter: View {
             if model.isXbox { model.useXboxWindow() } else { model.useCaptureWindow() }
             return
         }
+        // Konsol kartı seçildi: önceki kurulumdan kalan pencereden okuma da konsola döner.
+        if model.step == .welcome { model.useConsolePicture() }
         model.advance()
     }
 }
@@ -317,7 +322,7 @@ enum WizardText {
         }
     }
 
-    static func message(_ step: AppModel.Step, xbox: Bool, hasTV: Bool) -> LocalizedStringKey {
+    static func message(_ step: AppModel.Step, xbox: Bool, hasTV: Bool, onTV: Bool = true) -> LocalizedStringKey {
         switch step {
         case .welcome: "CouchSubs gets the picture from the console over your local network. Nothing is installed on your console."
         case .secondAccount, .psnLogin:
@@ -328,7 +333,8 @@ enum WizardText {
                         : "We're looking for TVs on the network. Choose yours and CouchSubs installs its app on the TV by itself."
         case .hdmi: "CouchSubs opens this input on the TV to show subtitles over the game. If the wrong input is chosen, the screen stays black."
         case .betterTranslation, .done: "If you like, add a free Gemini key. Without it the free translation is used; you can also add it later in Settings."
-        case .test: "We test each part one by one. You should see a sample Turkish subtitle on the TV."
+        case .test: onTV ? "We test each part one by one. You should see a sample Turkish subtitle on the TV."
+                         : "We test each part one by one. You should see a sample Turkish subtitle on this screen."
         }
     }
 
@@ -378,14 +384,14 @@ private struct StepBody: View {
     }
 }
 
-/// 01 · Konsol: üç seçenek kartı (PlayStation 5, Xbox Series, Oyun Penceresi).
+/// 01 · Konsol: üç seçenek kartı (PS5 / PS4, Xbox Series, Oyun Penceresi).
 private struct ConsoleChoiceStep: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var choice = WelcomeChoice.shared
 
     var body: some View {
         HStack(spacing: DS.space("l")) {
-            option(symbol: "playstation.logo", tone: .sky, title: "PlayStation 5", sub: "With Remote Play", selected: !model.isXbox && !choice.window) {
+            option(symbol: "playstation.logo", tone: .sky, title: "PS5 / PS4", sub: "With Remote Play", selected: !model.isXbox && !choice.window) {
                 choice.window = false
                 model.choosePlatform(.playstation)
             }
@@ -522,7 +528,7 @@ struct QRCodeView: View {
 }
 
 /// 03–04 · PS5'e Bağlan: bulunan PS5'ler kart kart; 10 sn'de bulunamazsa ipuçları, "Neyin Eksik Olduğunu Denetle" ve
-/// elle IP. Sağda bağlantı adımları ve 8 haneli kod (PS5'te Ayarlar › Sistem › Uzaktan Oynama › Cihazı Eşleştir).
+/// elle IP; arama kartının altında ana hesap uyarısı. Sağda bağlantı adımları ve 8 haneli kod (PS5'te Ayarlar › Sistem › Uzaktan Oynama › Cihazı Eşleştir).
 private struct ConnectPS5Step: View {
     @EnvironmentObject private var model: AppModel
     @State private var consoles: [ConsoleInfo] = []
@@ -557,8 +563,14 @@ private struct ConnectPS5Step: View {
                             back: { self.checks = nil })
         } else {
             HStack(alignment: .top, spacing: DS.space("l")) {
-                VStack(spacing: DS.space("l")) { searchCard; if tips && consoles.isEmpty { tipsCard } }
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: DS.space("l")) {
+                    searchCard
+                    // Uyarı arama kartının hemen altında: kod alanı ve "Bağlan" ile birlikte 1200 × 760 pencerede kaydırmadan
+                    // görünür (eskiden sağ kartın en altındaydı).
+                    DSCallout(text: "Always start the game on the PS5 with your main account. CouchSubs only watches the picture and never touches the game.")
+                    if tips && consoles.isEmpty { tipsCard }
+                }
+                .frame(maxWidth: .infinity)
                 connectionCard.frame(width: 380)
             }
             .task { await search() }
@@ -650,20 +662,24 @@ private struct ConnectPS5Step: View {
                                     state: stepPhase(done: linked, current: found)),
             ]
             DSStepTimeline(steps: steps)
-            Text("Turn on the PS5. As the second user, open Settings › System › Remote Play › Pair Device and enter the 8-digit code shown there.")
-                .dsMuted().padding(.top, DS.space("xs"))
-            // PS4'te eşleştirme menüsü başka yerde.
-            Text("On a PS4: Settings › Remote Play Connection Settings › Add Device, with the second account.").dsMuted()
-            TextField("8-digit code", text: Binding(get: { pin }, set: { pin = $0; if !$0.isEmpty { paired = false } }), prompt: Text(verbatim: "12345678"))
-                .textFieldStyle(DSTextFieldStyle(mono: true))
-                .onSubmit { Task { await register() } }
+            // Kod alanı ve düğmesi çizelgenin hemen altında, yan yana: 1200 × 760 pencerede kaydırmadan görünür (Windows aynı).
+            DSUnit(title: "8-digit code") {
+                HStack(spacing: DS.space("xs")) {
+                    TextField("8-digit code", text: Binding(get: { pin }, set: { pin = $0; if !$0.isEmpty { paired = false } }), prompt: Text(verbatim: "12345678"))
+                        .textFieldStyle(DSTextFieldStyle(mono: true))
+                        .onSubmit { Task { await register() } }
+                    if !paired {
+                        Button(working ? "Connecting…" : "Connect") { Task { await register() } }
+                            .buttonStyle(DSButtonStyle(kind: .primary, busy: working))
+                            .fixedSize()
+                            .disabled(working || host.isEmpty || pin.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+            }
+            .padding(.top, DS.space("xs"))
             if paired {
                 // "Eşleşti" başarı anı (ışın + yaylı tik, ≤ 1 sn; hareket azaltılmışsa yalnız tik).
                 DSSuccessMoment(title: "Paired")
-            } else {
-                Button(working ? "Connecting…" : "Connect") { Task { await register() } }
-                    .buttonStyle(DSButtonStyle(kind: .primary, fullWidth: true, busy: working))
-                    .disabled(working || host.isEmpty || pin.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if let error {
                 DSErrorBox(title: LocalizedStringKey(ConsoleKind.label(errorKind, String(localized: "Couldn't connect to the PS5"))),
@@ -672,8 +688,9 @@ private struct ConnectPS5Step: View {
                     Button("Check What's Missing") { Task { await runChecks() } }.buttonStyle(DSButtonStyle(kind: .compact))
                 }
             }
-            DSCallout(text: "Always start the game on the PS5 with your main account. CouchSubs only watches the picture and never touches the game.")
-                .padding(.top, DS.space("s"))
+            // Kodun nereden alınacağı: PS5'te ve (menüsü başka yerde olan) PS4'te ikinci hesapla.
+            Text("Turn on the PS5. As the second user, open Settings › System › Remote Play › Pair Device and enter the 8-digit code shown there.").dsMuted()
+            Text("On a PS4: Settings › Remote Play Connection Settings › Add Device, with the second account.").dsMuted()
         }
     }
 
@@ -939,68 +956,102 @@ private struct HDMIStep: View {
     }
 }
 
-/// 08 · Deneyelim: bağlantı, görüntü, çeviri ve TV ayrı ayrı denenir; örnek altyazı gönderilir, görülünce kurulum biter.
+/// 08 · Deneyelim: konsola ulaşma, çeviri ve altyazının görünmesi sırayla gerçekten denenir (`AppModel.runConnectionTest`);
+/// tik yalnız denemesi başarılı olan satırda. Örnek altyazı görülünce kurulum biter.
 private struct TryItStep: View {
     @EnvironmentObject private var model: AppModel
-    @State private var sent = false
-    @State private var testing = false
+    /// "Görmüyorum" (altyazı bu bilgisayardayken): pencerenin nerede aranacağı yazılır, yer ayarı açılır.
+    @State private var notSeen = false
 
-    private var onComputer: Bool { model.settings.output == .computer }
+    /// Altyazı TV'ye gidiyor mu; gitmiyorsa bu bilgisayarda aranır.
+    private var onTV: Bool { model.settings.output.showsOnTV }
+    private var tried: Bool {
+        switch model.connectionTest.subtitle {
+        case .waiting, .running: false
+        case .passed, .failed: true
+        }
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: DS.space("l")) {
             DSCard(spacing: DS.space("xs"), scrolls: false) {
-                let picture = model.console != nil || model.readsCaptureWindow || model.isXbox
-                let translation = model.translatorStatus == .ready
-                let shown = sent && (onComputer || model.tvClients > 0)
-                let consoleName: String = model.console.map { $0.name.isEmpty ? "PS5" : $0.name } ?? model.pictureSourceName
-                let engineName: String = model.settings.translationEngine == .free ? String(localized: "Free Translation")
-                    : model.settings.translationEngine.displayName
-                let screenName: String = model.tv?.name ?? String(localized: "This Mac")
-                let consoleTitle: LocalizedStringKey = model.isXbox ? "Xbox · Beta" : "PS5 Connection"
-                let screenTitle: LocalizedStringKey = onComputer ? "Subtitle on This Screen" : "TV Shows the Subtitle"
-                let steps: [DSStepTimeline.Step] = [
-                    DSStepTimeline.Step(title: consoleTitle, detail: LocalizedStringKey(consoleName), state: stepPhase(done: picture, current: true)),
-                    DSStepTimeline.Step(title: "Translation Working", detail: LocalizedStringKey(engineName),
-                                        state: stepPhase(done: translation, current: picture)),
-                    DSStepTimeline.Step(title: screenTitle, detail: LocalizedStringKey(screenName),
-                                        state: stepPhase(done: shown, current: picture && translation)),
-                ]
                 DSStepTimeline(steps: steps)
-                Button(testing ? "Testing…" : sent ? "Try Again" : "Send Test Subtitle") {
-                    Task {
-                        testing = true
-                        await model.testSubtitle()
-                        sent = true
-                        testing = false
-                    }
+                Button(model.testingConnection ? "Testing…" : tried ? "Try Again" : "Start the Test") {
+                    notSeen = false
+                    Task { await model.runConnectionTest() }
                 }
-                .buttonStyle(DSButtonStyle(kind: sent ? .secondary : .primary, fullWidth: true, busy: testing))
-                .disabled(testing)
+                .buttonStyle(DSButtonStyle(kind: tried ? .secondary : .primary, fullWidth: true, busy: model.testingConnection))
+                .disabled(model.testingConnection)
                 .padding(.top, DS.space("s"))
-                if !onComputer { HintText(text: LocalizedStringKey(TVOpenText.wizardNote)) }
+                if onTV { HintText(text: LocalizedStringKey(TVOpenText.wizardNote)) }
             }
             .frame(maxWidth: .infinity)
             DSCard(scrolls: false) {
                 DSPerdePreview(speaker: "Lucia:", line: "Hazır olduğunda haber ver, gidiyoruz.", textSize: 15)
                 DSButtonStack {
-                    Text(onComputer ? "Do you see this subtitle on the screen?" : "Do you see this subtitle on the TV?").font(.dsBodyStrong)
+                    Text(onTV ? "Do you see this subtitle on the TV?" : "Do you see this subtitle on the screen?").font(.dsBodyStrong)
                     Button("Yes, I See It") {
                         model.commitOverlayEdit()
                         model.advance()
                     }
                     .buttonStyle(DSButtonStyle(kind: .primary, fullWidth: true))
-                    .disabled(!sent)
-                    Button("I Don't See It") { model.step = .tv }
-                        .buttonStyle(DSButtonStyle(kind: .secondary, fullWidth: true))
-                        .disabled(!sent)
-                    if onComputer {
+                    .disabled(!tried)
+                    Button("I Don't See It") {
+                        // TV kurulumu yalnız altyazı TV'ye gidiyorsa açılır; bilgisayarda pencere öne gelir ve taşınır.
+                        if onTV {
+                            model.step = .tv
+                        } else {
+                            notSeen = true
+                            model.overlayAdjusting = true
+                        }
+                    }
+                    .buttonStyle(DSButtonStyle(kind: .secondary, fullWidth: true))
+                    .disabled(!tried)
+                    if model.settings.output == .computer {
                         Button("Position the Subtitles") { model.overlayAdjusting = true }
                             .buttonStyle(DSButtonStyle(kind: .secondary, fullWidth: true))
                     }
                 }
+                if notSeen {
+                    HintText(text: "The subtitle window may be on another display or behind a window. It's in position mode now: drag it to where you want.")
+                }
             }
             .frame(width: 380)
+        }
+        .onAppear { model.resetConnectionTest() }
+    }
+
+    private var steps: [DSStepTimeline.Step] {
+        let test = model.connectionTest
+        let source = model.readsWindowSource || model.isXbox ? nil : model.console.map { $0.name.isEmpty ? $0.kind.displayName : $0.name }
+        let engine = model.settings.usesPackOnlySubtitles ? String(localized: "Game Packs")
+            : model.onlineTranslationActive ? model.settings.onlineEngine.displayName : String(localized: "Free Translation")
+        let screen = onTV ? model.tv?.name ?? "TV" : String(localized: "This Mac")
+        let sourceTitle: LocalizedStringKey = model.readsWindowSource ? "Game Window" : model.isXbox ? "Xbox · Beta" : "PS5 Connection"
+        let marks = test.marks
+        return [
+            DSStepTimeline.Step(title: sourceTitle, detail: detail(source ?? model.pictureSourceName, test.picture), state: phase(marks[0])),
+            DSStepTimeline.Step(title: "Translation Working", detail: detail(engine, test.translation), state: phase(marks[1])),
+            DSStepTimeline.Step(title: onTV ? "TV Shows the Subtitle" : "Subtitle on This Screen", detail: detail(screen, test.subtitle),
+                                state: phase(marks[2])),
+        ]
+    }
+
+    private func phase(_ mark: ConnectionTest.Mark) -> DSStepTimeline.Phase {
+        switch mark {
+        case .done: .done
+        case .current: .current
+        case .todo: .todo
+        }
+    }
+
+    /// Satırın altı: ad ve denemenin durumu; olmadıysa nedeni.
+    private func detail(_ name: String, _ outcome: ConnectionTest.Outcome) -> LocalizedStringKey {
+        switch outcome {
+        case .waiting: LocalizedStringKey(name + " · " + String(localized: "Not tested yet"))
+        case .running: LocalizedStringKey(name + " · " + String(localized: "Testing…"))
+        case .passed: LocalizedStringKey(name)
+        case .failed(let reason): LocalizedStringKey(reason)
         }
     }
 }

@@ -23,10 +23,14 @@ public static class StoreKeys
     public const string Tv = "tv";
     /// <summary>PS5'in adına göre son seçilen oyun ("Hangi oyunu oynuyorsunuz?" kartının ilk önerisi).</summary>
     public const string LastGames = "lastGames";
+    /// <summary>Kapatılan oyun paketlerinin kimlikleri (Mac ve telefonlarda da "disabledPacks").</summary>
+    public const string DisabledPacks = "disabledPacks";
     public const string TvKey = "tvKey";
     public const string TvDevKey = "tvDevKey";
     /// <summary>Samsung ve Android TV'ye CouchSubs'ın kurduğu sürüm (LG'de sürüm TV'den okunur).</summary>
     public const string TvAppVersion = "tvAppVersion";
+    /// <summary><see cref="TvAppVersion"/>'daki Android TV kopyası TV'nin Play Store'undan mı (bkz. TvAppRecord; #1809).</summary>
+    public const string TvAppFromPlay = "tvAppFromPlay";
     /// <summary>TV uygulamasının daha önce bağlandığı Samsung TV'nin adresi (bkz. SamsungAppKnowledge).</summary>
     public const string TvAppSeen = "tvAppSeen";
     /// <summary>LG geliştirici modu süresinin son uzatıldığı an.</summary>
@@ -114,7 +118,11 @@ public sealed record OverlayBounds(double Left, double Top, double Width)
 }
 
 /// <summary>Bağlı bir ekran: aygıt adı ve tüm ekranları kapsayan düzlemdeki alanı (WPF birimiyle).</summary>
-public readonly record struct DisplayArea(string Name, ScreenArea Area);
+public readonly record struct DisplayArea(string Name, ScreenArea Area)
+{
+    /// <summary>Görev çubuğu dışında kalan çalışma alanı; okunamadıysa boş (<see cref="ScreenArea.IsUsable"/> false).</summary>
+    public ScreenArea Work { get; init; }
+}
 
 /// <summary>
 /// Ayarlardaki çeviri motoru seçimi. Ücretsiz olan cihaz üstü modeldir; bulut motorları kullanıcının kendi anahtarıyla
@@ -179,6 +187,11 @@ public static class TranslationEngines
         {
             OnlineKeyState.Valid => text["It works."],
             OnlineKeyState.Invalid => text.Format("%@ did not accept this key. Copy it again from your account page.", name),
+            // Gemini'nin ücretsiz anahtarında bakiye yoktur; "bakiye kalmadı" ödeme sorunu sanılıyordu. Günlük sınır Pasifik
+            // gece yarısında yenilenir (QuotaHold), saati bilgisayarın saat diliminde yazılır. Mac/iPhone ve Android aynı.
+            OnlineKeyState.QuotaExceeded when engine == TranslationEngine.Gemini =>
+                text.Format("Your %1$@ key has reached its usage limit. A free key's daily limit renews every day at %2$@.",
+                    name, QuotaHold.ClockText(QuotaHold.NextPacificMidnight(DateTimeOffset.UtcNow))),
             OnlineKeyState.QuotaExceeded => text.Format("Your %@ account has no credit left or has reached its limit.", name),
             OnlineKeyState.ModelRejected => text.Format("%@ did not accept the request. Choose the other model or try again later.", name),
             OnlineKeyState.Busy => text.Format("%@ is busy or did not answer in time. Try again in a moment, or choose the faster model.", name),
@@ -367,6 +380,48 @@ public static class SessionSummary
     /// SessionLogSummary.of aynı.
     /// </summary>
     public static string Packs(UserSettings settings) => PackLogSummary.Line(settings.SourceLanguage, settings.GamePacks);
+
+    /// <summary>
+    /// Altyazının nerede gösterildiği ve yerinde çevirilerin oyun penceresinin üstünde çizilip çizilmediği ("oturum başladı"
+    /// satırı; CS-BZR3ZC: "çeviriler görünmüyor" günlüğünde ikisi de yoktu). Mac SubtitleLog.outputSummary aynı; telefonlarda yok.
+    /// </summary>
+    public static string Output(UserSettings settings)
+    {
+        var place = settings.Output switch
+        {
+            SubtitleOutput.Computer => "bu bilgisayar",
+            SubtitleOutput.Both => "TV ve bu bilgisayar",
+            SubtitleOutput.Obs => "OBS",
+            _ => "TV",
+        };
+        return $"altyazı: {place}, yerinde çeviriler oyun penceresinin üstünde: {(settings.InPlaceOverGameWindow ? "açık" : "kapalı")}";
+    }
+
+    /// <summary>
+    /// Hangi yazı tanımanın okuduğu (#1913, Metro 2033 Redux: günlükten Windows'un mu gelişmiş okuyucunun mu okuduğu
+    /// anlaşılamıyordu; bozuk okumaların kaynağı ayrılamadı). Gelişmiş seçili ama açılamadıysa (model yok ya da ekran kartı
+    /// oturumu kurulamadı) ya da bu bilgisayarda yavaş bulunduysa (#1958) Windows'unki okur; oturum sırasında bırakılması
+    /// FallbackTextReader'ın kendi satırıyla. Yalnız Windows'ta seçim var; Mac/iPhone/Android'de tek okuyucu.
+    /// Oyun dilinin Windows yazı tanıma paketi yoksa kullanıcının başka bir dili okur ve harfler karışır (#1958); o zaman
+    /// okuyan dil de yazılır: "Windows (en paketi yok, tr okuyor)".
+    /// </summary>
+    /// <param name="sourceLanguage">Oyunun dili.</param>
+    /// <param name="recognizerLanguage">Okuyucunun gerçek dili (<see cref="ITextReader.RecognizerLanguage"/>); bilinmiyorsa null.</param>
+    /// <param name="device">Gelişmiş okuyucunun çalıştığı yer (<see cref="FallbackTextReader.Device"/>); bilinmiyorsa null.</param>
+    /// <param name="advancedSlow">Gelişmiş okuyucu bu bilgisayarda yavaş bulunduğu için Windows'unki okuyor.</param>
+    public static string Ocr(OcrEngine selected, bool advancedActive, string sourceLanguage = "en", string? recognizerLanguage = null,
+                             string? device = null, bool advancedSlow = false)
+    {
+        if (advancedActive) return device is null ? "yazı tanıma: gelişmiş" : $"yazı tanıma: gelişmiş ({device})";
+        var notes = new List<string>(2);
+        if (selected == OcrEngine.Advanced)
+            notes.Add(advancedSlow ? "gelişmiş seçili ama bu bilgisayarda yavaş kaldı" : "gelişmiş seçili ama açılamadı");
+        if (recognizerLanguage is { Length: > 0 } actual && !Primary(actual).Equals(Primary(sourceLanguage), StringComparison.OrdinalIgnoreCase))
+            notes.Add($"{Primary(sourceLanguage)} paketi yok, {Primary(actual)} okuyor");
+        return notes.Count == 0 ? "yazı tanıma: Windows" : $"yazı tanıma: Windows ({string.Join("; ", notes)})";
+
+        static string Primary(string tag) => tag.Split('-')[0];
+    }
 
     /// <summary>Günlük paylaşımının ayar satırı: <see cref="ScreenText"/>, <see cref="ScreenTextKinds"/> ve <see cref="Packs"/>.</summary>
     public static string Header(UserSettings settings) => $"{ScreenText(settings)}, {ScreenTextKinds(settings)}, {Packs(settings)}";
@@ -913,6 +968,9 @@ public sealed record XboxLoginChallenge(string Code, Uri Url, int ExpiresIn);
 public interface IXboxService
 {
     event Action<string>? TokenUpdated;
+    /// <summary>Microsoft yenileme jetonu kesin reddedildi (<see cref="MicrosoftSignIn"/>, #1910): kayıtlı jeton silinmeli,
+    /// yeniden giriş istenmeli.</summary>
+    event Action? SignInExpired { add { } remove { } }
     void Clear();
     /// <summary>Güncelleme yardımcı süreçleri kapatmadan önce açık oturum kapatılır (en çok <see cref="XboxCloseWait.ExitLimit"/>).</summary>
     void CloseSessionsForUpdate() { }
@@ -976,6 +1034,11 @@ public interface IAppServices
     /// <summary>Bu bilgisayarda açık olan Remote Play uygulamasının adı (PS Remote Play ya da chiaki-ng); yoksa null. Yalnız
     /// günlük için sorulur: CouchSubs o uygulamaya dokunmaz.</summary>
     string? RunningRemotePlayApp() => null;
+    /// <summary>Seçilen Remote Play uygulaması açık mı (Bağlantı Testi; hangisi açıksa seçildiyse ikisinden biri).</summary>
+    bool RemotePlayWindowOpen(RemotePlayApp app) => RunningRemotePlayApp() is not null;
+    /// <summary>Kayıtlı konsol ağda yanıt veriyor mu (Bağlantı Testi; dinlenme modunda da yanıt verir).</summary>
+    async Task<bool> ConsoleAnswersAsync(RegisteredConsole console) =>
+        (await DiscoverConsolesAsync()).Any(found => ConsoleIdentity.IsRegistered(found, console));
     /// <param name="appConnected">TV uygulaması bilgisayara bağlı mı (Samsung'da bağlıyken TV'ye dokunulmaz).</param>
     /// <param name="onMoved">TV ağda yeni bir adreste bulununca çağrılır.</param>
     /// <param name="onKey">TV bağlantıda yeni jeton verdi (Samsung); saklanır.</param>
@@ -1094,10 +1157,10 @@ public interface IAppServices
     /// <summary>Oyun dili için yazı tanıyıcı; bilgisayarda hiç OCR dili yoksa null.</summary>
     ITextReader? MakeReader(string language);
     /// <summary>
-    /// Altyazı okuyucusu: <paramref name="engine"/> gelişmişse ve modeli kuruluysa PP-OCRv6, değilse
-    /// <see cref="MakeReader(string)"/>.
+    /// Altyazı okuyucusu: <paramref name="engine"/> gelişmişse, modeli kuruluysa ve <paramref name="guard"/> onu bu
+    /// bilgisayarda bırakmadıysa PP-OCRv6 (<see cref="FallbackTextReader"/> içinde), değilse <see cref="MakeReader(string)"/>.
     /// </summary>
-    ITextReader? MakeReader(string language, OcrEngine engine) => MakeReader(language);
+    ITextReader? MakeReader(string language, OcrEngine engine, AdvancedReaderGuard guard) => MakeReader(language);
     /// <summary>Gelişmiş yazı tanımanın modeli; bu derlemede yoksa null.</summary>
     IOcrModel? AdvancedOcr => null;
     /// <summary>
@@ -1148,6 +1211,11 @@ public interface IAppServices
     PackUpdater? PackUpdates => null;
     /// <summary>Altyazı geçmişinin dosyası (%LOCALAPPDATA%\CouchSubs\history.json); testlerde null (diske yazılmaz).</summary>
     string? HistoryFile => null;
+    /// <summary>
+    /// Gelişmiş yazı tanımanın bıraktığı ekran kartları (%LOCALAPPDATA%\CouchSubs\ekran-karti.json, #1966); null ise karar
+    /// yalnız bellekte tutulur.
+    /// </summary>
+    GraphicsCardGuard? GraphicsCards => null;
 }
 
 /// <param name="Launched">false ise TV uygulaması açılamadı; büyük olasılıkla TV'de kurulu değil.</param>
@@ -1175,7 +1243,8 @@ public enum TvAppKind { Unknown, Working, UpToDate, DevModeOff, NeedsPassphrase,
 /// <param name="ComputerAddress">HostPcMismatch'te TV'nin göreceği bu bilgisayar adresi.</param>
 /// <param name="Hosts">ChooseAndroidTv'de bulunan TV'lerin adresleri.</param>
 /// <summary>TV'ye bağlı uygulama bu cihazdaki TV paketinden eski (#884, #891).</summary>
-public sealed record TvAppOutdated(string Installed, string Bundled)
+/// <param name="FromPlay">TV uygulaması Google Play'den kurulmuş (TV 0.9.149+ bildirir): güncellemesi TV'deki Play Store'dan.</param>
+public sealed record TvAppOutdated(string Installed, string Bundled, bool FromPlay = false)
 {
     /// <summary>0.9.69'den eski TV uygulamaları sürüm bildirmez; ekranda böyle görünür.</summary>
     public const string Unreported = "< 0.9.69";

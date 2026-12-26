@@ -11,6 +11,8 @@ struct TVInstallScreen: View {
     @EnvironmentObject private var model: PhoneModel
     /// Ana ekrandaki "TV uygulamasını güncelle": o TV'nin kurulumu kendiliğinden başlar.
     var update: TVAppUpdate?
+    /// Altyazı hedefi ekranındaki "Android TV / Google TV" satırı: ekran o markayla açılır.
+    var preferred: TVBrand?
     /// Kurulum bitince "Ana ekrana geç" (Android'deki onDone); verilmezse ekran kapanır.
     var onDone: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
@@ -56,7 +58,7 @@ struct TVInstallScreen: View {
         .task {
             guard brand == nil else { return }
             // Marka: güncellenen TV, bu telefonun kurduğu TV, eşlenen TV; yoksa ağda ilk görülen TV.
-            if let known = update?.brand ?? model.installedTVApp?.brand ?? model.tv?.brand {
+            if let known = update?.brand ?? preferred ?? model.installedTVApp?.brand ?? model.tv?.brand {
                 brand = known
             } else {
                 brand = await model.discoverTVs().first?.brand ?? .samsung
@@ -195,6 +197,8 @@ struct SamsungInstallSection: View {
         InstallSteps(title: TVText.stepsTitle, steps: [TVText.step1, TVText.step2, TVText.step3],
                      highlight: phoneAddress(near: host) ?? TVText.phoneIpUnknown, after: [TVText.step4])
         InfoBox(text: TVText.signinNote, tone: Mobile.Palette.secondary)
+        // Mac ve Windows'taki Samsung TV kartıyla aynı not (Anynet+ / HDMI-CEC, CS-NP2RR2).
+        InfoBox(text: TVText.sourceSwitch, tone: Mobile.Palette.secondary)
         InstallResult(phase: phase)
         Group {
             if phase.isDone {
@@ -243,11 +247,11 @@ struct SamsungInstallSection: View {
         guard !typedTarget.isEmpty else { return }
         phase = .working(.connecting)
         working = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        model.installStarted()
         Task {
             defer {
                 working = false
-                UIApplication.shared.isIdleTimerDisabled = false
+                model.installEnded()
             }
             // Kayıtlı TV'nin adresi hiç yanıt vermiyorsa TV ağda yeniden aranır; bulunursa kurulum yeni adresle sürer (LG ile aynı).
             guard let target = await model.relocateForInstall(host: typedTarget, brand: .samsung) else {
@@ -311,7 +315,8 @@ struct SamsungInstallSection: View {
         case .certificateRejected: TVText.errRejected
         case .tvClockWrong: TVText.errClock
         case .packageBlocked: TVText.errBlocked
-        case .connectionLost: TVText.errConnection
+        // TV kurulum sırasında HDMI-CEC yüzünden başka kaynağa geçerse bağlantı kopar (Mac ve Windows ile aynı).
+        case .connectionLost: TVText.errConnection + "\n\n" + TVText.sourceSwitch
         case .installFailed: TVText.errFailed
         case .foreignApp: TVText.foreignMessage
         }
@@ -382,12 +387,57 @@ struct AndroidTVInstallSection: View {
     @State private var phase = TVInstallPhase.idle
     @State private var replaceNeeded = false
     @State private var foreignApp = false
+    /// TV'de TV'nin Play Store'undan kurulmuş, çalışan kopyanın sürümü: telefon ona dokunmaz, beklemez de. Kullanıcı ana ekrana
+    /// döner ya da kopyayı kaldırıp bu telefonunkini kurar (#1809; Android'deki AndroidState.StoreCopy ile aynı).
+    @State private var storeCopy: String?
     /// 5555'e bağlanılamadı: "Kablosuz hata ayıklamayla dene" gösterilir (GitHub #478).
     @State private var offerWireless = false
     @State private var started = false
 
+    /// Kullanıcı "Play Store yok mu? Hata ayıklamayla kur"a bastı.
+    @State private var showDebug = false
+    /// "TV'de kurdum, devam" sürüyor / altyazı sunucusu açılamadı.
+    @State private var storeWorking = false
+    @State private var storeFailed = false
+
+    /// Önerilen yol TV'nin Play Store'u (22 Ara); hata ayıklama bölümü güncellemeden ya da hata ayıklamayla kurulmuş TV'den
+    /// gelindiyse açık başlar (Android'deki AndroidTvSetup.opensDebugPath ile aynı).
+    private var debugPath: Bool {
+        AndroidTVSetup.opensDebugPath(fromUpdate: update != nil, hasInstalledTV: model.installedTVApp?.brand == .androidTV) || showDebug
+    }
+
     var body: some View {
-        InstallIntro(body1: TVText.androidBody, note: TVText.androidNote)
+        InstallIntro(body1: TVText.androidBody, note: TVText.androidPlayNote)
+        InstallSteps(title: TVText.androidPlayTitle, steps: [TVText.androidPlayStep1, TVText.androidPlayStep2, TVText.androidPlayStep3])
+        if debugPath {
+            debugSection
+        } else {
+            Button(TVText.androidDebugOpen) { showDebug = true }.buttonStyle(.mobileSecondary)
+            if storeFailed { MobileNote(text: TVText.serverFailed) }
+            Button(TVText.androidPlayDone) {
+                storeFailed = false
+                storeWorking = true
+                Task {
+                    do {
+                        try await model.tvAppInstalledFromStore()
+                        onDone()
+                    } catch {
+                        InstallLog.shared.write("TV kurulumu (Android TV): altyazı sunucusu açılamadı: \(error)")
+                        storeFailed = true
+                    }
+                    storeWorking = false
+                }
+            }
+            .buttonStyle(.mobilePrimary)
+            .disabled(storeWorking)
+        }
+    }
+
+    @ViewBuilder private var debugSection: some View {
+        Group {
+            SectionTitle(LocalizedStringKey(TVText.androidDebugTitle))
+            Text(verbatim: TVText.androidNote).dsMuted()
+        }
         InstallListTitle(text: TVText.androidTvs, searching: candidates == nil)
         if let candidates {
             if candidates.isEmpty { MobileNote(text: TVText.androidNone) }
@@ -424,6 +474,8 @@ struct AndroidTVInstallSection: View {
             // Eskiden yalnız genel "TV yanıt vermedi" yazısı vardı; 5555 kapalı TV'de çözüm kablosuz hata ayıklamadır.
             InstallErrorBox(text: TVText.androidErrLegacyClosed)
             Button(TVText.androidTryWireless) { switchToWireless() }.buttonStyle(.mobileSecondary)
+        } else if let storeCopy, !phase.isWorking {
+            MobileNote(text: TVText.androidStoreCopy(storeCopy), tone: Mobile.Palette.secondary)
         } else {
             InstallResult(phase: phase)
         }
@@ -431,7 +483,7 @@ struct AndroidTVInstallSection: View {
             Button(TVText.androidReplace) { install(allowReplace: true) }.buttonStyle(.mobileDestructive)
         }
         Group {
-            if phase.isDone {
+            if phase.isDone || (storeCopy != nil && !phase.isWorking) {
                 Button(TVText.goHome, action: onDone).buttonStyle(.mobilePrimary)
             } else {
                 Button(phase == .idle || phase.isWorking ? TVText.button : TVText.retry) { install() }
@@ -492,14 +544,15 @@ struct AndroidTVInstallSection: View {
         let selectedPairing = pairing
         let usedWireless = wireless
         replaceNeeded = false
+        storeCopy = nil
         offerWireless = false
         phase = .working(pairing != nil ? .pairing : .connecting)
         working = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        model.installStarted()
         Task {
             defer {
                 working = false
-                UIApplication.shared.isIdleTimerDisabled = false
+                model.installEnded()
             }
             // Kayıtlı Android TV'nin adresi hiç yanıt vermiyorsa ağda hata ayıklaması açık TV aranır (LG ve Samsung ile aynı).
             // Kablosuz hata ayıklamada port TV'den yazıldığı için adres değiştirilmez.
@@ -585,9 +638,18 @@ struct AndroidTVInstallSection: View {
                                          replaceForeign: replaceForeign)
                 }, progress: { step in if phase.isWorking { phase = .working(step) } })
                 phase = .done(version: result.version, installed: result.installed)
-                await model.tvAppInstalled(brand: .androidTV, host: target.0, port: target.1 == AdbConnection.defaultPort ? nil : target.1, version: result.version)
+                await model.tvAppInstalled(brand: .androidTV, host: target.0, port: target.1 == AdbConnection.defaultPort ? nil : target.1, version: result.version,
+                                           fromPlay: result.fromPlay)
             } catch let failure as AndroidInstallFailure {
                 replaceNeeded = failure.error == .replaceNeeded
+                if failure.installedFromPlay, let version = failure.installedVersion, !TVAppSource.isPlayCopyTooOld(version) {
+                    // TV uygulaması kurulu ve çalışır: TV kaydedilir, kaynağı bilindiği için güncelleme önerilmez (#1809).
+                    storeCopy = version
+                    phase = .idle
+                    await model.tvAppInstalled(brand: .androidTV, host: target.0, port: target.1 == AdbConnection.defaultPort ? nil : target.1, version: version,
+                                               fromPlay: true)
+                    return
+                }
                 foreignApp = failure.error == .foreignApp
                 offerWireless = AdbMode.offersWireless(wireless: usedWireless, error: failure.error)
                 phase = .failed(text: failureText(failure))
@@ -635,8 +697,13 @@ struct TVAppUpdateTile: View {
                 MobileTileIcon(symbol: "arrow.triangle.2.circlepath", tint: .accent)
                 Text(verbatim: TVText.updateTitle).font(Mobile.TypeScale.headline)
             }
-            Text(verbatim: TVText.updateVersions(update.installed, update.bundled)).font(Mobile.TypeScale.caption).foregroundStyle(Mobile.Palette.secondary)
-            Button(TVText.updateButton, action: action).buttonStyle(.mobileSecondary)
+            // Play'den kurulmuş TV uygulaması (TV 0.9.149+ bildirir) TV'deki Play Store'dan güncellenir; telefon kurmayı önermez.
+            if update.fromPlay {
+                Text(verbatim: TVText.updatePlay(update.installed)).font(Mobile.TypeScale.caption).foregroundStyle(Mobile.Palette.secondary)
+            } else {
+                Text(verbatim: TVText.updateVersions(update.installed, update.bundled)).font(Mobile.TypeScale.caption).foregroundStyle(Mobile.Palette.secondary)
+                Button(TVText.updateButton, action: action).buttonStyle(.mobileSecondary)
+            }
         }
     }
 }

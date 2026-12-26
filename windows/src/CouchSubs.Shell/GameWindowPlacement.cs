@@ -43,6 +43,26 @@ public static class GameWindowPlacement
         return null;
     }
 
+    /// <summary>Katman neden gösterilemiyor (<see cref="Area"/> null iken; günlük için). Gösterilebiliyorsa <see cref="GameLayerReason.None"/>.</summary>
+    public static GameLayerReason Reason(GameWindowProbe probe) =>
+        !probe.Exists ? GameLayerReason.Closed
+        : probe.Minimized ? GameLayerReason.Minimized
+        : !probe.Visible ? GameLayerReason.Hidden
+        : probe.Cloaked ? GameLayerReason.OtherDesktop
+        : Area(probe) is null ? GameLayerReason.Shape
+        : GameLayerReason.None;
+
+    /// <summary>
+    /// Okunan pencerenin ekrandaki dikdörtgeni (piksel), karenin oranına bakmadan: altyazı penceresinin hangi ekranda
+    /// açılacağı buna göre seçilir (<see cref="OverlayPlacement.ChooseScreen"/>, #1909). Pencere yoksa, simge durumundaysa
+    /// ya da gizliyse null.
+    /// </summary>
+    public static PixelRect? OnScreen(GameWindowProbe probe)
+    {
+        if (!probe.Exists || !probe.Visible || probe.Minimized || probe.Cloaked) return null;
+        return (probe.Window ?? probe.Visual) is { Width: > 0, Height: > 0 } rect ? rect : null;
+    }
+
     /// <summary>Kare ile dikdörtgen aynı oranda mı (<see cref="ShapeTolerance"/> içinde).</summary>
     public static bool SameShape(int frameWidth, int frameHeight, PixelRect rect)
     {

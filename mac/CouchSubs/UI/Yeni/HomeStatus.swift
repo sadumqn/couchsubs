@@ -9,6 +9,8 @@ import SwiftUI
 enum HomeProblem: Equatable {
     /// Çeviri sürüyor ama görüntü gelmiyor (bağlantı koptu ya da 20 sn'dir bağlanıyor).
     case pictureStopped
+    /// Görüntü bir pencereden okunacak ama macOS'ta Ekran Kaydı izni yok.
+    case screenPermission
     /// Yazı tanıma takıldı ve yedek okuyucu da okuyamıyor.
     case readingStuck
     /// Yazı tanıma yanıt vermiyor; altyazılar yedek okuyucudan geliyor.
@@ -22,22 +24,36 @@ enum HomeProblem: Equatable {
     /// Çeviri sürüyor, altyazı TV'ye gidiyor ama TV uygulaması bağlı değil.
     case tvNotConnected
 
+    /// Gösterilecek sorun; öncelik `HomeIssue.first` (çeviri motorunun durumu görüntü, okuma ve TV sorunlarını gizlemez).
     @MainActor static func current(_ model: AppModel, now: Date = Date()) -> HomeProblem? {
-        if model.translatorStatus != .ready { return .translator(model.translatorStatus) }
-        guard model.isRunning, !model.demoMode else { return nil }
-        if model.readingStuck { return .readingStuck }
-        if let free = model.readingFailedFreeGB { return .readingFailed(free) }
+        var signs = HomeIssue.Signs()
+        signs.running = model.isRunning
+        signs.demo = model.demoMode
+        signs.readingStuck = model.readingStuck
+        signs.readingFailed = model.readingFailedFreeGB != nil
+        signs.screenPermissionMissing = model.screenPermissionMissing
         switch model.sessionState {
-        case .disconnected: return .pictureStopped
+        case .disconnected: signs.pictureStopped = true
         case .connecting:
             let since = model.lastFrameAt ?? model.sessionStartedAt ?? now
-            if now.timeIntervalSince(since) > 20 { return .pictureStopped }
+            signs.pictureStopped = now.timeIntervalSince(since) > 20
         case .streaming: break
         }
-        if model.readingRescued { return .readingRescued }
-        if model.settings.output.showsOnTV, model.hasTV, model.tvClients == 0, model.tv != nil { return .tvNotConnected }
-        if model.showsSubtitleOffTip { return .areaEmpty }
-        return nil
+        signs.readingRescued = model.readingRescued
+        signs.tvMissing = model.settings.output.showsOnTV && model.hasTV && model.tvClients == 0
+        signs.translatorMissing = model.translatorNeedsWarning
+        signs.areaEmpty = model.showsSubtitleOffTip
+        switch HomeIssue.first(signs) {
+        case nil: return nil
+        case .readingStuck: return .readingStuck
+        case .readingFailed: return .readingFailed(model.readingFailedFreeGB ?? 0)
+        case .screenPermission: return .screenPermission
+        case .pictureStopped: return .pictureStopped
+        case .readingRescued: return .readingRescued
+        case .tvNotConnected: return .tvNotConnected
+        case .translator: return .translator(model.translatorStatus)
+        case .areaEmpty: return .areaEmpty
+        }
     }
 }
 
@@ -56,10 +72,19 @@ struct ProblemCard: View {
             Text(verbatim: message).dsMuted(.system(size: 14))
             VStack(spacing: DS.space("xs")) { fixes }
                 .padding(.top, DS.space("xxs"))
+            if sendsLog { LogSendButton(compact: true) }
             Spacer(minLength: 0)
         }
         .frame(maxHeight: .infinity)
         .transition(.opacity.combined(with: .offset(y: -8)))
+    }
+
+    /// Bağlantı, okuma ve TV sorunlarında "Günlüğü Gönder"; izin, dil paketi ve boş alan kullanıcının kendi düzelteceği iş.
+    private var sendsLog: Bool {
+        switch problem {
+        case .pictureStopped, .readingStuck, .readingFailed, .readingRescued, .tvNotConnected: true
+        case .screenPermission, .translator, .areaEmpty: false
+        }
     }
 
     private var silence: Int {
@@ -79,6 +104,7 @@ struct ProblemCard: View {
                                                                     seconds: max(1, Int(ticker.now.timeIntervalSince(last)))))
             }
             return "Picture Stopped"
+        case .screenPermission: return "macOS doesn't let CouchSubs see the game window."
         case .readingStuck, .readingFailed: return "macOS can't read the text on the screen."
         case .readingRescued: return "macOS text reading isn't responding. Subtitles continue with the backup reader."
         case .translator(let status):
@@ -91,8 +117,12 @@ struct ProblemCard: View {
     private var message: String {
         switch problem {
         case .pictureStopped:
-            return ConsoleText.pictureStoppedMessage(xbox: model.isXbox)
-                + "\n\n" + model.ps5StatusText
+            // Bilinen neden önce; ağ önerisi yalnız neden ağ olabilecekken (yanlış şifrede "5 GHz kullanın" denmez).
+            return model.pictureStopNeedsNetworkAdvice
+                ? model.ps5StatusText + "\n\n" + ConsoleText.pictureStoppedMessage(xbox: model.isXbox)
+                : model.ps5StatusText
+        case .screenPermission:
+            return String(localized: "To read the window, CouchSubs needs the Screen Recording permission. In System Settings › Privacy & Security › Screen & System Audio Recording, turn on CouchSubs, then restart CouchSubs.")
         case .readingStuck:
             return String(localized: "Text reading got stuck. It usually recovers within a minute or two: macOS prepares its text model after the first launch or an update. Don't quit while waiting. If it doesn't recover, restart CouchSubs.")
         case .readingRescued:
@@ -102,10 +132,8 @@ struct ProblemCard: View {
                 ? String(format: String(localized: "The disk is almost full (%.1f GB free). macOS needs free space to read text; free up a few GB and start the translation again."), free)
                 : String(localized: "Restart the Mac and start the translation again.")
         case .translator(let status):
-            if status == .needsDownload {
-                return String(localized: "Open System Settings › General › Language & Region › Translation Languages and download both languages.")
-            }
-            return Translator.isAvailable ? "" : String(localized: "Apple's free translation needs macOS 26 or later. Game packs, DeepL and AI translation (Settings › Translation) work on this Mac.")
+            // Başlık "Bu Mac'te çeviri yok" ile aynı cümle altında yinelenmez.
+            return status == .unsupported && Translator.isAvailable ? "" : AppModel.translatorProblemText(status) ?? ""
         case .areaEmpty:
             return String(localized: "Subtitles may appear somewhere else in this game. Try finding the area automatically or draw it yourself.")
                 + " " + String(localized: "CouchSubs reads the English subtitles on screen, not the audio. Turn on the game's own subtitles.")
@@ -115,7 +143,10 @@ struct ProblemCard: View {
             let drift = model.tvOpenProblem == nil ? nil : model.hostPcDrift
             // LG'de TV yanıt verdiği hâlde geliştirici modu kapalıysa Developer Mode süresinin dolduğu söylenir (#1725).
             let expired = model.tvOpenProblem != nil && model.lgDevModeExpired
-            let reason = drift.map { String(format: String(localized: String.LocalizationValue(TVOpenText.hostPcChangedReason)), $0.device, $0.hostPcIp) }
+            // Samsung uygulamayı açılır açılmaz kendi konsol girişine geçip kapatıyorsa Anynet+ uyarısı önce gelir (CS-NP2RR2).
+            let loop = model.sourceSwitchLoop ? String(localized: String.LocalizationValue(SamsungSourceSwitch.warning)) : nil
+            let reason = loop
+                ?? drift.map { String(format: String(localized: String.LocalizationValue(TVOpenText.hostPcChangedReason)), $0.device, $0.hostPcIp) }
                 ?? (expired ? String(localized: String.LocalizationValue(TVOpenText.lgDevModeExpiredReason)) : nil)
                 ?? TVOpenText.reason(model.tvOpenProblem).map { String(localized: String.LocalizationValue($0)) }
             // 8787 başka bir uygulamadaysa TV bu Mac'i adres verilmeden bulamayabilir (#1709).
@@ -124,10 +155,27 @@ struct ProblemCard: View {
         }
     }
 
+    /// Neden Ayarlar › Cihazlar'da düzeliyorsa oraya götüren düğmenin adı: giriş şifresi ve geçersiz eşleştirme.
+    private var settingsFix: LocalizedStringKey? {
+        guard !model.readsWindowSource, !model.isXbox, case .disconnected(let reason) = model.sessionState else { return nil }
+        switch reason {
+        case .loginPasscode, .loginPasscodeIncorrect: return "Enter the Login Passcode"
+        case .registrationInvalid:
+            return LocalizedStringKey((model.console?.kind ?? .ps5).named(String(localized: "Pair the PS5 Again")))
+        default: return nil
+        }
+    }
+
     @ViewBuilder private var fixes: some View {
         switch problem {
+        case .screenPermission:
+            FixRow(id: "permission", title: "Open macOS Settings", primary: true, done: $done) { model.openScreenRecordingSettings() }
+            FixRow(id: "restart", title: "Restart CouchSubs Now", done: $done) { model.relaunch() }
         case .pictureStopped:
-            FixRow(id: "reconnect", title: "Reconnect Now", primary: true, done: $done) { model.reconnect() }
+            if let fix = settingsFix {
+                FixRow(id: "devices", title: fix, primary: true, done: $done) { model.openSettings(.devices) }
+            }
+            FixRow(id: "reconnect", title: "Reconnect Now", primary: settingsFix == nil, done: $done) { model.reconnect() }
             FixRow(id: "test", title: "Open the Connection Test", done: $done) { model.step = .test }
         case .readingStuck, .readingRescued, .readingFailed:
             FixRow(id: "restart", title: "Restart CouchSubs Now", primary: true, done: $done) { model.relaunch() }
@@ -206,15 +254,12 @@ private struct FixRow: View {
     }
 }
 
-/// Ana ekranın bilgi notları (sorun değil, bilgi): çökme raporu, TV uygulaması güncellemesi, PS5 ana hesap ipucu,
-/// kayıtlı alan önerisi, kullanım verisi notu, çevrimiçi motorun hatası, kurulum eksikse deneme modu. Sağ sütunun
-/// üstünde, en çok 240 yükseklikte kendi içinde kayar.
-struct HomeNotices: View {
+/// Sağ sütundaki TV kartı: yalnız dikkat gerektiğinde (TV uygulaması güncelleniyor, eski, yeniden kurulmalı ya da deneme
+/// altyazısı TV'ye ulaşmadı). En çok 240 yükseklikte kendi içinde kayar.
+struct HomeTVNotice: View {
     @EnvironmentObject private var model: AppModel
-    /// Xbox'ta oyun seçilmediyse "oyunu seçin" notu (seçilince kalkar).
-    @ObservedObject var choice: GameChoice
-    /// Uygulanamayan güncelleme ya da güncellenemeyen kopya (AppUpdateNotice).
-    @ObservedObject private var updateNotice = AppUpdateNotice.shared
+
+    private enum Notice: Hashable { case tvUpdate, tvOutdated, tvReinstall, testNotConnected }
 
     var body: some View {
         let items = notices
@@ -229,48 +274,17 @@ struct HomeNotices: View {
         }
     }
 
-    private enum Notice: Hashable {
-        case crash, appUpdate, tvUpdate, tvOutdated, tvReinstall, testNotConnected, mainAccount, xboxGame, autoScreenText, gamePhone, usage, online,
-             areas, setup
-    }
-
     private var notices: [Notice] {
         var list: [Notice] = []
-        if CrashNotice.shared.report != nil { list.append(.crash) }
-        if updateNotice.issue != nil { list.append(.appUpdate) }
         if model.tvAppUpdating && model.settings.output.showsOnTV { list.append(.tvUpdate) }
         else if model.hasTV, model.tvAppOutdated != nil, model.settings.output.showsOnTV { list.append(.tvOutdated) }
         else if model.hasTV, model.canReinstallTVApp, !model.isRunning, model.settings.output.showsOnTV { list.append(.tvReinstall) }
         if model.testTVNotConnected && model.tvClients == 0 { list.append(.testNotConnected) }
-        if model.isRunning && MainAccountTip.isVisible(ps5: !model.isXbox && model.settings.frameSource == .ps5, demo: model.demoMode,
-                                                       hasSubtitle: !model.lastTranslation.isEmpty, streaming: model.sessionState == .streaming) {
-            list.append(.mainAccount)
-        }
-        if choice.xboxNeedsGame && !choice.asking { list.append(.xboxGame) }
-        if model.gameAreas.offeredGame != nil { list.append(.areas) }
-        if model.isRunning, model.onlineIssue != nil { list.append(.online) }
-        if model.showsAutoScreenTextNotice { list.append(.autoScreenText) }
-        if model.showsGamePhoneHint { list.append(.gamePhone) }
-        if model.showsUsageNotice { list.append(.usage) }
-        if !model.canStart && !model.isRunning && !model.demoMode { list.append(.setup) }
         return list
     }
 
     @ViewBuilder private func notice(_ notice: Notice) -> some View {
         switch notice {
-        case .crash: CrashReportCard()
-        case .appUpdate:
-            if let issue = updateNotice.issue {
-                let notice = AppUpdateNoticeText(issue: issue, currentPath: Bundle.main.bundlePath)
-                NoticeCard(text: notice.text) {
-                    if let other = notice.otherCopy {
-                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([other]) }.buttonStyle(.dsSecondary)
-                    } else {
-                        Button("Download CouchSubs") { NSWorkspace.shared.open(AppUpdateNotice.downloadPage) }.buttonStyle(.dsSecondary)
-                    }
-                    Button("OK") { updateNotice.dismiss() }.buttonStyle(.dsSecondary)
-                }
-            }
         case .tvUpdate:
             VStack(alignment: .leading, spacing: DS.space("xs")) {
                 TVAppCard()
@@ -281,14 +295,20 @@ struct HomeNotices: View {
             .noticeCard()
         case .tvOutdated:
             // LG: paket güncel ama TV eski sürümü çalıştırmayı sürdürüyor (kapatıp açtıktan sonra da): TV'de kapatıp açın.
-            NoticeCard(text: model.tvAppStaleRunning
-                       ? String(format: String(localized: "CouchSubs on the TV is still running an old version (%@). On the TV, close CouchSubs and open it again."),
-                                model.tvAppOutdated?.installed ?? "")
-                       : String(format: String(localized: "TV app is out of date (%@ → %@)"),
-                                model.tvAppOutdated?.installed ?? "", model.tvAppOutdated?.bundled ?? "")) {
-                Button("Update the TV App") { Task { await model.updateTVApp() } }
-                    .buttonStyle(.dsSecondary)
-                    .disabled(model.tvAppUpdating && model.tvApp == .working)
+            if let outdated = model.tvAppOutdated, outdated.fromPlay, !model.tvAppStaleRunning {
+                // Play'den kurulmuş TV uygulaması TV'deki Play Store'dan güncellenir; Mac kurmayı önermez (Windows ile aynı).
+                NoticeCard(text: String(format: String(localized: "TV app is out of date (%@). Update it from the Play Store on the TV: search for “CouchSubs” and choose Update."),
+                                        outdated.installed)) { EmptyView() }
+            } else {
+                NoticeCard(text: model.tvAppStaleRunning
+                           ? String(format: String(localized: "CouchSubs on the TV is still running an old version (%@). On the TV, close CouchSubs and open it again."),
+                                    model.tvAppOutdated?.installed ?? "")
+                           : String(format: String(localized: "TV app is out of date (%@ → %@)"),
+                                    model.tvAppOutdated?.installed ?? "", model.tvAppOutdated?.bundled ?? "")) {
+                    Button("Update the TV App") { Task { await model.updateTVApp() } }
+                        .buttonStyle(.dsSecondary)
+                        .disabled(model.tvAppUpdating && model.tvApp == .working)
+                }
             }
         case .tvReinstall:
             NoticeCard(text: model.tvStatusText) {
@@ -307,16 +327,66 @@ struct HomeNotices: View {
             }
         case .testNotConnected:
             NoticeCard(text: String(localized: "The test subtitle did not reach the TV because the TV app is not connected. Open CouchSubs on the TV. If the TV shows a 6-digit code, don't type it anywhere: approve it in the “Pair this TV?” window that opens on this computer, then test again.")) { EmptyView() }
-        case .mainAccount:
-            NoticeCard(text: String(localized: "To play without the connection dropping: 1. On the PS5, start the game with your MAIN account first. 2. Then start translating. 3. Don't switch users during the game; when you turn on the controller, choose your MAIN account. Don't play with the second account CouchSubs signs in with, or the controller will turn off by itself or won't work in the game.")) { EmptyView() }
-        case .xboxGame:
-            NoticeCard(text: String(localized: "Xbox doesn't report the game being played; choose the game to turn on game-specific translation and the GTA 6 phone.")) {
-                Button("Choose") { choice.ask() }.buttonStyle(.dsSecondary)
+        }
+    }
+}
+
+/// Sol sütunda perdenin ve düğmelerin altındaki ipucu kartları (sorun değil, bilgi): çökme raporu, uygulama güncellemesi,
+/// PS5 ana hesap ipucu, kayıtlı alan önerisi, çevrimiçi motorun hatası, kullanım verisi notu, kurulum eksikse deneme
+/// modu. İpucu yoksa yer kaplamaz.
+struct HomeTips: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var areas: GameAreas
+    /// Uygulanamayan güncelleme ya da güncellenemeyen kopya (AppUpdateNotice).
+    @ObservedObject private var updateNotice = AppUpdateNotice.shared
+    /// Çökme kaydı arka planda bulunur ve "Kapat" ile kalkar.
+    @ObservedObject private var crashNotice = CrashNotice.shared
+
+    private enum Tip: Hashable {
+        case crash, appUpdate, mainAccount, autoScreenText, gamePhone, usage, online, areas, setup
+    }
+
+    var body: some View {
+        ForEach(tips, id: \.self) { tip($0) }
+    }
+
+    private var tips: [Tip] {
+        var list: [Tip] = []
+        if crashNotice.report != nil { list.append(.crash) }
+        if updateNotice.issue != nil { list.append(.appUpdate) }
+        if model.isRunning && MainAccountTip.isVisible(ps5: !model.isXbox && model.settings.frameSource == .ps5, demo: model.demoMode,
+                                                       hasSubtitle: !model.lastTranslation.isEmpty, streaming: model.sessionState == .streaming) {
+            list.append(.mainAccount)
+        }
+        if areas.offeredGame != nil { list.append(.areas) }
+        if model.isRunning, model.onlineIssue != nil { list.append(.online) }
+        if model.showsAutoScreenTextNotice { list.append(.autoScreenText) }
+        if model.showsGamePhoneHint { list.append(.gamePhone) }
+        if model.showsUsageNotice { list.append(.usage) }
+        if !model.canStart && !model.isRunning && !model.demoMode { list.append(.setup) }
+        return list
+    }
+
+    @ViewBuilder private func tip(_ tip: Tip) -> some View {
+        switch tip {
+        case .crash: CrashReportCard()
+        case .appUpdate:
+            if let issue = updateNotice.issue {
+                let notice = AppUpdateNoticeText(issue: issue, currentPath: Bundle.main.bundlePath)
+                NoticeCard(text: notice.text) {
+                    if let other = notice.otherCopy {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([other]) }.buttonStyle(.dsSecondary)
+                    } else {
+                        Button("Download CouchSubs") { NSWorkspace.shared.open(AppUpdateNotice.downloadPage) }.buttonStyle(.dsSecondary)
+                    }
+                    Button("OK") { updateNotice.dismiss() }.buttonStyle(.dsSecondary)
+                }
             }
+        case .mainAccount: MainAccountCard()
         case .areas:
-            NoticeCard(text: String(format: String(localized: "There are saved areas for %@. Use them?"), model.gameAreas.offeredGame ?? "")) {
-                Button("Use") { model.gameAreas.useOffered() }.buttonStyle(.dsPrimary)
-                Button("No") { model.gameAreas.declineOffered() }.buttonStyle(.dsSecondary)
+            NoticeCard(text: String(format: String(localized: "There are saved areas for %@. Use them?"), areas.offeredGame ?? "")) {
+                Button("Use") { areas.useOffered() }.buttonStyle(.dsPrimary)
+                Button("No") { areas.declineOffered() }.buttonStyle(.dsSecondary)
             }
         case .online:
             NoticeCard(text: OnlineIssueText.notice(model.onlineIssue, engine: model.settings.onlineEngine, server: model.settings.localAIServer,
@@ -343,6 +413,30 @@ struct HomeNotices: View {
             return String(localized: "The Remote Play app isn't installed on this Mac. Download it in Settings › Devices › Picture Source.")
         }
         return model.ps5StatusText
+    }
+}
+
+/// Ana hesap ipucu: başlık ve üç kısa numaralı madde (telefonlar ve Windows ile aynı metin).
+private struct MainAccountCard: View {
+    private static let steps: [LocalizedStringKey] = [
+        "On the PS5, start the game with your main account first, then start translating.",
+        "Don't switch users during the game. When you turn on the controller, choose your main account.",
+        "Don't play with the second account CouchSubs signs in with: the controller turns off or doesn't work in the game.",
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.space("s")) {
+            Text("So the connection doesn't drop").font(.dsBodyStrong).foregroundStyle(Color.dsText)
+            ForEach(Array(Self.steps.enumerated()), id: \.offset) { index, step in
+                HStack(alignment: .firstTextBaseline, spacing: DS.space("xs")) {
+                    Text(verbatim: "\(index + 1).").font(.system(size: 13).monospacedDigit()).foregroundStyle(Color.dsMuted)
+                    Text(step).font(.system(size: 13)).foregroundStyle(Color.dsText).lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .noticeCard()
     }
 }
 

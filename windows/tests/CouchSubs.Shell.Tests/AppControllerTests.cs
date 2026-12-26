@@ -51,7 +51,11 @@ internal sealed class FakeStream : IStreamSession
     /// <summary>Oturum yeniden denemeyi bıraktı (PS5'te Uzaktan Oynatma çöktü, Xbox denemeleri bitti).</summary>
     public bool GaveUp { get; set; }
     public bool HasGivenUp => GaveUp;
-    public void Dispose() { }
+    public bool Disposed { get; private set; }
+    public void Dispose() => Disposed = true;
+    /// <summary>Konsoldaki bağlantının kapanması (verilmezse hemen kapanmış sayılır).</summary>
+    public TaskCompletionSource? Closing { get; set; }
+    public Task Closed => Closing?.Task ?? Task.CompletedTask;
     public void Emit(SessionState state) => StateChanged?.Invoke(state);
     public void Emit(Frame frame) => FrameReceived?.Invoke(frame);
     /// <summary>Çeviri sürerken verilen ses ayarları (Xbox).</summary>
@@ -89,7 +93,11 @@ internal sealed class FakeTranslation : ITranslationModel
     }
     /// <summary>Verilirse Create bunu fırlatır (ör. CTranslate2 çalışma zamanı eksik).</summary>
     public Exception? CreateError { get; set; }
-    public ITextTranslator Create(string source, string target) => CreateError is { } error ? throw error : new EchoTranslator();
+    public ITextTranslator Create(string source, string target) => CreateError is { } error ? throw error : new EchoTranslator(this);
+    /// <summary>Verilirse her çeviri bunu fırlatır.</summary>
+    public Exception? TranslateError { get; set; }
+    /// <summary>Motora giden satırlar.</summary>
+    public System.Collections.Concurrent.ConcurrentQueue<string> Translated { get; } = [];
 
     public bool EngineFailed { get; private set; }
     public event Action? EngineFailure;
@@ -101,9 +109,13 @@ internal sealed class FakeTranslation : ITranslationModel
         EngineFailure?.Invoke();
     }
 
-    private sealed class EchoTranslator : ITextTranslator
+    private sealed class EchoTranslator(FakeTranslation model) : ITextTranslator
     {
-        public Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default) => Task.FromResult("TR: " + text);
+        public Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default)
+        {
+            model.Translated.Enqueue(text);
+            return model.TranslateError is { } error ? Task.FromException<string>(error) : Task.FromResult("TR: " + text);
+        }
     }
 }
 
@@ -257,6 +269,9 @@ internal sealed class FakeServices : IAppServices
         return RunningRemotePlay;
     }
     public List<WindowCaptureTarget> CaptureWindowStreams { get; } = [];
+    /// <summary>Ekranda görünen pencereler (Ayarlar'daki liste, Bağlantı Testi).</summary>
+    public List<WindowCaptureTarget> OpenWindows { get; } = [];
+    public IReadOnlyList<WindowCaptureTarget> CaptureWindows() => OpenWindows;
     public IStreamSession MakeCaptureWindowStream(WindowCaptureTarget target)
     {
         CaptureWindowStreams.Add(target);
@@ -479,19 +494,38 @@ internal sealed class FakeServices : IAppServices
         Events.ForEach(onEvent);
         if (InstallError is { } error) throw new DevModeException(error);
         BrandInstalls.Add((TvBrand.AndroidTv, host));
-        return Task.FromResult(app.Version);
+        return Task.FromResult(AndroidVersionKept ?? app.Version);
     }
+    /// <summary>TV'deki mağaza kopyası: denetim ona dokunmaz, sürümünü döndürür (#1809).</summary>
+    public string? AndroidVersionKept { get; set; }
     public ITextReader? MakeReader(string language)
     {
         ReaderLanguages.Add(language);
         return HasOcr ? new FakeReader(() => ReaderLines) : null;
     }
     public List<OcrEngine> ReaderEngines { get; } = [];
-    public ITextReader? MakeReader(string language, OcrEngine engine)
+    /// <summary>Gelişmiş okuyucunun bu bilgisayardaki kararı; test yavaş okumayı buraya bildirir.</summary>
+    public AdvancedReaderGuard? AdvancedGuard { get; private set; }
+    /// <summary>Gelişmiş okuyucu kaç kez açıldı (<see cref="OcrModel"/> kuruluyken; uygulamadaki LiveServices ile aynı kural).</summary>
+    public int AdvancedOpened { get; private set; }
+    public ITextReader? MakeReader(string language, OcrEngine engine, AdvancedReaderGuard guard)
     {
         ReaderEngines.Add(engine);
-        return MakeReader(language);
+        AdvancedGuard = guard;
+        var reader = MakeReader(language);
+        if (engine != OcrEngine.Advanced || OcrModel is not { IsInstalled: true } || !guard.Opens(reader is not null)) return reader;
+        AdvancedOpened++;
+        if (Card is not { } card || !guard.Cards.Allows(card, out _))
+            return AdvancedReader = new FallbackTextReader(new FakeReader(() => ReaderLines), reader, guard, new SerialWorker("test"), device: "işlemci");
+        // Ekran kartındaki okuma: DirectML "device removed".
+        var worker = new SerialWorker("test");
+        return AdvancedReader = new FallbackTextReader(new FakeReader(() => throw new InvalidOperationException("887A0006 GPU")), reader, guard,
+                                                       worker, () => worker.Close(() => { }), "ekran kartı", card);
     }
+    /// <summary>Gelişmiş okuyucunun çalıştığı ekran kartı; her okumada sıfırlanır (#1966).</summary>
+    public GraphicsCard? Card { get; init; }
+    public GraphicsCardGuard? GraphicsCards { get; init; }
+    public FallbackTextReader? AdvancedReader { get; private set; }
     public FakeOcrModel? OcrModel { get; set; }
     public IOcrModel? AdvancedOcr => OcrModel;
 }
@@ -738,6 +772,33 @@ public class AppControllerTests
         controller.ChangeConsoleKind(GameConsoleKind.PlayStation);
         Assert.False(controller.IsXbox);
         Assert.False(controller.NeedsXboxLink);
+    }
+
+    /// #1910 (CS-3URWP2): Microsoft yenileme jetonu kesin reddedilince kayıtlı jeton silinir, ana ekranda "Microsoft ile
+    /// giriş yap" görünür; seçilen Xbox kalır.
+    [Fact]
+    public void ExpiredMicrosoftSignInRemovesTheTokenAndAsksForSignIn()
+    {
+        var store = new MemoryStore();
+        store.Save(StoreKeys.SetupComplete, true);
+        store.Save(StoreKeys.ConsoleKindLocked, true);
+        store.Save(StoreKeys.ConsoleKind, GameConsoleKind.Xbox);
+        store.Save(StoreKeys.XboxToken, "{}");
+        store.Save(StoreKeys.XboxConsole, new XboxConsole("F4", "Salon Xbox", "XboxSeriesS", true));
+        var xbox = new FakeXbox([]);
+        var controller = new AppController(new FakeServices { Xbox = xbox }, store, new MemorySettings(), new FakeSleep(),
+            Localizer.ForLanguage("tr"), action => action());
+        Assert.True(controller.HasXboxAccount);
+        Assert.False(controller.NeedsXboxLink);
+
+        xbox.ExpireSignIn();
+        Assert.False(controller.HasXboxAccount);
+        Assert.Null(store.Load<string>(StoreKeys.XboxToken));
+        Assert.True(controller.NeedsXboxLink);
+        Assert.Equal("Microsoft ile giriş yapın", controller.XboxLinkTitle);
+        Assert.Equal("Salon Xbox", controller.SelectedXboxConsole?.Name);
+        Assert.Equal("Microsoft girişinin süresi doldu. Ayarlar › Cihazlar › Xbox ve bağlantı › Microsoft Hesabı'ndan yeniden giriş yapın.",
+            MicrosoftSignIn.Message(Localizer.ForLanguage("tr")));
     }
 
     /// Eski sürüm Xbox adını bozuk kaydettiyse (#223) liste sorulunca kayıtlı ad düzelir; konsol yeniden seçilmez.
@@ -1271,6 +1332,11 @@ public class AppControllerTests
         Assert.Equal("Gemini is busy or did not answer in time. Try again in a moment, or choose the faster model.", busy);
         Assert.DoesNotContain("internet", OnlineKeyState.Busy.Describe(TranslationEngine.Gemini, Localizer.ForLanguage("tr")));
         Assert.DoesNotContain("bakiye", OnlineKeyState.Busy.Describe(TranslationEngine.Gemini, Localizer.ForLanguage("tr")));
+        // Gemini kotasında bakiye değil, sınırın dolduğu ve yenilenme saati yazılır (Mac, iPhone, Android ile aynı).
+        var renewal = QuotaHold.ClockText(QuotaHold.NextPacificMidnight(DateTimeOffset.UtcNow));
+        Assert.Equal($"Gemini anahtarınızın kullanım sınırı doldu. Ücretsiz anahtarın günlük sınırı her gün şu saatte yenilenir: {renewal}.",
+                     OnlineKeyState.QuotaExceeded.Describe(TranslationEngine.Gemini, Localizer.ForLanguage("tr")));
+        Assert.Contains("bakiye", OnlineKeyState.QuotaExceeded.Describe(TranslationEngine.OpenAi, Localizer.ForLanguage("tr")));
         Assert.Equal(OnlineKeyState.Unreachable.DescribeLocal(null, en), OnlineKeyState.Busy.DescribeLocal(null, en));
     }
 
@@ -1300,12 +1366,12 @@ public class AppControllerTests
         Assert.StartsWith("Google returned a quota error", OnlineKeyState.QuotaExceeded.KeySavedNote(TranslationEngine.Gemini, Localizer.ForLanguage("en")));
     }
 
-    /// <summary>Ayarlardaki "Ücretsiz anahtar al" Gemini'yi seçer; anahtar gelene dek ücretsiz çeviri sürer.</summary>
+    /// <summary>Anahtarsız seçilen Gemini'de anahtar gelene dek ücretsiz çeviri sürer.</summary>
     [Fact]
-    public void ChooseFreeGeminiSelectsGeminiWithoutAKey()
+    public void GeminiWithoutAKeyKeepsTheFreeTranslation()
     {
         var controller = Make();
-        controller.ChooseFreeGemini();
+        controller.Settings = controller.Settings.WithEngine(TranslationEngine.Gemini);
         Assert.Equal(TranslationEngine.Gemini, controller.Settings.Engine);
         Assert.False(controller.OnlineTranslationActive);
         Assert.False(controller.UsesFreeGemini);
@@ -1334,7 +1400,7 @@ public class AppControllerTests
 
 public class AppControllerRunTests
 {
-    private static (AppController Controller, FakeServices Services, FakeSleep Sleep) Ready(FakeServices? services = null)
+    private static (AppController Controller, FakeServices Services, FakeSleep Sleep) Ready(FakeServices? services = null, UserSettings? saved = null)
     {
         services ??= new FakeServices();
         var store = new MemoryStore();
@@ -1343,7 +1409,9 @@ public class AppControllerRunTests
         store.Save(StoreKeys.Tv, new LgTv("LG TV", "127.0.0.1"));
         store.Save(StoreKeys.TvKey, "tv-key");
         var sleep = new FakeSleep();
-        return (AppControllerTests.Make(services, store, sleep: sleep), services, sleep);
+        var settings = new MemorySettings();
+        if (saved is not null) settings.Save(saved);
+        return (AppControllerTests.Make(services, store, settings, sleep), services, sleep);
     }
 
     [Fact]
@@ -1729,9 +1797,12 @@ public class AppControllerRunTests
     {
         var (controller, services) = SamsungReady();
         Assert.False(controller.ShowTvOpenHint);
+        // Ana ekrandaki TV kartı yalnız yapılacak iş varken görünür.
+        Assert.False(controller.TvNeedsAttention);
         await controller.StartAsync();
         var keeper = Assert.Single(services.Keepers);
         Assert.True(controller.ShowTvOpenHint);
+        Assert.True(controller.TvNeedsAttention);
         Assert.Contains("app list", controller.TvOpenHintText);
         Assert.False(controller.HasTvOpenReason);
         services.OnOpenResult!(TvOpenProblem.Unreachable);
@@ -1744,6 +1815,7 @@ public class AppControllerRunTests
         controller.Stop();
         Assert.False(controller.ShowTvOpenHint);
         Assert.False(controller.HasTvOpenReason);
+        Assert.False(controller.TvNeedsAttention);
         controller.Dispose();
     }
 
@@ -1887,6 +1959,37 @@ public class AppControllerRunTests
         controller.Dispose();
     }
 
+    /// Kurulumun TV adımı ekrandayken TV'nin eşleşme isteği alınır (eskiden 409); adımdan çıkınca yeni istek alınmaz ama
+    /// bekleyen istek yine onaylanabilir (Mac testTVStepKeepsPairingOpenUntilLeft).
+    [Fact]
+    public async Task TvStepKeepsPairingOpenUntilLeft()
+    {
+        var controller = AppControllerTests.Make(new FakeServices(), new MemoryStore());
+        SubtitlePairing.Ticket? asked = null;
+        controller.TvPairingRequested += ticket => asked = ticket;
+        var hold = controller.HoldTvPairingAsync();
+        using var http = new HttpClient();
+        for (var i = 0; i < 100 && asked is null; i++)
+        {
+            try { (await http.PostAsync($"http://127.0.0.1:{controller.ServerPort}/pair", null)).Dispose(); }
+            catch (HttpRequestException) { }
+            if (asked is null) await Task.Delay(20);
+        }
+        Assert.NotNull(asked);
+        // Adıma hızlıca geri dönüldü: eski ekran kalkınca eşleştirme kapanmaz.
+        var second = controller.HoldTvPairingAsync();
+        controller.ReleaseTvPairing();
+        Assert.False(hold.IsCompleted);
+        controller.ReleaseTvPairing();
+        await hold;
+        await second;
+        await Task.Delay(TimeSpan.FromMilliseconds(SubtitlePairing.SupersedeAfterMs + 100));
+        using (var closed = await http.PostAsync($"http://127.0.0.1:{controller.ServerPort}/pair", null))
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, closed.StatusCode);
+        Assert.True(controller.ResolveTvPairing(asked!.Id, true));
+        controller.Dispose();
+    }
+
     /// #40: bekçinin bağlantısında TV yeni jeton verirse saklanır; sonraki açılışta TV yeniden izin sormaz.
     [Fact]
     public async Task KeeperSavesNewTvToken()
@@ -1954,6 +2057,41 @@ public class AppControllerRunTests
         stream.Emit(SessionState.Disconnected(DisconnectKind.Network));
         stream.Emit(SessionState.Streaming);
         Assert.False(controller.ScreenDimmed);
+        controller.Stop();
+        controller.Dispose();
+    }
+
+    /// <summary>PS5 bağlantısı bu bilgisayarın ağı yüzünden koptuysa ana ekranda PS5 değil bilgisayarın ağı yazar (CS-FP6D4M).</summary>
+    [Fact]
+    public async Task Ps5DropCausedByThisComputersNetworkIsNamedInTheStatus()
+    {
+        var (controller, services, _) = Ready();
+        long now = 0;
+        IReadOnlyList<string> addresses = ["192.168.1.40"];
+        var network = new CouchSubs.Core.DeviceNetwork(() => now);
+        using var watcher = new SenderAddressWatcher((_, _) => { }, () => addresses, network: network);
+        watcher.Start();
+        controller.NetworkForTests = network;
+        await controller.StartAsync();
+        var stream = services.Streams[0];
+        stream.Emit(SessionState.Connecting);
+        now = 4000;
+        stream.Emit(SessionState.Streaming);
+        now = 60_000;
+        addresses = [];
+        network.Refresh();
+        now = 75_000;
+        stream.Emit(SessionState.Disconnected(DisconnectKind.Network));
+        Assert.Equal(DeviceNetworkText.Lost, controller.Ps5StatusText);
+        now = 80_000;
+        addresses = ["192.168.1.40"];
+        stream.Emit(SessionState.Connecting);
+        stream.Emit(SessionState.Streaming);
+        Assert.Equal("Connected", controller.Ps5StatusText);
+        // Ağ sağlamken kopma: bugünkü metin.
+        now = 200_000;
+        stream.Emit(SessionState.Disconnected(DisconnectKind.Unreachable));
+        Assert.Equal("Can't reach the PS5. It will reconnect on its own when the PS5 is back on the network.", controller.Ps5StatusText);
         controller.Stop();
         controller.Dispose();
     }
@@ -2201,6 +2339,126 @@ public class AppControllerRunTests
         Assert.True(controller.AdvancedOcrInstalled);
         Assert.Null(controller.AdvancedOcrError);
         Assert.Equal([OcrEngine.Advanced, OcrEngine.Advanced], services.ReaderEngines);
+        controller.Dispose();
+    }
+
+    /// #1958: yavaş bulunan gelişmiş okuyucu hat yeniden kurulunca da, çeviri yeniden başlayınca da yeniden açılmaz.
+    [Fact]
+    public async Task ASlowAdvancedReaderStaysOffUntilItIsChosenAgain()
+    {
+        var (controller, services, _) = Ready(new FakeServices { OcrModel = new FakeOcrModel { IsInstalled = true }, HasOcrPack = false });
+        controller.Settings = controller.Settings with { OcrEngine = OcrEngine.Advanced };
+        await controller.StartAsync();
+        Assert.Equal(1, services.AdvancedOpened);
+        Assert.False(controller.AdvancedOcrSlow);
+        // Gelişmiş okurken Windows'un dil paketi gerekmez.
+        Assert.False(controller.OcrMissing);
+
+        Assert.NotNull(services.AdvancedGuard!.Completed(20_000, subtitle: true));
+        Assert.True(controller.AdvancedOcrSlow);
+        // Artık Windows'unki okuyor: eksik paket söylenir.
+        Assert.True(controller.OcrMissing);
+
+        controller.Settings = controller.Settings with { SourceLanguage = "ja" };
+        controller.Stop();
+        await controller.StartAsync();
+        Assert.Equal(1, services.AdvancedOpened);
+        Assert.True(controller.AdvancedOcrSlow);
+
+        controller.Settings = controller.Settings with { OcrEngine = OcrEngine.Windows };
+        Assert.False(controller.AdvancedOcrSlow);
+        controller.Settings = controller.Settings with { OcrEngine = OcrEngine.Advanced };
+        Assert.Equal(2, services.AdvancedOpened);
+        Assert.False(controller.AdvancedOcrSlow);
+        Assert.False(controller.OcrMissing);
+        controller.Dispose();
+    }
+
+    /// Bilgisayarda hiç yazı tanıma dili yoksa dönülecek okuyucu yoktur: gelişmiş okur, "Windows okuyor" denmez, paket istenir.
+    [Fact]
+    public async Task ASlowAdvancedReaderWithoutWindowsRecognitionKeepsReading()
+    {
+        var (controller, services, _) = Ready(new FakeServices
+        {
+            OcrModel = new FakeOcrModel { IsInstalled = true }, HasOcr = false, HasOcrPack = false,
+        });
+        controller.Settings = controller.Settings with { OcrEngine = OcrEngine.Advanced };
+        await controller.StartAsync();
+        Assert.False(controller.OcrMissing);
+        services.AdvancedGuard!.Completed(20_000, subtitle: true);
+        Assert.False(controller.AdvancedOcrSlow);
+        Assert.True(controller.OcrMissing);
+        // Dil paketi kuruldu, okuma yeniden başladı: Windows'unki okur.
+        services.HasOcr = services.HasOcrPack = true;
+        controller.StopForRestart();
+        await controller.StartAsync();
+        Assert.Equal(1, services.AdvancedOpened);
+        Assert.True(controller.AdvancedOcrSlow);
+        Assert.False(controller.OcrMissing);
+        controller.Dispose();
+    }
+
+    /// #1966: ekran kartı sıfırlanınca hat hemen yeniden kurulur ve gelişmiş okuyucu işlemcide sürer; karar uygulamanın verdiği
+    /// kayıtta tutulur, sonraki çalışma kartı hiç açmaz.
+    [Fact]
+    public async Task ALostGraphicsCardMovesTheAdvancedReaderToTheProcessor()
+    {
+        var file = Path.Combine(Path.GetTempPath(), "ekran-karti-" + Guid.NewGuid() + ".json");
+        var card = new GraphicsCard("10de:28e0", "NVIDIA GeForce RTX 4060 Laptop GPU", "32.0.15.9186");
+        FakeServices Services() => new() { OcrModel = new FakeOcrModel { IsInstalled = true }, Card = card, GraphicsCards = new GraphicsCardGuard(file) };
+        try
+        {
+            var (controller, services, _) = Ready(Services());
+            controller.Settings = controller.Settings with { OcrEngine = OcrEngine.Advanced };
+            await controller.StartAsync();
+            Assert.Equal("ekran kartı", services.AdvancedReader!.Device);
+            Assert.False(controller.AdvancedOcrLeftCard);
+
+            services.AdvancedReader.Read(new Frame(new byte[16 * 16 * 4], 16, 16, 16 * 4));
+            Assert.Equal(2, services.AdvancedOpened);
+            Assert.Equal("işlemci", services.AdvancedReader.Device);
+            Assert.False(services.AdvancedReader.FellBack);
+            Assert.True(controller.AdvancedOcrLeftCard);
+            Assert.False(controller.AdvancedOcrSlow);
+            Assert.True(controller.IsRunning);
+
+            // İşlemcide de yavaşsa Windows'unki okur; yalnız o not görünür.
+            Assert.NotNull(services.AdvancedGuard!.Completed(20_000, subtitle: true));
+            Assert.True(controller.AdvancedOcrSlow);
+            Assert.False(controller.AdvancedOcrLeftCard);
+            controller.Dispose();
+
+            // Sonraki açılış: ayar kayıtlı, yeniden seçilmedi.
+            var (next, nextServices, _) = Ready(Services(), controller.Settings);
+            await next.StartAsync();
+            Assert.Equal("işlemci", nextServices.AdvancedReader!.Device);
+            Assert.False(next.AdvancedOcrLeftCard);
+            // Ayarda yeniden seçilince kart yeniden denenir.
+            next.Settings = next.Settings with { OcrEngine = OcrEngine.Windows };
+            next.Settings = next.Settings with { OcrEngine = OcrEngine.Advanced };
+            Assert.Equal("ekran kartı", nextServices.AdvancedReader.Device);
+            next.Dispose();
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    /// Art arda okuma hatası yalnız o oturumu bağlar; çeviri yeniden başlayınca gelişmiş yeniden denenir.
+    [Fact]
+    public async Task AFailingAdvancedReaderIsTriedAgainInTheNextSession()
+    {
+        var (controller, services, _) = Ready(new FakeServices { OcrModel = new FakeOcrModel { IsInstalled = true } });
+        controller.Settings = controller.Settings with { OcrEngine = OcrEngine.Advanced };
+        await controller.StartAsync();
+        for (var i = 0; i < AdvancedReaderGuard.FailureLimit; i++) services.AdvancedGuard!.Failed();
+        Assert.False(controller.AdvancedOcrSlow);
+        controller.Settings = controller.Settings with { SourceLanguage = "ja" };
+        Assert.Equal(1, services.AdvancedOpened);
+        controller.Stop();
+        await controller.StartAsync();
+        Assert.Equal(2, services.AdvancedOpened);
         controller.Dispose();
     }
 
@@ -2490,6 +2748,11 @@ public class AppControllerRunTests
         var text = Localizer.ForLanguage("en");
         Assert.Equal("Turn on your PS5", AppController.StatusText(SessionState.Disconnected(DisconnectKind.ConsoleAsleep), true, text));
         Assert.Equal("Remote Play is in use on another device", AppController.StatusText(SessionState.Disconnected(DisconnectKind.InUse), true, text));
+        // Yeniden deneme sürerken (kendi eski oturumumuz) "başka cihaz" denmez (#1920).
+        Assert.Equal("The PS5 is closing the previous connection. Reconnecting in a few seconds…",
+            AppController.StatusText(SessionState.Disconnected(DisconnectKind.InUse), true, text, inUseReleasing: true));
+        Assert.Equal(InUseRetry.Event.InUse, AppController.InUseEvent(SessionState.Disconnected(DisconnectKind.InUse)));
+        Assert.Equal(InUseRetry.Event.OtherDisconnect, AppController.InUseEvent(SessionState.Disconnected(DisconnectKind.Network)));
         Assert.Equal("The PS5 did not accept the connection yet. It may still be starting up, or its network address may have changed. Reconnecting and searching for the PS5… If this keeps happening, make sure the PS5 is on and on the same network.", AppController.StatusText(SessionState.Disconnected(DisconnectKind.Refused), true, text));
         Assert.Equal("Lost the connection to the PS5. Reconnecting… If this keeps happening, connect the PS5 to the router with a cable.",
             AppController.StatusText(SessionState.Disconnected(DisconnectKind.Network), true, text));
@@ -3574,6 +3837,19 @@ public class TvAppInstallTests
         Assert.Equal(TvAppKind.Unknown, controller.TvApp.Kind);
     }
 
+    /// <summary>TV'de kumandayla seçilen giriş "TV girişi" ayarına yazılır; başka TV'nin seçimi yazılmaz.</summary>
+    [Fact]
+    public async Task InputChosenOnTheTvIsSaved()
+    {
+        var controller = Make(new FakeServices());
+        await controller.PairAsync(Tv);
+        controller.TryHdmiInput(1, confirmed: true);
+        controller.TvInputChosen(3, "203.0.113.7");
+        Assert.Equal(1, controller.Settings.Style.HdmiInput);
+        controller.TvInputChosen(3, Tv.Host);
+        Assert.Equal(3, controller.Settings.Style.HdmiInput);
+    }
+
     /// <summary>#884, #891: anahtar bu bilgisayarda yokken TV'deki LG uygulaması eski kalıyor, hiç uyarı çıkmıyordu. TV
     /// sürümünü altyazı akışıyla bildirir (bildirmeyen eski sayılır); ana ekran "TV uygulamasını güncelle" der.</summary>
     [Fact]
@@ -3602,6 +3878,106 @@ public class TvAppInstallTests
         controller.TvAppReported("0.6.1");
         Assert.Null(controller.TvAppOutdated);
         Assert.False(controller.ShowTvAppUpdate);
+    }
+
+    /// <summary>
+    /// 22 Ara: Google Play'den kurulmuş Android TV uygulaması (TV 0.9.149+ akışta store=play bildirir) eskiyse bu bilgisayar
+    /// kurmayı denemez, "TV uygulamasını güncelle" düğmesi çıkmaz; durum satırı TV'deki Play Store'u gösterir. Mac, iPhone ve
+    /// Android ile aynı.
+    /// </summary>
+    [Fact]
+    public async Task OutdatedPlayStoreTvAppIsUpdatedFromThePlayStore()
+    {
+        var services = new FakeServices();
+        services.Bundled[TvBrand.AndroidTv] = new BundledTvApp("couchsubs-androidtv_0.7.0.apk", "0.7.0");
+        services.AndroidHosts.Add("192.168.1.40");
+        var controller = Make(services, new MemoryStore());
+        await controller.PairAsync(new LgTv("Android TV", "192.168.1.40", TvBrand.AndroidTv));
+        var before = services.BrandInstalls.Count;
+        controller.TvAppReported("0.6.0", "192.168.1.40", fromPlay: true);
+        await Task.Yield();
+        Assert.Equal(new TvAppOutdated("0.6.0", "0.7.0", true), controller.TvAppOutdated);
+        Assert.False(controller.ShowTvAppUpdate);
+        Assert.Equal(before, services.BrandInstalls.Count);
+        Assert.Contains("Play Store", controller.TvStatusText);
+        var text = Localizer.ForLanguage("tr");
+        Assert.Contains("Play Store", text[TvAppMessages.PlayUpdateMessage]);
+        Assert.NotEqual(TvAppMessages.PlayUpdateMessage, text[TvAppMessages.PlayUpdateMessage]);
+        // Telefon/bilgisayarın kurduğu APK (store yok): eski davranış, güncelleme önerilir.
+        controller.TvAppReported("0.6.0", "192.168.1.40");
+        Assert.Equal(new TvAppOutdated("0.6.0", "0.7.0"), controller.TvAppOutdated);
+        Assert.True(controller.ShowTvAppUpdate);
+    }
+
+    /// <summary>
+    /// #1809 (CS-XDRMVH): TV'nin Play Store'undan kurulan 0.9.140, bu bilgisayardaki paketten eski ama mağazada yenisi yok:
+    /// öneri çıkmaz. Kaynağı bilinmiyorsa sessiz denetim imzaya bakar ve kaynağı kaydeder; bu bilgisayarın kurduğu eski kopya
+    /// için öneri eskisi gibi çıkar. Mac, iPhone ve Android ile aynı.
+    /// </summary>
+    [Fact]
+    public async Task StoreCopyOfTheTvAppIsNotCalledOutdated()
+    {
+        const string host = "192.168.1.40";
+        var services = new FakeServices { AndroidVersionKept = "0.9.140" };
+        services.Bundled[TvBrand.AndroidTv] = new BundledTvApp("couchsubs-androidtv_0.9.149.apk", "0.9.149");
+        var store = new MemoryStore();
+        var controller = Make(services, store);
+        // TV'de hata ayıklama kapalı: kaynak bilinmiyor, denetim yapılamaz; yine de öneri çıkmaz.
+        await controller.PairAsync(new LgTv("Android TV", host, TvBrand.AndroidTv));
+        controller.TvAppReported("0.9.140", host);
+        await Task.Yield();
+        Assert.Null(controller.TvAppOutdated);
+        Assert.False(controller.ShowTvAppUpdate);
+        Assert.Empty(services.BrandInstalls);
+        Assert.Null(store.Load<string>(StoreKeys.TvAppVersion));
+
+        // Hata ayıklama açık: sessiz denetim mağaza kopyasına dokunmadan kaynağını öğrenir.
+        services.AndroidHosts.Add(host);
+        controller.TvAppReported("0.9.140", host);
+        for (var i = 0; i < 100 && store.Load<string>(StoreKeys.TvAppVersion) is null; i++) await Task.Delay(10);
+        Assert.Equal("0.9.140", store.Load<string>(StoreKeys.TvAppVersion));
+        Assert.True(store.Load<bool>(StoreKeys.TvAppFromPlay));
+        Assert.Equal(TvAppKind.UpToDate, controller.TvApp.Kind);
+        controller.TvAppReported("0.9.140", host);
+        Assert.Null(controller.TvAppOutdated);
+        Assert.Single(services.BrandInstalls);
+
+        // Mağaza kopyasının yerine telefondan eski bir APK kurulmuş (mağazada hiç olmayan sürüm): öneri çıkar.
+        controller.TvAppReported("0.9.144", host);
+        Assert.Equal(new TvAppOutdated("0.9.144", "0.9.149"), controller.TvAppOutdated);
+        Assert.False(store.Load<bool>(StoreKeys.TvAppFromPlay));
+
+        // Kullanıcı kaldırıp yeniden mağazadan kurdu: bilinen sürüm daha yeniydi, bildirilen mağaza sürümü.
+        controller.TvAppReported("0.9.140", host);
+        Assert.Null(controller.TvAppOutdated);
+        Assert.True(store.Load<bool>(StoreKeys.TvAppFromPlay));
+    }
+
+    /// <summary>Kaynağı kaydedilmeden önce bu bilgisayarın kurduğu 0.9.140 (kayıtta yalnız sürüm var): öneri eskisi gibi çıkar.</summary>
+    [Fact]
+    public async Task OwnOldCopyOfTheTvAppStillGetsTheUpdate()
+    {
+        const string host = "192.168.1.40";
+        var services = new FakeServices { InstallError = DevModeError.InstallFailed };
+        services.Bundled[TvBrand.AndroidTv] = new BundledTvApp("couchsubs-androidtv_0.9.149.apk", "0.9.149");
+        var store = new MemoryStore();
+        store.Save(StoreKeys.Tv, new LgTv("Android TV", host, TvBrand.AndroidTv));
+        store.Save(StoreKeys.TvAppVersion, "0.9.140");
+        var controller = Make(services, store);
+        await controller.PairAsync(new LgTv("Android TV", host, TvBrand.AndroidTv));
+        controller.TvAppReported("0.9.140", host);
+        await Task.Yield();
+        Assert.Equal(new TvAppOutdated("0.9.140", "0.9.149"), controller.TvAppOutdated);
+        Assert.True(controller.ShowTvAppUpdate);
+    }
+
+    /// <summary>Kullanıcı mağaza kopyasının üstüne kurmak isterse: hata değil, "bir şey yapmanız gerekmez" metni.</summary>
+    [Fact]
+    public void StoreCopyMessageSaysNothingIsNeeded()
+    {
+        var text = Localizer.ForLanguage("tr");
+        var message = TvAppMessages.Problem(new TvAppState(TvAppKind.Failed, Error: DevModeError.PlayCopy), TvBrand.AndroidTv, text, "tvinstall.log");
+        Assert.Contains("Mağazada güncelleme görünmüyorsa bir şey yapmanız gerekmez", message);
     }
 
     /// <summary>İki TV'li ev (X, beta.105): seçili TV LG, altyazı aynı ağdaki Android TV'nin eski uygulamasına gidiyor.
@@ -4028,6 +4404,8 @@ internal sealed class FakeXbox(IReadOnlyList<XboxConsole> consoles) : IXboxServi
 {
     public List<bool> LegacyFrameRateRequests { get; } = [];
     public event Action<string>? TokenUpdated { add { } remove { } }
+    public event Action? SignInExpired;
+    public void ExpireSignIn() => SignInExpired?.Invoke();
     public void Clear() { }
     public Action? ClosedForUpdate { get; set; }
     public void CloseSessionsForUpdate() => ClosedForUpdate?.Invoke();

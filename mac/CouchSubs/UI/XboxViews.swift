@@ -7,13 +7,13 @@ import CouchSubsCore
 import RemotePlay
 import SwiftUI
 
-/// Konsol türü seçimi (karşılama adımı ve Ayarlar › Konsol): PlayStation 5 ya da Xbox (Beta).
+/// Konsol türü seçimi (karşılama adımı ve Ayarlar › Konsol): PS5 / PS4 ya da Xbox (Beta).
 struct ConsolePicker: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
         Picker("Console", selection: Binding(get: { model.platform }, set: { model.choosePlatform($0) })) {
-            Text(verbatim: "PlayStation 5").tag(ConsolePlatform.playstation)
+            Text(verbatim: "PS5 / PS4").tag(ConsolePlatform.playstation)
             Text("Xbox Series / Xbox One (Beta)").tag(ConsolePlatform.xbox)
         }
         .labelsHidden()
@@ -83,7 +83,10 @@ struct XboxLoginStep: View {
                         copied = false
                     }
                     .buttonStyle(.dsSecondary)
-                    if error != nil { Button("Show Log File") { showXboxLogFile() }.buttonStyle(.dsSecondary) }
+                    if error != nil {
+                        Button("Show Log File") { showXboxLogFile() }.buttonStyle(.dsSecondary)
+                        LogSendButton(compact: true)
+                    }
                 }
             }
             .frame(maxWidth: .infinity)
@@ -205,6 +208,7 @@ struct XboxConsoleStep: View {
                     HStack(spacing: DS.space("xs")) {
                         if needsSignIn { Button("Sign In with Microsoft") { model.back() }.buttonStyle(.dsPrimary) }
                         Button("Show Log File") { showXboxLogFile() }.buttonStyle(.dsSecondary)
+                        LogSendButton(compact: true)
                     }
                 }
             }
@@ -263,7 +267,7 @@ struct XboxConsoleStep: View {
     }
 }
 
-/// Ayarlar › Konsol ve Kaynak › KONSOL: PlayStation 5 / Xbox sekmeleri; PS5'te eşleşen PS5 ve ikinci hesap, Xbox'ta bağlı
+/// Ayarlar › Konsol ve Kaynak › KONSOL: PS5-PS4 ve Xbox sekmeleri; PS5'te eşleşen PS5 ve ikinci hesap, Xbox'ta bağlı
 /// Xbox ve Microsoft hesabı.
 struct ConsoleSettingsCard: View {
     @EnvironmentObject private var model: AppModel
@@ -277,7 +281,7 @@ struct ConsoleSettingsCard: View {
         DSCard(scrolls: false) {
             DSCardHeader("Console")
             DSTabs(selection: Binding(get: { model.platform }, set: { model.choosePlatform($0) }),
-                   items: [(ConsolePlatform.playstation, LocalizedStringKey("PlayStation 5")), (ConsolePlatform.xbox, LocalizedStringKey("Xbox"))])
+                   items: [(ConsolePlatform.playstation, LocalizedStringKey("PS5 / PS4")), (ConsolePlatform.xbox, LocalizedStringKey("Xbox"))])
             if model.isXbox {
                 DSRow(title: LocalizedStringKey(model.xboxConsole.map { $0.name.isEmpty ? "Xbox" : $0.name } ?? "Xbox"),
                       subtitle: "Xbox support is in Beta. If something goes wrong, tell us and we'll fix it as soon as we can.",
@@ -292,7 +296,7 @@ struct ConsoleSettingsCard: View {
                             Button("Sign out of Microsoft") { model.signOutXbox() }.buttonStyle(DSButtonStyle(kind: .compact))
                         }
                     } else {
-                        Text("Xbox support is in Beta. If something goes wrong, tell us and we'll fix it as soon as we can.").dsMuted()
+                        Text("Sign in with the Microsoft account you use on your Xbox.").dsMuted()
                     }
                 }
             } else {

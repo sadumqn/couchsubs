@@ -25,6 +25,8 @@ internal class PhoneRegionSession(
     private val panel: () -> PhonePanelOptions = { PhonePanelOptions() },
     /** Telefonun açılışları arasında kalan çeviriler ve panelin yazı boyu ([PhoneMemory]); izleyici verir. */
     private val memory: PhoneMemory = PhoneMemory(),
+    /** Oyunun dili İngilizce mi ([OcrNoise.clean]). */
+    private val englishSource: Boolean = true,
 ) {
     companion object {
         const val ID = SubtitleServer.GAME_PHONE_ID
@@ -104,6 +106,12 @@ internal class PhoneRegionSession(
             }
             return worse
         }
+
+        /** Gösterilen ve okunan sayfa kartlı, okuma aynı yazının başka bölünüşü ([PhoneSteady.resplitCards]). */
+        fun resplitCards(current: List<ChatRow>, previous: List<ChatRow>): Boolean =
+            PhoneSteady.pageKind(previous.map { it.role }) == PhoneSteady.PageKind.CARDS &&
+                PhoneSteady.pageKind(current.map { it.role }) == PhoneSteady.PageKind.CARDS &&
+                PhoneSteady.resplitCards(previous.map { it.text }, current.map { it.text })
 
         fun arranged(items: List<ScreenTranslation.Item>, pose: GamePhoneGeometry.Pose?, aspect: Double,
                      options: PhonePanelOptions, line: Double? = null): List<ScreenTranslation.Item> {
@@ -302,7 +310,7 @@ internal class PhoneRegionSession(
         if (raw.lines.isEmpty()) trace.note(PhoneTrace.COMPONENT, PhoneTrace.EMPTY_FLAT, "Phone", onLog)
         val reading = GamePhoneText.forTranslation(raw)
         val place = region.box
-        val groups = GamePhoneText.groups(reading)
+        val groups = GamePhoneText.groups(reading, englishSource)
         // Okunan satırların türü ve ilk sözcükleri ([PhoneRowsLog]: özet değişince, en çok 5 sn'de bir; iPhone ve Windows ile aynı).
         rowsLog.line(groups, monotonicClock(), reading.lines)?.let { line -> (onLog ?: DropLog.sink)?.invoke(line) }
         val icons = if (groups.any { it.icons != null }) capture.image.gray(region) else null
@@ -344,6 +352,15 @@ internal class PhoneRegionSession(
             if (!scrolling && previous != null && rendered.isNotEmpty() &&
                 worseChatRead(chatRows(next), chatRows(previous)) && holdDegraded(next)) {
                 note("PhoneSteady", "sohbette eksik okuma, gösterilen balonlar korundu", text(next))
+                recheck = true
+                return
+            }
+            // Kartlı sayfanın (haber makalesi) aynı yazısı başka bölünüşle ya da kenarı kesik okundu: gösterilen kartlar ve
+            // çevirileri kalır; aynı yeni bölünüş [PhoneSteady.DEGRADED_TURNS] okuma sürerse geçer (#1894, CS-A4SNN5; Windows
+            // ve Mac ile aynı).
+            if (!scrolling && previous != null && rendered.isNotEmpty() &&
+                resplitCards(chatRows(next), chatRows(previous)) && holdDegraded(next)) {
+                note("PhoneSteady", "kartlı sayfa başka bölünüşle okundu, gösterilen kartlar korundu", text(next))
                 recheck = true
                 return
             }

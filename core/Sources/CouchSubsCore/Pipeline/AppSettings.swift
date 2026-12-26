@@ -12,6 +12,8 @@ public enum StoreKey {
     public static let tvDevKey = "tvDevKey"
     /// Samsung ve Android TV'ye CouchSubs'ın kurduğu sürüm (LG'de sürüm TV'den okunur).
     public static let tvAppVersion = "tvAppVersion"
+    /// `tvAppVersion`'daki Android TV kopyası TV'nin Play Store'undan mı (Mac; bkz. `TVAppRecord`, #1809).
+    public static let tvAppFromPlay = "tvAppFromPlay"
     /// LG geliştirici modu süresinin son uzatıldığı an.
     public static let devSessionRenewed = "devSessionRenewed"
     /// Aynı süre TV adresine göre tutulur; ikinci TV birincinin kaydıyla atlanmaz.
@@ -37,6 +39,10 @@ public enum StoreKey {
     /// OBS katmanı ya da ikinci ekran bu kurulumda en az bir kez bağlandı (UserDefaults): Mac'te altyazı sunucusu uygulama
     /// açılınca açılır (CS-JVARMM). Windows: StoreKeys.ViewerSeen.
     public static let viewerSeen = "viewerSeen"
+    /// Kullanıcının tek tek kapattığı oyun paketlerinin kimlikleri (UserDefaults; iPhone'daki PhoneModel ile aynı ad).
+    public static let disabledPacks = "disabledPacks"
+    /// Mac: "Yeniden Başlat"ta kapanan kopyanın bıraktığı kayıt (UserDefaults; bkz. `RelaunchHandoff`).
+    public static let relaunch = "relaunch"
 }
 
 /// Ayarlardaki çeviri motoru seçimi. Ücretsiz olan cihaz üstü çeviridir; bulut motorları kullanıcının kendi anahtarıyla

@@ -293,6 +293,52 @@
       "note": "altyazı yok; elde kitap kapağı"
     },
     {
+      "id": "gta6-1385-kitap-panel-ust",
+      "file": "gta6-1385-kitap-panel-ust.jpg",
+      "source": "GitHub #1385 (Android beta.133, Xbox): Xbox'ın kendi ekran görüntüsü (Paylaş düğmesi), çevirisiz temiz kare",
+      "game": "GTA 6",
+      "note": "elde açık kitap (PASSION B.C.), 'Show text' ile solda okuma paneli açık, sayfa başı (#1385): altyazı ve telefon yok; sayfadaki yazı panelin eğik kopyası, alınmaz. Panelin her paragrafı kendi yerinde ayrı çevrilir",
+      "screen": {
+        "blocks": [
+          "PASSION B.C.",
+          "Nathalia spent her afternoon at a neighboring watering hole, scrubbing her body free of her tumultuous morning. 'Ooga booga unga booga,' her father's words echoed in her ears.",
+          "As hard as she tried, she just couldn't wrap her thick skull around how he could offer her up to breed with Jarc. Sure, Jarc would soon become ruler over their Cro-Magnon tribe, and perhaps it was true that he had been the most successful hunter this winter, but still, it wasn't fair. She should be able to choose her own suitor, this was the big 40,000 BCE, after all."
+        ],
+        "within": [
+          0,
+          0,
+          0.262,
+          0.9
+        ]
+      }
+    },
+    {
+      "id": "gta6-1385-kitap-panel-kaydirilmis",
+      "file": "gta6-1385-kitap-panel-kaydirilmis.jpg",
+      "source": "GitHub #1385 (Android beta.133, Xbox): Xbox'ın kendi ekran görüntüsü (Paylaş düğmesi), çevirisiz temiz kare",
+      "game": "GTA 6",
+      "note": "aynı kitap, okuma paneli kaydırılmış (#1385): altyazı ve telefon yok; panelin üst ve alt kenarında soluklaşan yarım satırlar ('40,000 BCE, after all.', 'She thrashed…') tek başına çevrilmez",
+      "screen": {
+        "blocks": [
+          "A sudden movement from the tree line sent a shiver down Nathalia's hairy spine. She knew all too well the feeling of being watched, as she was the most beautiful of the tribe king's daughters, according to her brother/soon-to-be baby daddy, Jarc.",
+          "She shifted slowly, making no sudden movements as she quietly reached for her spear... and then she saw it: two swampy brown eyes piercing through the bushes. Her heart began to beat as fast as the wings of a Falco peregrinus; usually she would run, but this was her moment. If she could prove herself useful as a hunter, perhaps her father would change the tune of his Divje Babe flute."
+        ],
+        "within": [
+          0,
+          0,
+          0.262,
+          0.9
+        ]
+      }
+    },
+    {
+      "id": "gta6-1385-kitap-panel-kapali",
+      "file": "gta6-1385-kitap-panel-kapali.jpg",
+      "source": "GitHub #1385 (Android beta.133, Xbox): Xbox'ın kendi ekran görüntüsü (Paylaş düğmesi), çevirisiz temiz kare",
+      "game": "GTA 6",
+      "note": "aynı kitap, okuma paneli kapalı (#1385): altyazı ve telefon yok (sayfa GTA 6 telefonu sanılıyordu); sayfanın hiç alınmadığını, sağ alttaki tuş çubuğunun alındığını ocr/printed-page.json sınar"
+    },
+    {
       "id": "gta6-n2-boya",
       "file": "gta6-n2-boya.jpg",
       "source": "youtube.com/watch?v=YDNs_sPEcJc&t=2910s — GTA 6 Walkthrough Part 1 (MKIceAndFire, no commentary)",
@@ -317,6 +363,21 @@
       "source": "youtube.com/watch?v=-D_wt4GXmNw&t=1280s — GTA 6 Walkthrough Part 3 (MKIceAndFire, no commentary)",
       "game": "GTA 6",
       "note": "altyazı yok; sağ altta telefon bildirimi"
+    },
+    {
+      "id": "gta6-1897-kart-cal",
+      "file": "gta6-1897-kart-cal.jpg",
+      "source": "GitHub #1897 (Dorukhan92): PS5'in kendi ekran görüntüsü (Paylaş düğmesi, 3840x2160'tan 1920x1080'e küçültüldü), çevirisiz temiz kare",
+      "game": "GTA 6",
+      "subtitle": "Security: Eh... They come back, let me know.",
+      "note": "sağ altta Cal'ın mesaj kartı aydınlık duvarın önünde (#1897, CS-PKBKRJ): yarı saydam kartın zemini soldan sağa 185'ten 230'a açılıyor, sağ kenarı duvardan ayrılmıyor; kart bütünüyle (x 0,78-0,98) bulunur, alt şerit alanının kestiği okumayla da"
+    },
+    {
+      "id": "gta6-1897-kart-kirk",
+      "file": "gta6-1897-kart-kirk.jpg",
+      "source": "GitHub #1897 (Dorukhan92): PS5'in kendi ekran görüntüsü (Paylaş düğmesi, 3840x2160'tan 1920x1080'e küçültüldü), çevirisiz temiz kare",
+      "game": "GTA 6",
+      "note": "altyazı yok; gece köprüde sağ altta Kirk'ün mesaj kartı (#1897), sağ üstte 'Map updated' bildirimi"
     },
     {
       "id": "gta6-n5-tisort",
@@ -1195,6 +1256,39 @@
         "liz"
       ],
       "note": "doğru okuma yeniden çevrilmeli (küfür sansürsüz kalır)"
+    },
+    {
+      "id": "gta6-1897-ipucu-merchants",
+      "file": "gta6-1897-ipucu-merchants.jpg",
+      "source": "GitHub #1897 (Android beta.135): PS5'in kendi ekran görüntüsü (Paylaş düğmesi, 4K'dan 1920x1080'e küçültüldü), çevirisiz temiz kare",
+      "game": "GTA 6",
+      "note": "altyazı yok; solda koyu bilgi kutusu (#1897): kalın başlayan üç satır, sonunda motosiklet simgesi. Bütün paragraf kutunun içinde tek seferde çevrilir; arkadaki dükkân yazıları (RICANTS, ZENITH, COOLANT) çevrilmez, menü sanılmaz",
+      "screen": {
+        "blocks": ["Dirt Merchants offers exclusive builds to style and tune bikes for off-roading"],
+        "within": [0.0, 0.26, 0.24, 0.375]
+      }
+    },
+    {
+      "id": "gta6-1897-ipucu-motosiklet",
+      "file": "gta6-1897-ipucu-motosiklet.jpg",
+      "source": "GitHub #1897 (Android beta.135): PS5'in kendi ekran görüntüsü (Paylaş düğmesi, 4K'dan 1920x1080'e küçültüldü), çevirisiz temiz kare; gönderen sağdan kırpmıştı, 16:9'a düz koyu renkle tamamlandı",
+      "game": "GTA 6",
+      "note": "altyazı yok; solda koyu bilgi kutusu (#1897), üç satır, son satır tek sözcük",
+      "screen": {
+        "blocks": ["They specialize in dirt bikes, but offer basic services for any motorcycle."],
+        "within": [0.0, 0.26, 0.23, 0.375]
+      }
+    },
+    {
+      "id": "gta6-1897-ipucu-garaj",
+      "file": "gta6-1897-ipucu-garaj.jpg",
+      "source": "GitHub #1897 (Android beta.135): PS5'in kendi ekran görüntüsü (Paylaş düğmesi, 4K'dan 1920x1080'e küçültüldü), çevirisiz temiz kare; gönderen sağdan kırpmıştı, 16:9'a düz koyu renkle tamamlandı",
+      "game": "GTA 6",
+      "note": "altyazı yok; solda koyu bilgi kutusu (#1897), dört satır, cümlenin içinde garaj simgesi (yazı tanıma \"I\" okuyor)",
+      "screen": {
+        "blocks": ["Specialty garages will be marked while in a compatible vehicle, to access exclusive cosmetic and bodywork mods."],
+        "within": [0.0, 0.26, 0.22, 0.405]
+      }
     }
   ],
   "phoneScenarios": [

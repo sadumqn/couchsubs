@@ -181,6 +181,10 @@ class SubtitleServer(
     /** 403 alan Origin değerleri günlüğe bir kez yazılır (GitHub #1132; uygulamanın günlüğü, [DropLog.sink]). */
     private val rejectedOrigins = SubtitleAccess.RejectedOrigins()
     private val tvEvents = SubtitleAccess.TvEventLog()
+    /** Samsung TV uygulamayı açılır açılmaz arka plana atıyor mu (Anynet+, CS-NP2RR2; TV'nin olay satırlarından). */
+    val sourceSwitch = com.couchsubs.mobile.tv.SamsungSourceSwitch()
+    /** [sourceSwitch] döngüyü tanıdı (bir kez; sunucunun iş parçacığında). Ana ekranda uyarı, günlüğe satır. */
+    @Volatile var onSourceSwitchLoop: (() -> Unit)? = null
     fun rotateKey(key: String) {
         val closing = synchronized(lock) {
             accessKey = key
@@ -229,6 +233,9 @@ class SubtitleServer(
         fun legacyClearHoldMs(textLength: Int): Long = minOf(5000, 2000 + 60 * maxOf(0, textLength)).toLong()
 
         /** `v` parametresi: yalnız rakam ve nokta, en çok 20 karakter; yoksa ya da bozuksa boş (eski TV sayılır). */
+        /** `/events?store=` değeri Google Play mi (TV uygulamasının kurulduğu yer; Mac, iPhone ve Windows ile aynı). */
+        fun isPlayStore(value: String?): Boolean = value?.trim()?.lowercase() == "play"
+
         fun tvAppVersion(value: String?): String =
             value?.takeIf { it.isNotEmpty() && it.length <= 20 && it.all { c -> c in '0'..'9' || c == '.' } } ?: ""
 
@@ -292,6 +299,9 @@ class SubtitleServer(
 
         /** `hdmi` parametresi: 1-4 arası tek rakam, değilse null. */
         fun hdmiPort(value: String?): Int? = value?.singleOrNull()?.takeIf { it in '1'..'4' }?.let { it - '0' }
+
+        /** Akışın bildirdiği giriş TV'de elle seçildiyse numarası; TV'nin kendiliğinden açtığı giriş ve eski TV uygulaması null. */
+        fun chosenInput(hdmi: String?, by: String?): Int? = if (by == "tv") hdmiPort(hdmi) else null
 
         /**
          * `/hello` yanıtı: uygulama, kurulum kimliği, bağlı TV sayısı ve `live` (Mac ve Windows ile aynı biçim). `live`: bu
@@ -583,6 +593,8 @@ class SubtitleServer(
 
     /** TV'ye yeniden gönderilmek üzere tutulan ek alan sayısı (bellek dökümü, CS-ESXRNP). */
     val liveRegionCount: Int get() = synchronized(lock) { liveRegions.size }
+    /** Tutulan ek alanların kimlikleri (testler). */
+    internal val liveRegionIds: Set<String> get() = synchronized(lock) { liveRegions.keys.toSet() }
 
     /** [liveRegions]'ın yenilenme aralığı; [start]'tan önce ayarlanır (testler kısaltır). */
     internal var regionRefreshMs = REGION_REFRESH_MS
@@ -650,10 +662,19 @@ class SubtitleServer(
      * hiç "TV uygulamasını güncelle" çıkmıyordu (GitHub #884, #891). Windows ve Mac/iPhone ile aynı.
      */
     @Volatile var tvAppVersion: String? = null
+
+    /** Son bağlanan TV uygulaması Google Play'den kurulmuş (akışta `store=play`; TV 0.9.149+, Android TV). */
+    @Volatile var tvAppFromPlay: Boolean = false
         private set
 
     /** TV uygulaması altyazı akışına her bağlandığında bildirdiği sürümle (boş: eski TV uygulaması) çağrılır (sunucunun iş parçacığında). */
     @Volatile var onTvAppVersion: ((version: String, host: String) -> Unit)? = null
+
+    /**
+     * Kullanıcı girişi TV'de kumandayla seçti (TV 0.9.150+, `/events?hdmi=2&hdmiBy=tv`): giriş ve TV'nin adresi (sunucunun
+     * iş parçacığında). Uygulama kendi "TV girişi" ayarına yazar. Mac/iPhone ve Windows ile aynı.
+     */
+    @Volatile var onTvInputChosen: ((port: Int, host: String) -> Unit)? = null
 
     /**
      * Bu telefonun paketindeki TV uygulamasının sürümü: `link` olayının `latest` alanıyla TV'ye bildirilir. TV'deki
@@ -661,6 +682,12 @@ class SubtitleServer(
      * 0.9.94'teydi). null ya da boş: alan gönderilmez. Windows ve Mac/iPhone ile aynı.
      */
     @Volatile var latestTvAppVersion: String? = null
+
+    /**
+     * Bağlanan TV'nin (adresi) uygulaması için bu telefonun kaydında bilinenler ([TvAppSource.Known]); mağazadan kurulmuş Android TV
+     * kopyasına `latest` bildirilmez, yoksa TV'nin paneli mağazada olmayan sürüm için "TV uygulaması eski" der (#1809).
+     */
+    @Volatile var knownTvApp: ((host: String) -> TvAppSource.Known?)? = null
 
     /** İstenen port doluysa denenecek portlar (null: 8787 için [FALLBACK_PORTS]); testler kendi listesini verir. */
     @Volatile var fallbackPorts: List<Int>? = null
@@ -804,7 +831,7 @@ class SubtitleServer(
     override fun sendRegion(
         id: String, text: String, box: TextBox?, lineHeight: Double?, icons: List<IconPlacement>?,
         blocks: List<ScreenTranslation.Item>?,
-    ) {
+    ): Unit = synchronized(regionOrder) {
         val blocks = if (id != GAME_PHONE_ID && blocks != null) steadied(blocks.filter { area(it.box) <= MAX_BOX_AREA }) else blocks
         if (id != GAME_PHONE_ID) {
             val visible = synchronized(screenStyle) {
@@ -847,7 +874,7 @@ class SubtitleServer(
         onEvent?.invoke(SubtitleEvent.Region(id, text, box, blocks?.takeIf { text.isNotEmpty() }))
     }
 
-    override fun clearRegions() {
+    override fun clearRegions(): Unit = synchronized(regionOrder) {
         synchronized(screenStyle) {
             regionShown.clear()
             regionVisible.clear()
@@ -857,6 +884,25 @@ class SubtitleServer(
             broadcast(frame("region-clear", emptyMap()), subtitle = true)
         }
         onEvent?.invoke(SubtitleEvent.RegionsCleared)
+    }
+
+    /**
+     * Ek alan gönderimlerinin sırası: bir alanın durumu ([regionShown]), TV'ye giden olayı ([liveRegions]) ve [onEvent] tek
+     * parça ilerler. [observe] kararını kare iş parçacığında verip olayı kilidin dışında gönderiyordu; ekran yazısı izleyicisi
+     * arada alanı kaldırınca eski çeviri kaldırma olayından SONRA gidiyor, kutu [liveRegions]'da kalıp 5 sn'de bir `keep`
+     * ile yenileniyor, yazı ekrandan kalktığı hâlde dakikalarca TV'de duruyordu (#1385). Mac/iPhone ve Windows aynı.
+     */
+    private val regionOrder = Any()
+
+    /**
+     * Emniyet: ekran yazısı izleyicisinin artık bilmediği kutu TV'de kalmaz (#1385). [ids]: izleyicinin gösterdiğini bildiği
+     * alanlar; telefon kartı dışında listede olmayan alan kaldırılır, kimliği döner (günlük için).
+     */
+    override fun retainRegions(ids: Set<String>): List<String> = synchronized(regionOrder) {
+        val held = synchronized(lock) { liveRegions.keys.toSet() } + synchronized(screenStyle) { regionShown.keys.toSet() }
+        val orphans = held.filter { it != GAME_PHONE_ID && it !in ids }.sorted()
+        for (id in orphans) sendRegion(id, "", null, null)
+        orphans
     }
 
     /**
@@ -878,6 +924,8 @@ class SubtitleServer(
     private val presence = ScreenPresence()
     /** [ScreenPresence]'ın kaldırma ve geri getirme kararları altyazı günlüğüne ([DropLog]; sınırlı, tekrarsız). */
     internal var presenceDrops = DropLog()
+    /** Kaldırılmış alanın geri çizilmeyen eski çevirisi ([regionOrder], #1385); [presenceDrops]'un dakikalık sınırına takılmaz. */
+    private val staleDrops = DropLog()
     private var screenShown: Pair<List<ScreenTranslation.Item>, Long>? = null
     /**
      * Her [sendScreen] ve [clearScreen] bir üst numara verir. [observe] değişikliği kilidin dışında gönderir; arada
@@ -891,6 +939,8 @@ class SubtitleServer(
     )
     private val regionShown = java.util.TreeMap<String, RegionSent>()
     private val regionVisible = mutableMapOf<String, List<Boolean>>()
+    /** [observe]'un bir alanda gördüğü değişiklik: [sent] gönderilmiş çeviri, [flags] öğelerin yeni görünürlüğü. */
+    private class RegionChange(val id: String, val sent: RegionSent, val flags: List<Boolean>)
 
     /**
      * Her karede çağrılır: çevirisi gösterilen yazılar hâlâ yerinde mi ([ScreenPresence]). Özgün yazısı kalkan öğe TV'den ve
@@ -902,7 +952,7 @@ class SubtitleServer(
         val now = monotonicClock()
         val frameTime = time ?: now
         var screenChange: List<ScreenTranslation.Item>? = null
-        val regionChanges = mutableListOf<Triple<String, RegionSent, List<ScreenTranslation.Item>>>()
+        val regionChanges = mutableListOf<RegionChange>()
         var until = now
         val flips = mutableListOf<Triple<String, Boolean, String>>()
         var epoch = 0L
@@ -945,9 +995,7 @@ class SubtitleServer(
                         flips.add(Triple(sent.blocks[i].source, part[i], reasons[offset - sent.blocks.size + i] ?: ""))
                     }
                 }
-                if (part != was) {
-                    regionChanges.add(Triple(id, sent, sent.blocks.filterIndexed { i, _ -> part[i] }))
-                }
+                if (part != was) regionChanges.add(RegionChange(id, sent, part))
             }
             until = screenShown?.second ?: now
         }
@@ -963,8 +1011,20 @@ class SubtitleServer(
                 if (synchronized(screenStyle) { screenEpoch == epoch }) emitScreen(items, maxOf(1L, until - now).toInt())
             }
         }
-        for ((id, sent, kept) in regionChanges) {
-            emitRegion(id, if (kept.isEmpty()) "" else sent.text, sent.box, sent.lineHeight, sent.icons, kept.ifEmpty { null })
+        for (change in regionChanges) {
+            // Alan arada kaldırıldıysa ya da yeni çeviriyle gönderildiyse eski çeviri onun üstüne yazılmaz ([regionOrder]).
+            val sent = change.sent
+            val gone = synchronized(regionOrder) {
+                val current = synchronized(screenStyle) {
+                    regionShown[change.id]?.let { it === sent && regionVisible[change.id] == change.flags }
+                }
+                if (current == true) {
+                    val kept = sent.blocks.filterIndexed { i, _ -> change.flags[i] }
+                    emitRegion(change.id, if (kept.isEmpty()) "" else sent.text, sent.box, sent.lineHeight, sent.icons, kept.ifEmpty { null })
+                }
+                current == null
+            }
+            if (gone) staleDrops.note("ScreenPresence", "alan arada kaldırıldı, eski çevirisi geri çizilmedi", change.id, ::logPersistent)
         }
     }
 
@@ -1101,13 +1161,16 @@ class SubtitleServer(
                     if (!obs) {
                         val version = tvAppVersion(request.parameter("v"))
                         tvAppVersion = version
+                        // Google Play'den kurulmuş Android TV uygulaması (TV 0.9.149+): güncellemesi TV'deki Play Store'dan.
+                        tvAppFromPlay = isPlayStore(request.parameter("store"))
                         unreported = version.isEmpty()
                         val peer = SubtitleAccess.tvHost(socket.inetAddress)
                         // TV uygulamasının sistemi (Tizen/webOS/Android TV): yanlış markayla kaydedilmiş TV'nin onarımı için (#1862).
                         TvAppPlatform.record(peer, request.userAgent)
                         onTvAppVersion?.invoke(version, peer)
+                        chosenInput(request.parameter("hdmi"), request.parameter("hdmiBy"))?.let { onTvInputChosen?.invoke(it, peer) }
                     }
-                    openStream(socket, obs, cors, checkedKey, unreported, ViewerLinkLog.kind(request.parameter("viewer")))
+                    openStream(socket, obs, cors, checkedKey, unreported, ViewerLinkLog.kind(request.parameter("viewer")), request)
                 }
                 // TV uygulaması ağdaki CouchSubs'ı bu yanıtla tanır.
                 method == "GET" && path == "/obs" && obsOverlay.isNotEmpty() -> respondAndClose(socket, "200 OK", obsOverlay, cors, "text/html; charset=utf-8")
@@ -1132,6 +1195,8 @@ class SubtitleServer(
                 // sayfanın yenilenmesi, uygulamanın yeniden açılması nedeniyle günlüğe.
                 method == "GET" && path == "/tvlog" -> {
                     tvEvents.line(request.parameter("m"), request.parameter("a"), System.currentTimeMillis())?.let { line -> logPersistent(line) }
+                    if (sourceSwitch.note(SubtitleAccess.TvEventLog.clean(request.parameter("m")), request.parameter("a"),
+                            System.currentTimeMillis() / 1000.0)) onSourceSwitchLoop?.invoke()
                     // LG'nin ekran satırı adresiyle saklanır: kurulum 1280x720 paket kararını ondan da verebilir (#1098).
                     com.couchsubs.mobile.tv.lg.LgHdPackage.remember(
                         SubtitleAccess.tvHost(socket.inetAddress), SubtitleAccess.TvEventLog.clean(request.parameter("m")))
@@ -1169,7 +1234,7 @@ class SubtitleServer(
     }
 
     private fun openStream(socket: Socket, viewer: Boolean, cors: String, checkedKey: String, legacy: Boolean = false,
-                           viewerKind: String = "viewer") {
+                           viewerKind: String = "viewer", request: SubtitleAccess.Request? = null) {
         val head = StringBuilder()
             .append("HTTP/1.1 200 OK\r\n")
             .append("Content-Type: text/event-stream; charset=utf-8\r\n")
@@ -1179,6 +1244,9 @@ class SubtitleServer(
             .append("retry: 2000\n\n")
         val link = if (viewer) "" else makeLinkId()
         val client = Client(socket, viewer, legacy, link, if (viewer) viewerKind else "")
+        // Mağazadan kurulmuş Android TV kopyasına mağazada olmayabilecek sürüm bildirilmez (#1809).
+        val latest = if (viewer) "" else TvAppSource.latestFor(TvAppPlatform.of(request?.userAgent), tvAppVersion(request?.parameter("v")),
+            isPlayStore(request?.parameter("store")), tvAppVersion(latestTvAppVersion), knownTvApp?.invoke(client.host))
         // Başlık, listeye girdikten sonra gelebilecek ilk olaydan önce yazılır (istemci kilidi tutulurken eklenir).
         val count = synchronized(client) {
             val count = synchronized(lock) {
@@ -1186,7 +1254,6 @@ class SubtitleServer(
                 lastStyle?.let { head.append(styleFrame(it, setApart)) }
                 // Bağlantı kimliği stilden sonra (Mac/iPhone ve Windows ile aynı sıra; bkz. onTvStale).
                 if (!viewer) {
-                    val latest = tvAppVersion(latestTvAppVersion)
                     val json = if (latest.isEmpty()) mapOf("id" to link) else mapOf("id" to link, "latest" to latest)
                     head.append("event: link\ndata: ").append(Json.write(json)).append("\n\n")
                 }

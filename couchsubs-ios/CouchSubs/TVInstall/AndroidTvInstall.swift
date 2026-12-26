@@ -26,6 +26,8 @@ struct AndroidInstallFailure: Error, CustomStringConvertible {
     let error: AndroidInstallError
     var detail: String?
     var installedFromPlay = false
+    /// TV'deki kopyanın sürümü (Play kopyasında): arayüz "çalışmaya devam eder" ile "güncelleyin"i buna göre ayırır.
+    var installedVersion: String?
     var description: String { detail.map { "\(error): \($0)" } ?? "\(error)" }
 }
 
@@ -234,6 +236,8 @@ final class AndroidTvInstaller {
     struct Result: Sendable {
         let version: String
         let installed: Bool
+        /// TV'deki kopya TV'nin Play Store'undan kurulmuş (Play imzalı).
+        var fromPlay = false
     }
 
     static let playURL = URL(string: "https://play.google.com/store/apps/details?id=\(packageName)")!
@@ -333,21 +337,47 @@ final class AndroidTvInstaller {
         return users
     }
 
-    /// dumpsys sürüm söylüyor ama uygulama TV'nin ana kullanıcısında (User 0) kurulu değil: kaydı kalmış (#352, #389) ya da
+    /// dumpsys sürüm söylüyor ama uygulama TV'nin ana kullanıcısında (`user`, User 0) kurulu değil: kaydı kalmış (#352, #389) ya da
     /// TV uygulamayı yalnız ana kullanıcıdan kaldırmış, çocuk/ikincil profilde bırakmış (#528). Kullanıcı satırı yoksa
     /// (eski Android) kalıntı sayılmaz. Android'deki AndroidTvInstaller.isLeftover ile aynıdır.
-    static func isLeftover(_ output: String) -> Bool {
+    static func isLeftover(_ output: String, user: String = AndroidTVProfile.main) -> Bool {
         guard versionFromDumpsys(output) != nil else { return false }
         let users = usersFromDumpsys(output)
         guard !users.isEmpty else { return false }
-        return users["0"] == false || !users.values.contains(true)
+        return users[user] == false || !users.values.contains(true)
     }
     /// Kalıntı ama APK başka bir profilde kurulu: `pm install-existing --user 0` ile APK göndermeden geri getirilir (#528).
-    static func canInstallExisting(_ output: String) -> Bool { isLeftover(output) && usersFromDumpsys(output).values.contains(true) }
-    static let installExistingCommand = "shell:pm install-existing --user 0 \(packageName)"
+    static func canInstallExisting(_ output: String, user: String = AndroidTVProfile.main) -> Bool {
+        isLeftover(output, user: user) && usersFromDumpsys(output).values.contains(true)
+    }
+    static func installExistingCommand(user: String = AndroidTVProfile.main) -> String { "shell:pm install-existing --user \(user) \(packageName)" }
     static func installExistingSucceeded(_ output: String) -> Bool { output.contains("installed for user") }
     /// TV'de kurulu CouchSubs sürümü; yoksa ya da yalnız kaydı kalmışsa nil.
-    static func installedVersionFromDumpsys(_ output: String) -> String? { isLeftover(output) ? nil : versionFromDumpsys(output) }
+    static func installedVersionFromDumpsys(_ output: String, user: String = AndroidTVProfile.main) -> String? {
+        isLeftover(output, user: user) ? nil : versionFromDumpsys(output)
+    }
+
+    /// TV'deki kopya: sürümü ve imzasından okunan kaynağı (true: Google Play, false: bizim anahtarımız, nil: okunamadı).
+    struct InstalledCopy: Equatable, Sendable {
+        let version: String
+        let fromPlay: Bool?
+    }
+
+    /// TV'deki kopya ve kaynağı; yoksa, yalnız kaydı kalmışsa ya da bu kimlikle başka bir uygulama kuruluysa nil.
+    static func installedCopyFromDumpsys(_ output: String, user: String = AndroidTVProfile.main) -> InstalledCopy? {
+        guard !isForeign(output), let version = installedVersionFromDumpsys(output, user: user) else { return nil }
+        return InstalledCopy(version: version, fromPlay: isPlaySigned(output) ? true : signatureIsOurs(output) ? false : nil)
+    }
+
+    /// TV'de şu an açık profil; sorulamıyorsa (Android 6 ve öncesi) nil.
+    private static func currentUser(_ adb: AdbConnection) -> String? {
+        AndroidTVProfile.number(from: (try? adb.run(AndroidTVProfile.currentCommand)) ?? "")
+    }
+
+    /// Kopyanın aranacağı profil: TV'de birden çok profil varsa açık olan, yoksa ana profil.
+    private static func profile(_ adb: AdbConnection, _ dumpsys: String) -> String {
+        usersFromDumpsys(dumpsys).count > 1 ? currentUser(adb) ?? AndroidTVProfile.main : AndroidTVProfile.main
+    }
     static func installedFromPlay(_ output: String) -> Bool { match(#"installerPackageName=(\S+)"#, output) == "com.android.vending" }
     static func looksFailed(_ output: String) -> Bool {
         ["Error", "Exception", "Unknown", "not allowed"].contains { output.range(of: $0, options: .caseInsensitive) != nil }
@@ -414,15 +444,17 @@ final class AndroidTvInstaller {
     }
 
     /// TV'deki sürüm (kurmadan). TV onay sorarsa (bu telefon tanınmıyor) vazgeçilir: sessiz denetim TV'de pencere açmaz.
-    func installedVersion() throws -> String? {
-        try TVLane.shared.run(host: host, "sürüm denetimi", log: { log.write($0) }) { try installedVersionNow() }
+    /// Kopyanın kaynağını da (Google Play mi, bizim kurduğumuz mu) söyler.
+    func installedCopy() throws -> InstalledCopy? {
+        try TVLane.shared.run(host: host, "sürüm denetimi", log: { log.write($0) }) { try installedCopyNow() }
     }
 
-    private func installedVersionNow() throws -> String? {
+    private func installedCopyNow() throws -> InstalledCopy? {
         let adb = try AdbConnection.connect(host: host, port: port, key: try adbKey(),
                                             onApprovalNeeded: { throw AndroidInstallFailure(error: .notApproved, detail: "onay gerekiyor") })
         defer { adb.close() }
-        return Self.installedVersionFromDumpsys(try adb.run("shell:dumpsys package \(Self.packageName)"))
+        let dumpsys = try adb.run("shell:dumpsys package \(Self.packageName)")
+        return Self.installedCopyFromDumpsys(dumpsys, user: Self.profile(adb, dumpsys))
     }
 
     /// Uygulama eksikse ya da eskiyse kurar ve açar. `allowReplace`: TV'deki bizim imzalı ama kurulamayan (daha yeni) kopya
@@ -450,7 +482,7 @@ final class AndroidTvInstaller {
                 defer { stall = nil }
                 return try watch.run { try installCore(apk: apk, version: version, allowReplace: allowReplace, replaceForeign: replaceForeign) }
             }
-            let result = Result(version: found.version, installed: found.installed || installCompleted)
+            let result = Result(version: found.version, installed: found.installed || installCompleted, fromPlay: found.fromPlay)
             log.write(result.installed ? "Kurulum tamam." : "TV'de \(result.version) sürümü var; kurulum gerekmedi.")
             return result
         } catch let timeout as TVStepTimeout {
@@ -493,36 +525,54 @@ final class AndroidTvInstaller {
             dumpsys = try adb.run("shell:dumpsys package \(Self.packageName)")
         }
         let oursConfirmed = Self.signatureIsOurs(dumpsys)
-        if Self.canInstallExisting(dumpsys) {
+        // Aynı TV'de birden çok profil varsa kopya TV'de açık olan profilde aranır ve oraya kurulur (#1809).
+        let profile = Self.profile(adb, dumpsys)
+        if Self.canInstallExisting(dumpsys, user: profile) {
             // TV uygulamayı yalnız ana kullanıcıdan kaldırmış, başka profilde duruyor: APK göndermeden geri getirilir (#528).
-            let existing = (try? adb.run(Self.installExistingCommand)) ?? ""
-            log.write("CouchSubs TV başka bir profilde kurulu; ana kullanıcıya geri getiriliyor: \(existing.trimmingCharacters(in: .whitespacesAndNewlines))")
+            let existing = (try? adb.run(Self.installExistingCommand(user: profile))) ?? ""
+            log.write("CouchSubs TV başka bir profilde kurulu; açık profile (\(profile)) geri getiriliyor: \(existing.trimmingCharacters(in: .whitespacesAndNewlines))")
             if Self.installExistingSucceeded(existing) { dumpsys = try adb.run("shell:dumpsys package \(Self.packageName)") }
         }
-        let installed = Self.installedVersionFromDumpsys(dumpsys)
+        let installed = Self.installedVersionFromDumpsys(dumpsys, user: profile)
         let fromPlay = Self.installedFromPlay(dumpsys)
         let playCopy = Self.isPlaySigned(dumpsys)
-        if Self.isLeftover(dumpsys) { log.write("TV'de CouchSubs'ın kaydı kalmış ama uygulama kurulu değil; yeniden kuruluyor.") }
+        if Self.isLeftover(dumpsys, user: profile) { log.write("TV'de CouchSubs'ın kaydı kalmış ama uygulama kurulu değil; yeniden kuruluyor.") }
         log.write("TV'deki CouchSubs: \(installed ?? "yok")\(fromPlay ? " (Google Play'den)" : "")\(playCopy ? " (Play imzası)" : "")")
         // İmzası CouchSubs olduğu doğrulanmayan aynı paket adlı uygulama "güncel" sayılıp açılmaz (Windows/Android ile aynı).
         if let installed, Self.signatureIsOurs(dumpsys) || playCopy, let version, !Versions.isNewer(version, than: installed) {
             grantOverlay(adb)
             launch(adb)
-            return Result(version: installed, installed: false)
+            return Result(version: installed, installed: false, fromPlay: playCopy)
         }
-        // Play sayfasına yönlendirme kapalı (playListed varsayılanı false): Play'deki sürüm hep geride kalıyor ve Play kopyası
-        // başka anahtarla imzalı; Play'den kurulunca TV eski sürümde kalıp her açılışta "güncelle" deniyordu.
+        // Play'den kurulmuş (Play imzalı) eski kopya kaldırılmaz, üstüne APK kurulmaz (22 Ara: Google TV'de TV uygulaması TV'nin
+        // Play Store'undan kurulur). Güncellemesi de Play'den gelir ve mağazadaki sürüm bu paketten geride olabilir: beklenmez,
+        // hemen ne yapılacağı söylenir (replaceNeeded, installedFromPlay). Eskiden TV'de Play sayfası açılıp dört dakika yeni
+        // sürüm bekleniyordu; mağazada güncelleme olmayınca ekran kilitli kalıyordu (#1809, CS-XDRMVH). Kopya desteklenmeyecek
+        // kadar eskiyse Play sayfası yine açılır. Kullanıcı açıkça "kaldırıp kur" derse (allowReplace ya da replaceForeign;
+        // Katman modu yalnız bu APK'da) kopya kaldırılıp APK kurulur. Android ile aynı.
+        if playCopy, !allowReplace, !replaceForeign {
+            let tooOld = TVAppSource.isPlayCopyTooOld(installed ?? "")
+            var detail = "TV'deki CouchSubs TV \(installed ?? "?") Google Play'den (Play imzası \(Self.playSignature)); "
+            if tooOld {
+                log.write("Play sayfası açılıyor: \(((try? adb.run(Self.openPlayCommand)) ?? "?").trimmingCharacters(in: .whitespacesAndNewlines))")
+                detail += "TV'deki Play Store'dan güncellenmeli"
+            } else {
+                detail += "çalışmaya devam eder, güncellemesi TV'deki Play Store'dan gelir"
+            }
+            throw AndroidInstallFailure(error: .replaceNeeded, detail: detail, installedFromPlay: true, installedVersion: installed)
+        }
+        // İlk kurulum ve bizim APK'mızın güncellemesi APK ile (playListed varsayılanı false): bu yolu seçen kullanıcı hata
+        // ayıklamayı açmış (Play Store'u olmayan TV ya da Katman modu); Play kopyasında Katman modu yok.
         if let result = try installFromPlay(adb, before: installed, fromPlay: fromPlay) { return result }
         // Güncellemede TV'de çalışan eski uygulama önce kapatılır; kurulumdan sonra temiz açılır.
         if installed != nil {
             stall?.enter("closing")
             log.write("Güncellemeden önce eski uygulama kapatılıyor: \(Self.stopApp(run: { try adb.run($0) }))")
         }
-        // Play'den kurulmuş (Play imzalı) eski kopya: APK'mız onun üstüne kurulamaz. Kendi uygulamamız olduğu için sorulmadan
-        // kaldırılıp bu sürüm kurulur; TV uygulamasının ayarları (giriş, görüntü modu) sıfırlanır.
+        // Kullanıcı onayıyla Play kopyası kaldırılıp bu sürüm kurulur; TV uygulamasının ayarları (giriş, görüntü modu) sıfırlanır.
         if playCopy {
             progress(.uninstalling)
-            log.write("TV'deki CouchSubs TV \(installed ?? "?") Google Play'den (Play imzası \(Self.playSignature)); bu sürüm onun üstüne kurulamaz, Play kopyası kaldırılıp \(version ?? "?") kuruluyor: \((try? adb.run("shell:pm uninstall \(Self.packageName)")) ?? "?")")
+            log.write("TV'deki CouchSubs TV \(installed ?? "?") Google Play'den (Play imzası \(Self.playSignature)); kullanıcı onayladı, Play kopyası kaldırılıp \(version ?? "?") kuruluyor: \((try? adb.run("shell:pm uninstall \(Self.packageName)")) ?? "?")")
         }
         progress(.installing)
         let bytes = try apk()
@@ -530,12 +580,12 @@ final class AndroidTvInstaller {
         // İmza tutmuyor (ya da imzası bizim olduğu doğrulanmamış kopya daha yeni): TV'deki uygulama bizim olmayabilir; sessizce
         // kaldırılmaz, aynı "başka uygulama" sorusu sorulur.
         if Self.needsReplace(output), output.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") || !oursConfirmed {
-            // Play kopyası kaldırılamadıysa bir kez daha denenir; olmazsa "TV'de kendin kaldır" (installFailed).
-            guard replaceForeign || playCopy else {
+            // Onaylı Play kopyası kaldırılamadıysa bir kez daha denenir; olmazsa "TV'de kendin kaldır" (installFailed).
+            guard replaceForeign || (playCopy && allowReplace) else {
                 throw AndroidInstallFailure(error: .foreignApp, detail: output.trimmingCharacters(in: .whitespacesAndNewlines))
             }
             progress(.uninstalling)
-            log.write("TV'deki başka imzalı kopya kaldırılıyor (\(replaceForeign ? "kullanıcı onayladı" : "eski Play kopyası")): \((try? adb.run("shell:pm uninstall \(Self.packageName)")) ?? "?")")
+            log.write("TV'deki başka imzalı kopya kaldırılıyor (kullanıcı onayladı): \((try? adb.run("shell:pm uninstall \(Self.packageName)")) ?? "?")")
             progress(.installing)
             output = try install(adb, bytes)
         } else if Self.needsReplace(output) {
@@ -553,12 +603,13 @@ final class AndroidTvInstaller {
         }
         installCompleted = true
         grantOverlay(adb)
-        let after = Self.installedVersionFromDumpsys((try? adb.run("shell:dumpsys package \(Self.packageName)")) ?? "")
+        let dump = (try? adb.run("shell:dumpsys package \(Self.packageName)")) ?? ""
+        let after = Self.installedVersionFromDumpsys(dump, user: Self.profile(adb, dump))
         launch(adb)
         return Result(version: after ?? version ?? "", installed: true)
     }
 
-    /// TV'de Play sayfasını açar ve kurulmasını bekler; olunca izin verip uygulamayı açar. Olmazsa nil: APK ile kurulur.
+    /// TV'de Play sayfasını açar ve kurulmasını bekler; olunca izin verip uygulamayı açar. Olmazsa nil.
     private func installFromPlay(_ adb: AdbConnection, before: String?, fromPlay: Bool) throws -> Result? {
         guard playListed() else { return nil }
         if !fromPlay, !Self.hasPlayStore((try? adb.run("shell:pm list packages com.android.vending")) ?? "") {
@@ -577,27 +628,37 @@ final class AndroidTvInstaller {
                 log.write("Play'den kuruldu: \(now)")
                 grantOverlay(adb)
                 launch(adb)
-                return Result(version: now, installed: true)
+                return Result(version: now, installed: true, fromPlay: true)
             }
         }
         log.write("Play'den \(Int(playWait)) sn içinde kurulmadı; APK ile kuruluyor.")
         return nil
     }
 
-    /// Android 7+: paket yöneticisine akıtılır; olmazsa gönderilip `pm install`.
+    /// APK yalnız TV'de açık olan profile kurulur (`AndroidTVProfile`; #1809). Profil sorulamıyorsa (Android 6 ve öncesi) ya da
+    /// TV seçeneği kabul etmezse eski komutla, bütün profillere kurulur. Android, Windows ve Mac ile aynı.
     private func install(_ adb: AdbConnection, _ apk: [UInt8]) throws -> String {
+        let user = Self.currentUser(adb)
+        let output = try install(adb, apk, user: user)
+        guard let user, AndroidTVProfile.refused(output) else { return output }
+        log.write("Yalnız açık profile (\(user)) kurulamadı; bütün profillere kuruluyor.")
+        return try install(adb, apk, user: nil)
+    }
+
+    /// Android 7+: paket yöneticisine akıtılır; olmazsa gönderilip `pm install`.
+    private func install(_ adb: AdbConnection, _ apk: [UInt8], user: String?) throws -> String {
         let streamed: String
         do {
-            streamed = try adb.run("exec:cmd package install -r -S \(apk.count)", input: apk)
+            streamed = try adb.run("exec:cmd package install -r \(AndroidTVProfile.option(user))-S \(apk.count)", input: apk)
         } catch let failure as AndroidInstallFailure {
             throw failure
         } catch {
             streamed = "exec: \(error)"
         }
-        log.write("cmd package install çıktısı: \(streamed.trimmingCharacters(in: .whitespacesAndNewlines))")
+        log.write("cmd package install çıktısı\(user.map { " (profil \($0))" } ?? ""): \(streamed.trimmingCharacters(in: .whitespacesAndNewlines))")
         if !Self.streamInstallUnsupported(streamed) { return streamed }
         try adb.push(apk, to: Self.tempApk)
-        let output = try adb.run("shell:pm install -r \(Self.tempApk)")
+        let output = try adb.run("shell:pm install -r \(AndroidTVProfile.option(user))\(Self.tempApk)")
         log.write("pm install çıktısı: \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
         _ = try? adb.run("shell:rm -f \(Self.tempApk)")
         return output

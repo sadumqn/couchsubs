@@ -4,15 +4,14 @@ package com.couchsubs.mobile.ui
 import android.graphics.Color
 import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -36,6 +35,7 @@ import com.couchsubs.mobile.account.Telemetry
 import com.couchsubs.mobile.promo.PromoController
 import com.couchsubs.mobile.promo.PromoPolicy
 import com.couchsubs.mobile.service.LiveState
+import com.couchsubs.mobile.service.NotificationAccess
 import com.couchsubs.mobile.service.TranslationService
 import com.couchsubs.mobile.settings.SubtitleTarget
 import com.couchsubs.mobile.tv.TvAppUpdate
@@ -270,7 +270,10 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun TargetRoute(navigation: NavHostController, onboarding: Boolean) {
         val settings = Services.settings
-        TargetScreen(onBack = back(navigation), onTvInstall = { navigation.navigate(Routes.TV_INSTALL) }) {
+        TargetScreen(onBack = back(navigation), onTvInstall = { brand ->
+            TvAppUpdate.openBrand = brand
+            navigation.navigate(Routes.TV_INSTALL)
+        }) {
             if (onboarding) Telemetry.event(Telemetry.ONBOARDING_DONE, "target" to settings.target.name.lowercase())
             // Kurulumu yeni bitiren yeni Ayarlar düzenini zaten görür: "Ayarlar yenilendi" notu çıkmaz.
             if (onboarding) settings.settingsLayoutNoticeSeen = true
@@ -302,7 +305,7 @@ class MainActivity : ComponentActivity() {
         settings.console = null
         settings.loginPasscode = null
         settings.xboxConsole = null
-        if (Services.xboxAuth.signedIn) Services.xboxAuth.signOut()
+        if (Services.xboxAuth.signedIn) Services.signOutXbox()
         settings.platformChoice = null
         com.couchsubs.mobile.tv.TvRelocation.removeTvPairing(this)
         settings.onboarded = false
@@ -436,10 +439,20 @@ class MainActivity : ComponentActivity() {
         if (next != Routes.MAIN) navigation.navigate(next) { popUpTo(0) { inclusive = true } }
     }
 
+    /** Bildirim izni sorulduktan sonra (verilse de verilmese de) çeviri başlar. */
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { beginTranslation() }
+
+    /**
+     * Önce bildirim izni sorulur, yanıttan sonra başlanır: izin penceresi altyazı ekranıyla aynı anda açılıyor, çevirinin
+     * "Durdur"lu bildirimi izin verilmeden gönderildiği için ilk oturumda görünmüyordu.
+     */
     private fun startTranslation() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        if (NotificationAccess.shouldAsk(this)) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else beginTranslation()
+    }
+
+    private fun beginTranslation() {
         TranslationService.start(this)
         // Yalnız "Bu telefonda" seçiliyken kendiliğinden açılır; "İkisi de"de "Telefonda göster" düğmesiyle (iPhone ile aynı).
         if (Services.settings.target == SubtitleTarget.PHONE) startActivity(Intent(this, PhoneSubtitleActivity::class.java))

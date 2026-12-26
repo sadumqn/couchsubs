@@ -60,4 +60,38 @@ final class SubtitlePositionTests: XCTestCase {
         XCTAssertEqual(PhoneSubtitleLayout.scale(from: 1.2, magnification: .nan), 1.2)
         XCTAssertEqual(PhoneSubtitleLayout.clampScale(-1), 1)
     }
+
+    /// #1903: büyük yazıda uzun çeviri ekrana sığana dek küçülür; yukarı taşınan altyazı ekrandan çıkmaz. Android:
+    /// PhoneSubtitleLayoutTest.
+    func testPhoneSubtitleFitsAndStaysOnScreen() {
+        XCTAssertEqual(PhoneSubtitleLayout.fitScale(area: 800) { 600 * $0 }, 1)
+        let fit = PhoneSubtitleLayout.fitScale(area: 800) { 1400 * $0 * $0 }
+        XCTAssertLessThan(fit, 1)
+        XCTAssertLessThanOrEqual(1400 * fit * fit, 800)
+        XCTAssertEqual(PhoneSubtitleLayout.fitScale(area: 800) { _ in 1e9 }, PhoneSubtitleLayout.smallestFit)
+        XCTAssertEqual(PhoneSubtitleLayout.shift(-200, top: 350, bottom: 650, area: 1000), -200)
+        XCTAssertEqual(PhoneSubtitleLayout.shift(-500, top: 350, bottom: 650, area: 1000), -350)
+        XCTAssertEqual(PhoneSubtitleLayout.shift(400, top: 350, bottom: 650, area: 1000), 350)
+        XCTAssertEqual(PhoneSubtitleLayout.shift(-150, top: 0, bottom: 1000, area: 1000), 0)
+        XCTAssertEqual(PhoneSubtitleLayout.shift(.nan, top: -30, bottom: 1030, area: 1000), 30)
+    }
+
+    /// #1926: iPhone'da sınır kaydırmanın uygulandığı çerçeveden ölçülünce kaydırma iki değer arasında gidip geliyordu
+    /// (SwiftUI yerleşimi bitmiyor, uygulama donuyordu). Taşınmamış yer yükseklikten bulunur; sonuç kaydırmaya bağlı değil.
+    func testPhoneSubtitleShiftDoesNotFeedOnItself() {
+        // Eski yol: ölçülen üst kenar önceki kaydırmayı içeriyor (taşınmamış üst 500, alt 800, alan 1000, parmak -320).
+        var applied = 0.0
+        var seen: [Double] = []
+        for _ in 0..<6 {
+            applied = PhoneSubtitleLayout.shift(-320, top: 500 + applied, bottom: 800 + applied, area: 1000)
+            seen.append(applied)
+        }
+        XCTAssertNotEqual(seen[4], seen[5], "eski ölçüm gidip geliyor")
+        // Yeni yol: yükseklik ve alt boşluk kaydırmadan bağımsız; tek değer.
+        XCTAssertEqual(PhoneSubtitleLayout.restingShift(-320, height: 300, bottomInset: 200, area: 1000), -320)
+        XCTAssertEqual(PhoneSubtitleLayout.restingShift(-600, height: 300, bottomInset: 200, area: 1000), -500)
+        XCTAssertEqual(PhoneSubtitleLayout.restingShift(300, height: 300, bottomInset: 200, area: 1000), 200)
+        XCTAssertEqual(PhoneSubtitleLayout.restingShift(-100, height: 1200, bottomInset: 200, area: 1000), 400)
+        XCTAssertEqual(PhoneSubtitleLayout.restingShift(-100, height: .nan, bottomInset: 200, area: 0), -100)
+    }
 }

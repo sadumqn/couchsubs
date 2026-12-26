@@ -5,7 +5,6 @@ package com.couchsubs.mobile.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.http.SslError
@@ -39,7 +38,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,7 +45,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,7 +80,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -116,8 +112,12 @@ private sealed interface InstallState {
 fun TvInstallScreen(onBack: () -> Unit, onDone: () -> Unit = onBack) {
     val settings = Services.settings
     // Ana ekrandaki "TV uygulamasını güncelle": bu TV seçilir ve kurulum kendiliğinden başlar.
-    val preset = remember { TvAppUpdate.takePending() }
-    var brand by remember { mutableStateOf(preset?.brand ?: settings.installedTv?.brand ?: settings.tvInstallBrand) }
+    // Süren kurulum varsa yenisi başlamaz; ekran o kurulumun markasıyla açılır.
+    val preset = remember { TvAppUpdate.takePending().takeUnless { TvInstallFlow.running } }
+    var brand by remember {
+        val opened = TvAppUpdate.takeOpenBrand().takeUnless { TvInstallFlow.running }
+        mutableStateOf(preset?.brand ?: opened ?: TvInstallFlow.brand ?: settings.installedTv?.brand ?: settings.tvInstallBrand)
+    }
     val brands = listOf(TvBrand.SAMSUNG, TvBrand.LG, TvBrand.ANDROID_TV)
     val picker: @Composable () -> Unit = {
         Segmented(listOf(stringResource(R.string.tvinstall_brand_samsung), stringResource(R.string.tvinstall_brand_lg),
@@ -146,15 +146,6 @@ fun TvInstallScreen(onBack: () -> Unit, onDone: () -> Unit = onBack) {
     }
 }
 
-/** Ayarlar'daki TV uygulaması satırının değeri: kurulu TV ve sürüm ya da bekleyen güncelleme. */
-@Composable
-internal fun tvAppSummary(): String? {
-    val status by TvAppUpdate.status.collectAsState()
-    (status as? TvAppStatus.Outdated)?.let { return stringResource(R.string.tvapp_update_short, it.bundled) }
-    val tv = Services.settings.installedTv ?: return null
-    return listOfNotNull(brandName(tv.brand), tv.version?.takeIf { it.isNotEmpty() }).joinToString(" · ")
-}
-
 /** Ana ekranda: TV'deki uygulama telefondakinden eskiyse tek dokunuşla güncelleme önerisi. */
 @Composable
 internal fun TvAppUpdateCard(onUpdate: (InstalledTv) -> Unit) {
@@ -169,23 +160,39 @@ internal fun TvAppUpdateCard(onUpdate: (InstalledTv) -> Unit) {
     val outdated = status as? TvAppStatus.Outdated ?: return
     Tile(Modifier.fillMaxWidth(), style = TileStyle.ACTIVE) {
         Text(stringResource(R.string.tvapp_update_title), style = Tokens.Type.headline, color = Tokens.Color.text)
+        // Play'den kurulmuş TV uygulaması (TV 0.9.149+ bildirir) TV'deki Play Store'dan güncellenir; telefon kurmayı önermez.
+        if (outdated.fromPlay) {
+            Text(stringResource(R.string.tvapp_update_play_body, outdated.installed), style = Tokens.Type.body, color = Tokens.Color.secondary)
+            return@Tile
+        }
         Text(stringResource(R.string.tvapp_update_body, brandName(outdated.tv.brand), outdated.installed, outdated.bundled),
             style = Tokens.Type.body, color = Tokens.Color.secondary)
         PrimaryButton(stringResource(R.string.tvapp_update_button), Modifier.fillMaxWidth()) { onUpdate(outdated.tv) }
     }
 }
 
+/** Samsung kurulumu: [login] açıkken Samsung'un giriş sayfası gösterilir. */
+private object SamsungForm : TvInstallForm<InstallState>(InstallState.Idle, { it is InstallState.Working }) {
+    var login by mutableStateOf<SamsungLogin.Listener?>(null)
+}
+
 @Composable
 private fun SamsungInstallScreen(onBack: () -> Unit, onDone: () -> Unit, brandPicker: @Composable () -> Unit, preset: InstalledTv?) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val app = context.applicationContext
     val phoneIp = remember { phoneAddress(context) }
     var candidates by remember { mutableStateOf<List<SamsungCandidate>?>(null) }
-    var host by remember { mutableStateOf(preset?.host ?: Services.settings.installedTv?.takeIf { it.brand == TvBrand.SAMSUNG }?.host ?: "") }
+    val form = remember {
+        SamsungForm.also {
+            it.open(preset?.host ?: Services.settings.installedTv?.takeIf { tv -> tv.brand == TvBrand.SAMSUNG }?.host ?: "",
+                keep = preset == null && TvInstallFlow.brand == TvBrand.SAMSUNG)
+        }
+    }
+    TvInstallFormEffect(form)
+    var host by form::address
     var manual by remember { mutableStateOf(false) }
-    var state by remember { mutableStateOf<InstallState>(InstallState.Idle) }
-    var login by remember { mutableStateOf<SamsungLogin.Listener?>(null) }
-    val working = state is InstallState.Working
+    var state by form::state
+    val working = form.working
     val logFile = remember { File(context.filesDir, "tvinstall.log") }
 
     LaunchedEffect(Unit) {
@@ -194,37 +201,31 @@ private fun SamsungInstallScreen(onBack: () -> Unit, onDone: () -> Unit, brandPi
         if (host.isEmpty()) found.firstOrNull()?.let { host = it.host }
         if (found.isEmpty()) manual = true
     }
-    // Ekrandan çıkılırsa bekleyen giriş bırakılır (kurulum iş parçacığı giriş hatasıyla biter).
-    DisposableEffect(Unit) { onDispose { login?.close() } }
-
-    // TV'de bu kimlikle başka bir uygulama var: kaldırılıp kurulsun mu diye sorulur (onaysız kaldırılmaz).
-    var foreignDialog by remember { mutableStateOf(false) }
-
     fun install(replaceForeign: Boolean = false) {
         val target = host.trim()
-        state = InstallState.Working(InstallStep.CONNECTING)
         val main = Handler(Looper.getMainLooper())
-        scope.launch {
+        TvInstallFlow.start(app, TvBrand.SAMSUNG) {
+            state = InstallState.Working(InstallStep.CONNECTING)
             state = try {
                 val (installedAt, result) = withContext(Dispatchers.IO) {
                     fun runAt(at: String) = SamsungInstaller(
                         host = at,
-                        profilesDirectory = File(context.noBackupFilesDir, "samsung"),
-                        adbKey = { AdbKey.loadOrCreate(File(context.noBackupFilesDir, "sdb/adbkey")) },
+                        profilesDirectory = File(app.noBackupFilesDir, "samsung"),
+                        adbKey = { AdbKey.loadOrCreate(File(app.noBackupFilesDir, "sdb/adbkey")) },
                         certificates = SamsungCertificates(log = InstallLog(logFile)::write),
                         signIn = {
                             // Giriş sayfası açılır; Samsung jetonu bu telefondaki dinleyiciye gönderince devam edilir.
                             val listener = SamsungLogin.Listener()
-                            main.post { login = listener }
+                            main.post { form.login = listener }
                             try {
                                 listener.await(10 * 60 * 1000L)
                             } finally {
-                                main.post { login = null }
+                                main.post { form.login = null }
                             }
                         },
                         progress = { step -> main.post { if (state is InstallState.Working) state = InstallState.Working(step) } },
                         log = InstallLog(logFile),
-                    ).ensureInstalled({ context.assets.open("tv/couchsubs-samsung.wgt").use { it.readBytes() } },
+                    ).ensureInstalled({ app.assets.open("tv/couchsubs-samsung.wgt").use { it.readBytes() } },
                         BuildConfig.TV_SAMSUNG_VERSION, replaceForeign)
                     try {
                         target to runAt(target)
@@ -260,19 +261,19 @@ private fun SamsungInstallScreen(onBack: () -> Unit, onDone: () -> Unit, brandPi
                 Log.w(TAG, "TV kurulumu başarısız", error)
                 InstallState.Failed(null, error.message ?: error.javaClass.simpleName)
             }
-            foreignDialog = (state as? InstallState.Failed)?.error == SamsungInstallError.FOREIGN_APP
+            form.foreignDialog = (state as? InstallState.Failed)?.error == SamsungInstallError.FOREIGN_APP
         }
     }
 
-    if (foreignDialog) ForeignTvAppDialog(onReplace = {
-        foreignDialog = false
+    if (form.foreignDialog) ForeignTvAppDialog(onReplace = {
+        form.foreignDialog = false
         install(replaceForeign = true)
-    }, onDismiss = { foreignDialog = false })
+    }, onDismiss = { form.foreignDialog = false })
 
     // "TV uygulamasını güncelle"den gelindiyse kurulum hemen başlar (kullanıcı ana ekranda onayladı).
     LaunchedEffect(preset) { if (preset != null && state is InstallState.Idle) install() }
 
-    login?.let { listener ->
+    form.login?.let { listener ->
         SamsungSignIn(onClose = { listener.close() })
         return
     }
@@ -309,12 +310,14 @@ private fun SamsungInstallScreen(onBack: () -> Unit, onDone: () -> Unit, brandPi
                 modifier = Modifier.padding(start = 36.dp))
         }
         Text(stringResource(R.string.tvinstall_signin_note), style = Tokens.Type.caption, color = Tokens.Color.secondary)
+        // Mac ve Windows'taki Samsung TV kartıyla aynı not (Anynet+ / HDMI-CEC, CS-NP2RR2; iPhone ile aynı).
+        Text(stringResource(R.string.tvinstall_source_switch), style = Tokens.Type.caption, color = Tokens.Color.secondary)
 
         when (val current = state) {
             InstallState.Idle -> Unit
             is InstallState.Working -> InstallWorking(current.step)
             is InstallState.Done -> InstallDone(stringResource(if (current.installed) R.string.tvinstall_done else R.string.tvinstall_up_to_date, current.version))
-            is InstallState.Failed -> InstallErrorBox(failureText(current, phoneIp), onShareLog = { shareLog(context, logFile) })
+            is InstallState.Failed -> InstallErrorBox(failureText(current, phoneIp))
         }
     }
 }
@@ -542,7 +545,9 @@ private fun failureText(failure: InstallState.Failed, phoneIp: String?): String 
         SamsungInstallError.CERTIFICATE_REJECTED -> context.getString(R.string.tvinstall_err_rejected)
         SamsungInstallError.TV_CLOCK_WRONG -> context.getString(R.string.tvinstall_err_clock)
         SamsungInstallError.PACKAGE_BLOCKED -> context.getString(R.string.tvinstall_err_blocked)
-        SamsungInstallError.CONNECTION_LOST -> context.getString(R.string.tvinstall_err_connection)
+        // TV kurulum sırasında HDMI-CEC yüzünden başka kaynağa geçerse bağlantı kopar (Mac, Windows ve iPhone ile aynı).
+        SamsungInstallError.CONNECTION_LOST -> context.getString(R.string.tvinstall_err_connection) + "\n\n" +
+            context.getString(R.string.tvinstall_source_switch)
         SamsungInstallError.FOREIGN_APP -> return context.getString(R.string.tvinstall_foreign_body)
         SamsungInstallError.INSTALL_FAILED, null -> context.getString(R.string.tvinstall_err_failed)
     }
@@ -604,11 +609,4 @@ internal fun phoneIpv4Address(networks: Iterable<NetworkAddressCandidate>): Stri
         ?.hostAddress
 
     return addressFor { it.isWifi } ?: addressFor { it.isEthernet }
-}
-
-internal fun shareLog(context: Context, file: File) {
-    val text = runCatching { file.readText().takeLast(60_000) }.getOrDefault("")
-    val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, "CouchSubs tvinstall.log")
-        .putExtra(Intent.EXTRA_TEXT, text)
-    runCatching { context.startActivity(Intent.createChooser(intent, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }

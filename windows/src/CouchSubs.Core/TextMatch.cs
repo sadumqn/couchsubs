@@ -122,7 +122,7 @@ public static class TextMatch
     /// sözcükte bir fark) ya da karakterce çok benzer; uzayan ve baştan/sondan kısalan metin <see cref="IsSameSubtitle"/>'a
     /// kalır. Daha çok sözcük okuyan (puanı belirgin yüksek) okuma kötü sayılmaz, yeniden çevrilir (Mac: TextMatch.isWorseReread).
     /// </summary>
-    public static bool IsWorseReread(string reread, string sent)
+    public static bool IsWorseReread(string reread, string sent, bool english = true)
     {
         var a = Normalize(reread);
         var b = Normalize(sent);
@@ -130,7 +130,7 @@ public static class TextMatch
         var y = CleanWords(b);
         if (x.Count < 5 || y.Count == 0 || IsGrowth(reread, sent) || IsGrowth(sent, reread) || AddsMeaning(reread, sent)) return false;
         var reads = Similarity(x, y) >= 0.65 || IsSimilar(a, b, 0.75);
-        return reads && OcrNoise.Score(reread) < OcrNoise.Score(sent) + 4;
+        return reads && OcrNoise.Score(reread, english) < OcrNoise.Score(sent, english) + 4;
     }
 
     /// <summary>Olumsuzluk sözcükleri; kesme işaretini kaçıran okumalar ("dont", "cant") da sayılır.</summary>
@@ -271,7 +271,7 @@ public static class TextMatch
     /// (SubtitleStabilizer düzeltmesi, #854) farklıdır, yeniden çevrilir. Kısa satırda tek harf anlamı değiştirdiği için
     /// yalnız uzun satırlarda (<see cref="JitterLetters"/>) geçerlidir. Mac/iPhone (isJitter) ve Android (isJitterOf) aynı.
     /// </summary>
-    public static bool IsJitterOf(string reread, string shown)
+    public static bool IsJitterOf(string reread, string shown, bool english = true)
     {
         var x = Normalize(reread).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var y = Normalize(shown).Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -279,17 +279,39 @@ public static class TextMatch
         var b = string.Concat(y);
         if (Math.Min(a.Length, b.Length) < JitterLetters) return false;
         if (AddsMeaning(reread, shown) || AddsMeaning(shown, reread)) return false;
-        if (x.Length == y.Length) return IsSimilar(a, b, 0.9) && !SubtitleStabilizer.RepairsWords(x, y);
+        if (x.Length == y.Length) return IsSimilar(a, b, 0.9) && !SubtitleStabilizer.RepairsWords(x, y, english);
         // Cümle ortasında kesilen okuma (satırın bir bölümü okunamadı): gösterilen tamamı kalır. Cümle sonuyla biten kısa
         // okuma ("Huh? Jumping out of airplanes?") aynı sözlerle başlayan ayrı bir söz olabilir; ona dokunulmaz.
         if (x.Length < y.Length)
             return !SubtitleStabilizer.EndsSentence(reread) && (IsLooseGrowth(shown, reread) || IsSimilar(a, b, 0.9));
+        // Kısa sözcük listesi ve sözcük biçimi İngilizceye göredir: başka dilde eklenen parça çöp sayılmaz, uzayan satır
+        // yeniden çevrilir ("…je ne sais pas" / "…je ne sais pas où").
+        if (!english) return false;
         // Uzayan okuma ancak eklenen parçalar çöpse aynı satırdır; gerçek sözcükle uzayan satır yeniden çevrilir.
         var prefix = x.Take(y.Length).SequenceEqual(y);
         var suffix = x.Skip(x.Length - y.Length).SequenceEqual(y);
         if (prefix || suffix) return (prefix ? x.Skip(y.Length) : x.Take(x.Length - y.Length)).All(IsJunkToken);
         return IsSimilar(a, b, 0.9) && x.Count(word => !IsJunkToken(word)) <= y.Length;
     }
+
+    /// <summary>
+    /// İki okuma aynı uzun paragraf mı (en az <see cref="ParagraphLetters"/> harf): sözcük sayıları eşit, sözcüklerin en az
+    /// onda dokuzu aynı sırada birebir aynı ve biri ötekinde olmayan bir anlam işareti (olumsuzluk, sayı) taşımıyor.
+    /// Kaydırılan paragrafın satır eksilen ya da eklenen okuması başka yazıdır (sıra kayar). Sözcük sözcük bakılır; karakter
+    /// benzerliği uzun yazıda hem pahalı hem bir satırlık farkı göremeyecek kadar gevşektir (#1385). Mac/iPhone
+    /// (isSameParagraph) ve Android (isSameParagraph) aynı.
+    /// </summary>
+    internal static bool IsSameParagraph(string a, string b)
+    {
+        if (a == b) return true;
+        var x = Normalize(a).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var y = Normalize(b).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (x.Length != y.Length || Math.Min(x.Sum(word => word.Length), y.Sum(word => word.Length)) < ParagraphLetters) return false;
+        var same = x.Where((word, i) => word == y[i]).Count();
+        return same * 10 >= x.Length * 9 && !AddsMeaning(a, b) && !AddsMeaning(b, a);
+    }
+
+    internal const int ParagraphLetters = 40;
 
     /// <summary>Yazı tanımanın uydurduğu parça: bilinen kısa sözcük olmayan 1–2 harf ya da sözcük olamayacak harf dizisi.</summary>
     internal static bool IsJunkToken(string word) =>

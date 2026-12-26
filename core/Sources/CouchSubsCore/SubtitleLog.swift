@@ -24,6 +24,8 @@ public enum SubtitleLog {
         let queue = DispatchQueue(label: "altyazi.log", qos: .utility)
         let lock = NSLock()
         var file: URL?
+        /// Yalnız `queue`da kullanılır.
+        let writer = LogFile()
         let formatter: DateFormatter = {
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -41,6 +43,7 @@ public enum SubtitleLog {
     public static func disable() {
         flush()
         state.lock.withLock { state.file = nil }
+        state.queue.sync { state.writer.close() }
     }
 
     public static var isEnabled: Bool { state.lock.withLock { state.file != nil } }
@@ -79,6 +82,19 @@ public enum SubtitleLog {
             + "menülerde yanına yaz: \(on(settings.screenTextBeside))"
     }
 
+    /// Altyazının nerede gösterildiği ve yerinde çevirilerin oyun penceresinin üstünde çizilip çizilmediği (Mac'in "oturum
+    /// başladı" satırı; CS-BZR3ZC: "çeviriler görünmüyor" günlüğünde ikisi de yoktu). Windows SessionSummary.Output aynı;
+    /// telefonlarda yok.
+    public static func outputSummary(_ settings: UserSettings) -> String {
+        let place = switch settings.output {
+        case .tv: "TV"
+        case .computer: "bu bilgisayar"
+        case .both: "TV ve bu bilgisayar"
+        case .obs: "OBS"
+        }
+        return "altyazı: \(place), yerinde çeviriler oyun penceresinin üstünde: \(settings.inPlaceOverGameWindow ? "açık" : "kapalı")"
+    }
+
     /// Günlük paylaşımının ve "oturum başladı" satırının ayar kısmı: `areaSummary`, `screenTextKinds` ve paket özeti
     /// (`PackLogSummary.line`: oyun dili, paketlerin durumu, yüklü paketler, seçili oyun; CS-23K2TN).
     public static func settingsSummary(_ settings: UserSettings) -> String {
@@ -101,29 +117,12 @@ public enum SubtitleLog {
         return "\"\(short)\""
     }
 
-    static func rotateIfNeeded(_ file: URL, incoming: Int) {
-        let manager = FileManager.default
-        guard let size = (try? manager.attributesOfItem(atPath: file.path)[.size]) as? Int, size + incoming > maxBytes else { return }
-        let backup = file.appendingPathExtension("1")
-        try? manager.removeItem(at: backup)
-        try? manager.moveItem(at: file, to: backup)
-    }
-
     private static func append(_ data: Data, to file: URL) {
-        let manager = FileManager.default
-        do {
-            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            rotateIfNeeded(file, incoming: data.count)
-            if !manager.fileExists(atPath: file.path) {
-                try data.write(to: file)
-                return
-            }
-            let handle = try FileHandle(forWritingTo: file)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-        } catch {
-            // Günlük yazılamasa da altyazı sürer.
+        // Günlük yazılamasa da altyazı sürer.
+        try? state.writer.append(data, to: file, maxBytes: maxBytes) { file in
+            let backup = file.appendingPathExtension("1")
+            try? FileManager.default.removeItem(at: backup)
+            try? FileManager.default.moveItem(at: file, to: backup)
         }
     }
 }

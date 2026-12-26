@@ -94,11 +94,11 @@ public sealed class ScreenTextDetector
     // Karo maskeleri düz dizilerde (karo başına Words adet 64 bitlik sözcük): her örnekte ayırma yok.
     private readonly ulong[] lastMasks = new ulong[Columns * Rows * Words];
     private readonly ulong[] rejectedMasks = new ulong[Columns * Rows * Words];
-    private readonly ulong[] sampleMask = new ulong[Words];
+    private readonly ulong[] sampleMasks = new ulong[Columns * Rows * Words];
     // Koyu nokta maskeleri (kâğıt zeminli karonun yazısı değişti mi; açık nokta maskesi orada boş kalır, #1774).
     private readonly ulong[] lastInkMasks = new ulong[Columns * Rows * Words];
     private readonly ulong[] rejectedInkMasks = new ulong[Columns * Rows * Words];
-    private readonly ulong[] sampleInkMask = new ulong[Words];
+    private readonly ulong[] sampleInkMasks = new ulong[Columns * Rows * Words];
     /// <summary>Örnek noktaları ve histogramı (her örnekte yeniden kullanılır; <see cref="ReadPoints(Frame, byte[], int[])"/>).</summary>
     private readonly byte[] points = new byte[Columns * Rows * Samples * Samples];
     private readonly int[] histogram = new int[256];
@@ -154,6 +154,27 @@ public sealed class ScreenTextDetector
     public int TrackedCount { get { lock (gate) return tracked.Count; } }
     private long? lastSample;
     private int pacing = 1;
+
+    /// <summary>
+    /// Karonun basılı sayfada (<see cref="PrintedPage"/>) son görüldüğü an; <see cref="PageHoldMs"/> sürer: tek örneklik ıskada
+    /// (sayfa çevrilirken parlayan kâğıt) sayfanın yazısı alan olmasın, menü sayılmasın.
+    /// </summary>
+    private readonly long?[] pageSeen = new long?[Columns * Rows];
+    public const int PageHoldMs = 500;
+
+    /// <summary>Son örnekte sayfanın yetiştiği yer (<see cref="PrintedPage.Reach"/>); sayfa yoksa null.</summary>
+    private Cells? pageReach;
+
+    /// <summary>
+    /// Kutunun (kareye oranla) ortası basılı sayfanın üstünde ya da yanında mı (<see cref="PrintedPage.Reach"/>, #1385). Orada
+    /// yalnız koyu yazı sayfanındır (<see cref="PrintedPage.Split"/>): okuma panelinin ve altyazının açık yazısı kalır.
+    /// </summary>
+    public bool OnPage(TextBox box)
+    {
+        int column = (int)((box.Left + box.Right) / 2 * Columns), row = (int)((box.Top + box.Bottom) / 2 * Rows);
+        lock (gate)
+            return pageReach is { } reach && column >= reach.Left && column <= reach.Right && row >= reach.Top && row <= reach.Bottom;
+    }
 
     /// <summary>Örnek aralığı çarpanı (1 = normal, <see cref="StrainedPace"/> = çözücü zorlanıyor).</summary>
     public int Pace
@@ -258,11 +279,26 @@ public sealed class ScreenTextDetector
             var table = tone.Table;
             // Soluk yazı kuralı yalnız gerçek siyahı olan (ya da açılmış) karede (DimTone.HasBlack).
             var dimAllowed = table is not null || tone.HasBlack(histogram, points.Length);
+            var measured = new TileMeasure[tiles.Length];
+            for (var index = 0; index < measured.Length; index++)
+                measured[index] = Measure(points, index % Columns, index / Columns, sampleMasks.AsSpan(index * Words, Words),
+                                          sampleInkMasks.AsSpan(index * Words, Words), table);
+            // Basılı sayfanın karoları aday olmaz: ne alan ne menü bileşeni ne de kâğıt kartı (PrintedPage, #1385).
+            var page = PrintedPage.Tiles([.. measured.Select(PaperSurface)], [.. measured.Select(PaperText)], [.. measured.Select(m => m.PaperTone)]);
+            for (var index = 0; index < page.Length; index++)
+                if (page[index]) pageSeen[index] = now;
+            var onPage = pageSeen.Select(seen => seen is { } at && now - at <= PageHoldMs).ToArray();
+            pageReach = PrintedPage.Reach(onPage);
+            // GTA 6 bilgi kutusu (#1897, InfoBox): kendi alanıdır, karoları aday olmaz, o durdukça menü açılmaz.
+            NoteInfoBox(InfoBox.Find(frame), now, subtitle is { } avoided ? [.. excluded, avoided] : excluded);
+            CropRegion? boxed = infoBox is { } shown ? Padded(shown) : null;
             for (var row = 0; row < Rows; row++)
                 for (var column = 0; column < Columns; column++)
                 {
                     var index = row * Columns + column;
-                    var m = Measure(points, column, row, sampleMask, sampleInkMask, table);
+                    var m = measured[index];
+                    var sampleMask = sampleMasks.AsSpan(index * Words, Words);
+                    var sampleInkMask = sampleInkMasks.AsSpan(index * Words, Words);
                     var (bright, dark) = (m.Bright, m.Dark);
                     ref var tile = ref tiles[index];
                     tile.Mean = m.Mean;
@@ -294,7 +330,9 @@ public sealed class ScreenTextDetector
                         || dim
                         || (menu && dark is >= BrightMin and <= BrightMax && bright >= DarkMin)
                         || (menu && Outlined(bright, dark));
-                    var allowed = now - tile.StableSince >= StableMs && !tile.IsRejected && !Excluded(column, row, excluded);
+                    var allowed = now - tile.StableSince >= StableMs && !tile.IsRejected
+                                  && !onPage[index] && !Excluded(column, row, excluded)
+                                  && !(boxed is { } held && Touches(index, held));
                     var outsideSubtitle = subtitle is not { } area || !Excluded(column, row, [area]);
                     anywhere[index] = textLike && allowed;
                     candidate[index] = anywhere[index] && outsideSubtitle;
@@ -398,6 +436,42 @@ public sealed class ScreenTextDetector
     public const int ListMs = 1500;
     private long? listAt;
 
+    /// <summary>Ekrandaki bilgi kutusunun yeri (<see cref="InfoBox"/>); yoksa null.</summary>
+    private CropRegion? infoBox;
+    private readonly InfoBox.Track infoTrack = new();
+
+    /// <summary>Bilgi kutusu izlenir; en az yarısı altyazı alanının, kullanıcının ek alanının ya da telefonun içindeyse kendi alanı olmaz.</summary>
+    private void NoteInfoBox(TextBox? found, long now, IReadOnlyList<CropRegion> avoid)
+    {
+        CropRegion? free = infoTrack.Next(found, now) is { } box ? new CropRegion(box.Top, box.Bottom, box.Left, box.Right) : null;
+        if (free is { } r && avoid.Any(other =>
+            {
+                var w = Math.Min(r.Right, other.Right) - Math.Max(r.Left, other.Left);
+                var h = Math.Min(r.Bottom, other.Bottom) - Math.Max(r.Top, other.Top);
+                return w > 0 && h > 0 && w * h >= 0.5 * (r.Right - r.Left) * (r.Bottom - r.Top);
+            })) free = null;
+        if (free is null != infoBox is null) notes.Add(free is { } line ? InfoBox.FoundLine(line) : InfoBox.GoneLine);
+        infoBox = free;
+        if (free is null) return;
+        // Kutu varken ekranda menü yok: tabelalardan açılmış menü hemen biter (NoteDialogue gibi). Harita düzeni kalır.
+        if (menu && mapHold.Panel is null)
+        {
+            menu = false;
+            menuFloor = now;
+            menuAnchors = [];
+            tracked.RemoveAll(item => item.Menu);
+        }
+        // Kutunun parçalarından kurulmuş alan kalkar; kutuyu kendi alanı okur.
+        var place = Padded(free);
+        tracked.RemoveAll(item => item.Tiles.Any(index => Touches(index, place)));
+    }
+
+    /// <summary>Yarım karo genişletilmiş yer: <see cref="Touches"/> kutuya değen her karoyu verir.</summary>
+    private static CropRegion Padded(CropRegion r) =>
+        new(r.Top - (0.5 / Rows), r.Bottom + (0.5 / Rows), r.Left - (0.5 / Columns), r.Right + (0.5 / Columns));
+
+    private static bool Touches(int index, CropRegion place) => Excluded(index % Columns, index / Columns, [place]);
+
     /// <summary>
     /// Altyazı alanında menünün geçmiş listesi okundu (Reading.IsHistoryList, Sinan Bey beta.100 3380-3383): ekranda menü
     /// vardır. Menü durumu liste durdukça sürer (<see cref="MenuLifeMs"/> dolmaz; listeye bakarken menü bitip satırlar dünya
@@ -415,6 +489,8 @@ public sealed class ScreenTextDetector
         lock (gate)
         {
             Array.Clear(tiles);
+            Array.Clear(pageSeen);
+            pageReach = null;
             Array.Clear(lastMasks);
             Array.Clear(rejectedMasks);
             Array.Clear(lastInkMasks);
@@ -426,6 +502,8 @@ public sealed class ScreenTextDetector
             menuFloor = null;
             dialogueAt = null;
             listAt = null;
+            infoBox = null;
+            infoTrack.Reset();
             mapPanelSeen = null;
             mapHold = default;
             notes = [];
@@ -499,12 +577,12 @@ public sealed class ScreenTextDetector
 
     /// <summary>Bir karonun ölçümü (<see cref="Measure"/>).</summary>
     internal readonly record struct TileMeasure(int Bright, int Dark, double Deviation, long DarkSum, long DarkSquares, double Mean,
-        int Lit, int Paper, double PaperDeviation, int Ink);
+        int Lit, int Paper, double PaperDeviation, int Ink, double PaperTone = 0);
 
-    private static TileMeasure Measure(byte[] points, int column, int row, ulong[] mask, ulong[] inkMask, int[]? table)
+    private static TileMeasure Measure(byte[] points, int column, int row, Span<ulong> mask, Span<ulong> inkMask, int[]? table)
     {
-        Array.Clear(mask);
-        Array.Clear(inkMask);
+        mask.Clear();
+        inkMask.Clear();
         var at = (row * Columns + column) * Points;
         int bright = 0, dark = 0, lit = 0, paper = 0, ink = 0;
         long sum = 0, squares = 0, darkSum = 0, darkSquares = 0, paperSum = 0, paperSquares = 0;
@@ -539,14 +617,14 @@ public sealed class ScreenTextDetector
             }
         }
         var mean = (double)sum / Points;
-        var paperDeviation = 0.0;
+        double paperMean = 0, paperDeviation = 0;
         if (paper > 0)
         {
-            var paperMean = (double)paperSum / paper;
+            paperMean = (double)paperSum / paper;
             paperDeviation = Math.Sqrt(Math.Max(0, (double)paperSquares / paper - paperMean * paperMean));
         }
         return new TileMeasure(bright, dark, Math.Sqrt(Math.Max(0, (double)squares / Points - mean * mean)), darkSum, darkSquares, mean,
-            lit, paper, paperDeviation, ink);
+            lit, paper, paperDeviation, ink, paperMean);
     }
 
     /// <summary>
@@ -646,8 +724,9 @@ public sealed class ScreenTextDetector
         return false;
     }
 
-    /// <summary>Aday karoların bileşenleri: 4-komşuluk ve aynı satırda en çok bir boş karo aralık.</summary>
-    private static List<(Cells Cells, List<int> Tiles)> Components(bool[] candidate)
+    /// <summary>Aday karoların bileşenleri: 4-komşuluk ve aynı satırda en çok bir boş karo aralık. <paramref name="whole"/>:
+    /// ekranın büyük bölümünü kaplayan bileşen de döner (<see cref="PrintedPage"/>).</summary>
+    internal static List<(Cells Cells, List<int> Tiles)> Components(bool[] candidate, bool whole = false)
     {
         var parent = new int[candidate.Length];
         for (var i = 0; i < parent.Length; i++) parent[i] = i;
@@ -679,7 +758,7 @@ public sealed class ScreenTextDetector
         {
             var cells = new Cells(list.Min(i => i % Columns), list.Min(i => i / Columns), list.Max(i => i % Columns), list.Max(i => i / Columns));
             // Ekranın büyük bölümünü kaplayan bileşen yazı kutusu değil, sahne dokusudur.
-            if (cells.Area > MaxShare * Columns * Rows) continue;
+            if (!whole && cells.Area > MaxShare * Columns * Rows) continue;
             result.Add((cells, list));
         }
         return result;
@@ -796,6 +875,16 @@ public sealed class ScreenTextDetector
         // Konuşma satırı az önce okundu: menü yok (#1240).
         if (dialogueAt is { } spoken && now - spoken <= DialogueMs)
         {
+            mapHold = default;
+            NotePanel(null, 0);
+            return false;
+        }
+        // Bilgi kutusu ekranda (#1897): oyun sürüyor. Dükkânın tabelaları ve ürün yazıları kutuyla birlikte belirip menü
+        // sanılıyor, tabelalar çevrilip altyazı bekletiliyordu. Kutu kalkınca da aynı yazılardan menü açılmaz (menuFloor); kutu
+        // son görüldükten sonra beliren yazılardan (oyuncu duraklatma menüsünü açtı) açılır.
+        if (infoBox is not null && !menu)
+        {
+            menuFloor = infoTrack.SeenAt;
             mapHold = default;
             NotePanel(null, 0);
             return false;
@@ -1111,7 +1200,8 @@ public sealed class ScreenTextDetector
     private List<WatchedArea> Current()
     {
         var panel = mapHold.Panel;
-        return [.. tracked.Select(item =>
+        IEnumerable<WatchedArea> box = infoBox is { } place ? [new WatchedArea(InfoBox.AreaId, InfoBox.AreaName, place)] : [];
+        return [.. box, .. tracked.Select(item =>
         {
             var region = Region(item.Cells);
             if (item.Menu && panel is { } open) region = Clipped(region, item.Tiles, open);
@@ -1167,9 +1257,12 @@ public static partial class ScreenTextNoise
         foreach (var word in plain.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         {
             var count = word.Count(char.IsLetter);
-            var mixed = word.Split('-').Any(IsMixedCase);
+            var mixed = word.Split('-', '/').Any(IsMixedCase);
             var single = count == 1 && word.Length > 1 && word.Any(char.IsPunctuation);
-            if (mixed || single || ConsonantsAndSymbol().IsMatch(word)) odd += count;
+            // Eğik çizgiyle bitişik sözcükler olağandır ("brother/soon-to-be", #1385); "brth/r" değil.
+            var parts = word.Split('/');
+            var symbol = (parts.All(part => part.Count(char.IsLetter) >= 2) ? parts : [word]).Any(ConsonantsAndSymbol().IsMatch);
+            if (mixed || single || symbol) odd += count;
         }
         return odd > 0.3 * letters;
     }

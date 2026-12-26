@@ -38,13 +38,16 @@ object SceneText {
     const val CENTER_TOLERANCE = 0.12
 
     /** [block] bir sahne yazısı mı. Satır kutuları [area]'ya oranlıdır; [area] okunan alanın karedeki yeridir. */
-    fun isSceneText(block: Reading, area: TextBox, band: SubtitleBand? = null): Boolean = reason(block, area, band) != null
+    fun isSceneText(block: Reading, area: TextBox, band: SubtitleBand? = null, english: Boolean = true): Boolean =
+        reason(block, area, band, english = english) != null
 
     /**
      * Blok sahne yazısıysa atılma nedeni (altyazı günlüğü için), değilse null. [darkInk]: satır kutusu (okunan alanın
      * görüntüsüne oranla) açık zeminde koyu yazı mı ([InkTone.sampler]); verilmezse renge bakılmaz.
+     * [english]: oyunun dili İngilizce mi; değilse İngilizce sözcük listesine bakan rozet kuralı ([badgeWord]) uygulanmaz.
      */
-    fun reason(block: Reading, area: TextBox, band: SubtitleBand? = null, darkInk: ((TextBox) -> Boolean)? = null): String? {
+    fun reason(block: Reading, area: TextBox, band: SubtitleBand? = null, darkInk: ((TextBox) -> Boolean)? = null,
+               english: Boolean = true): String? {
         val first = block.lines.firstOrNull() ?: return null
         if (SpeakerPrefix.split(first.text) != null || block.lines.any { it.box == null }) return null
         val box = block.box?.placedIn(area) ?: return null
@@ -53,7 +56,7 @@ object SceneText {
         val words = wordCount(block.text)
         val middle = (box.top + box.bottom) / 2
         // Plaka ve tabela altyazının yerinde de atılır (GitHub #1052).
-        if (isSign(block) || isSlogan(block)) return SIGN_REASON
+        if (isSign(block) || isSlogan(block) || isAdBanner(block)) return SIGN_REASON
         if (isNumber(block.text)) return NUMBER_REASON
         if (isCounter(block)) return COUNTER_REASON
         // Plaka numarası ("HV85.", "BN25 32."; #1411) altyazının yerinde de atılır.
@@ -73,7 +76,7 @@ object SceneText {
         }
         if (block.lines.size == 1 && words <= SHORT_WORDS && middle > EDGE_BAND && middle < 1 - EDGE_BAND) {
             // Rozet/ad: sondaki ünlem ya da nokta konuşma izi sayılmaz (#1777); hatırlanır (SceneTextMemory).
-            if (badgeWord(first.text) != null) return BADGE_REASON
+            if (english && badgeWord(first.text) != null) return BADGE_REASON
             if (!looksSpoken(first.text)) return MIDDLE_REASON
         }
         return null
@@ -202,6 +205,23 @@ object SceneText {
 
     /** Sloganın en az sözcüğü ([isSlogan]). */
     const val SLOGAN_WORDS = 3
+
+    /**
+     * Reklam şeridi: küçük harfsiz, en az iki sözcük ve [AD_BANNER_LETTERS] harf, arka arkaya en az iki ünlem (aradaki tırnak
+     * ve kesme sayılmaz: "!'!"); soru ve konuşan adı yok. Kullanıcı bildirimi (#1735 g0049, Windows beta.131, GTA 6):
+     * oyundaki televizyon reklamının "FIVE YEAR SUBSCRIPTION DISCOUNT!!!" şeridi 30 sn'de yedi kez (yarım okunuşlarıyla)
+     * altyazı sanılıp çevriliyordu. Tek ünlemli bağırma ("GET DOWN!") altyazı kalır. Mac/iPhone ve Windows
+     * (SceneText.IsAdBanner) aynı.
+     */
+    internal fun isAdBanner(block: Reading): Boolean {
+        val text = block.lines.joinToString(" ") { it.text }
+        if (text.any { it.isLowerCase() } || '?' in text || text.count { it.isLetter() } < AD_BANNER_LETTERS || wordCount(text) < 2 ||
+            block.lines.any { SpeakerPrefix.split(it.text) != null }) return false
+        return text.filter { it !in "'’\"“”" }.contains("!!")
+    }
+
+    /** Reklam şeridinin en az harfi ([isAdBanner]). */
+    const val AD_BANNER_LETTERS = 10
 
     /**
      * Plaka/tabela satırı: kısa (en çok [SIGN_LINE_LENGTH] karakter ve en çok [SHORT_WORDS] sözcük), küçük harfsiz, en az
@@ -345,13 +365,13 @@ class SubtitleBand {
     }
 
     /** Seçilen altyazı bloğu kesin altyazıysa yüksekliği hatırlanır. Satır kutuları [area]'ya oranlıdır. */
-    fun record(block: Reading, area: TextBox) {
+    fun record(block: Reading, area: TextBox, english: Boolean = true) {
         val first = block.lines.firstOrNull() ?: return
         val box = block.box?.placedIn(area) ?: return
         if (!SceneText.isCentered(box)) return
         val sure = SpeakerPrefix.split(first.text) != null || SceneText.wordCount(block.text) >= SURE_WORDS ||
             block.lines.any { SceneText.looksSpoken(it.text) }
-        if (!sure || SceneText.isSceneText(block, area)) return
+        if (!sure || SceneText.isSceneText(block, area, english = english)) return
         val line = (box.bottom - box.top) / block.lines.size
         spans.removeAll { abs(it.top - box.top) < line / 2 && abs(it.bottom - box.bottom) < line / 2 }
         spans.add(Span(box.top, box.bottom, line, block.lines.map { it.text }))

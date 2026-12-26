@@ -112,7 +112,15 @@ struct AppShell: View {
             popupAd = running ? nil : PopupAdSchedule.next(model: model)
         }
         .newLook()
-        .alert(item: $model.tvPairingRequest) { ticket in
+        .tvPairingAlert(model)
+    }
+}
+
+extension View {
+    /// TV eşleşmek istiyor: kodu gösteren onay penceresi (ana pencere ve kurulum). Kurulumun TV adımında kod kartta onaylanır
+    /// (`PairingCodeCard`); orada `shown` false verilir, aynı soru iki kez sorulmaz.
+    @MainActor func tvPairingAlert(_ model: AppModel, shown: Bool = true) -> some View {
+        alert(item: Binding(get: { shown ? model.tvPairingRequest : nil }, set: { if shown { model.tvPairingRequest = $0 } })) { ticket in
             Alert(title: Text("Pair this TV?"),
                   message: Text(String(format: String(localized: "TV code: %@. You don't type this code anywhere: if your TV shows the same code, approve it here."), ticket.code)),
                   primaryButton: .default(Text("Approve")) { model.resolveTVPairing(ticket, accept: true) },
@@ -222,7 +230,10 @@ private struct LogCopyButton: View {
 /// Günlüğü Kopyala'nın yanındaki "Günlüğü Gönder" (Windows ShellWindow'daki LogSend ile aynı akış): basınca altında onay
 /// (ne gönderildiği, Gönder / Vazgeç), sonra maskelenmiş günlük (LogArchive.text) gzip'lenip CouchSubs sunucusuna gider
 /// (CouchSubsCore `LogUpload`); dönen kod (CS-7F3K9Q) Kopyala düğmesiyle gösterilir. Sınır ya da hata açık yazılır.
+///
+/// `compact`: hata kutularında ve sorun kartlarında "Günlüğü Kopyala"nın yanındaki küçük düğme; akış aynı.
 struct LogSendButton: View {
+    var compact = false
     private enum Phase: Equatable { case idle, confirm, sending, done(LogUpload.Outcome) }
 
     @State private var hovering = false
@@ -230,9 +241,18 @@ struct LogSendButton: View {
     @State private var copied = false
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            pill(showsTitle: true)
-            pill(showsTitle: false)
+        Group {
+            if compact {
+                Button(phase == .sending ? "Sending…" : "Send Log") { phase = .confirm }
+                    .buttonStyle(DSButtonStyle(kind: .compact))
+                    .disabled(phase == .sending)
+                    .help(Text("Sends CouchSubs's logs to us (personal data masked) and gives you a short code to share."))
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    pill(showsTitle: true)
+                    pill(showsTitle: false)
+                }
+            }
         }
         .popover(isPresented: Binding(get: { phase != .idle }, set: { if !$0, phase != .sending { phase = .idle } }),
                  arrowEdge: .bottom) {

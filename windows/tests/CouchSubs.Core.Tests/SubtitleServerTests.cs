@@ -164,6 +164,25 @@ public class SubtitleServerTests
         Assert.Equal(4, SubtitleServer.ParseHdmiPort("4"));
     }
 
+    /// Yalnız kumandayla seçilen giriş (hdmiBy=tv) uygulamaya bildirilir; TV'nin kendi açtığı giriş ve OBS bildirilmez.
+    [Fact]
+    public async Task ReportsOnlyTheInputChosenOnTheTv()
+    {
+        Assert.Equal(2, SubtitleServer.ParseChosenInput("2", "tv"));
+        Assert.Null(SubtitleServer.ParseChosenInput("2", null));
+        Assert.Null(SubtitleServer.ParseChosenInput("2", "auto"));
+        Assert.Null(SubtitleServer.ParseChosenInput("7", "tv"));
+        Assert.Null(SubtitleServer.ParseChosenInput(null, "tv"));
+        using var server = new SubtitleServer(0);
+        var chosen = new System.Collections.Concurrent.ConcurrentQueue<int>();
+        server.TvInputChosen += (input, _) => chosen.Enqueue(input);
+        var port = await server.StartAsync();
+        foreach (var query in new[] { "hdmi=1", "viewer=obs&hdmi=4&hdmiBy=tv", "hdmi=3&hdmiBy=tv" })
+            using (await Http.GetAsync($"http://127.0.0.1:{port}/events?{query}", HttpCompletionOption.ResponseHeadersRead)) { }
+        await WaitUntil(() => !chosen.IsEmpty);
+        Assert.Equal(new[] { 3 }, chosen);
+    }
+
     /// TV uygulaması sürümünü akışla bildirir; bildirmeyen TV (0.9.69'den eski) eski sayılır, OBS sayılmaz (#884, #891).
     [Fact]
     public async Task RemembersTheTvAppVersionAndTreatsSilentTvsAsOld()
@@ -185,6 +204,15 @@ public class SubtitleServerTests
         {
             await WaitUntil(() => server.TvAppVersion == "0.9.69");
         }
+        Assert.False(server.TvAppFromPlay);
+        // Google Play'den kurulmuş TV uygulaması (TV 0.9.149+) store=play bildirir (22 Ara).
+        using (var play = await Http.GetAsync($"http://127.0.0.1:{port}/events?v=0.9.149&store=play", HttpCompletionOption.ResponseHeadersRead))
+        {
+            await WaitUntil(() => server.TvAppFromPlay);
+        }
+        Assert.True(SubtitleServer.IsPlayStore("play"));
+        Assert.False(SubtitleServer.IsPlayStore(null));
+        Assert.False(SubtitleServer.IsPlayStore("sideload"));
         Assert.Equal("", SubtitleServer.ParseTvAppVersion("0.9.70<script>"));
         Assert.True(SubtitleServer.IsTvAppOutdated("", "0.9.69"));
         Assert.True(SubtitleServer.IsTvAppOutdated("0.9.49", "0.9.69"));
@@ -741,6 +769,31 @@ public class SubtitleServerTests
         await ReadLines(reader, "event: link");
         var data = await reader.ReadLineAsync();
         Assert.Equal("0.9.95", JsonDocument.Parse(data!["data: ".Length..]).RootElement.GetProperty("latest").GetString());
+    }
+
+    /// <summary>Android TV'de mağazadan kurulmuş (ya da kurulmuş olabilecek) kopyaya <c>latest</c> gitmez: mağazada yenisi
+    /// olmayabilir, TV'nin paneli "eski" demesin (#1809).</summary>
+    [Fact]
+    public async Task LinkLeavesOutTheVersionForStoreCopies()
+    {
+        using var server = new SubtitleServer(0) { LatestTvAppVersion = "0.9.149" };
+        var port = await server.StartAsync();
+        async Task<string?> Latest(string query, CouchSubs.Core.LgTv.KnownTvApp? known)
+        {
+            server.KnownTvApp = known is null ? null : ("192.168.1.40", known);
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/events?{query}");
+            request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Linux; Android 14; TV) AppleWebKit/537.36");
+            using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync());
+            await ReadLines(reader, "event: link");
+            var data = await reader.ReadLineAsync();
+            return JsonDocument.Parse(data!["data: ".Length..]).RootElement.TryGetProperty("latest", out var latest) ? latest.GetString() : null;
+        }
+        Assert.Null(await Latest("v=0.9.140", null));
+        Assert.Null(await Latest("v=0.9.140", new(true, "0.9.140")));
+        Assert.Null(await Latest("v=0.9.148&store=play", null));
+        Assert.Equal("0.9.149", await Latest("v=0.9.140", new(false, "0.9.140")));
+        Assert.Equal("0.9.149", await Latest("v=0.9.144", null));
     }
 
     /// <summary>Alındı gönderip susan TV (LG'de uygulama arka planda askıya alındı) kopmuş sayılır ve kapatılır; hiç alındı

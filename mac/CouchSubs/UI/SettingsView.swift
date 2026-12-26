@@ -860,9 +860,21 @@ struct PackTile: View {
     let pack: PackShelfItem
     /// Şu an oynanan oyunun paketi: kapak seçili (amber halka + kapak ışıması).
     var playing = false
+    @EnvironmentObject private var model: AppModel
     /// Kapak değişince karo yeniden çizilir (dosya aynı adla değişir).
     @State private var coverVersion = 0
     @State private var coverFailed = false
+    @State private var confirmDelete = false
+    @State private var deleteFailed = false
+    @State private var deleting = false
+
+    /// Paket açık mı; oyunun asıl paketi ve "(ek satırlar)" paketi birlikte açılıp kapanır (iPhone ile aynı).
+    private var isOn: Bool { pack.packIds.allSatisfy { !model.disabledPacks.contains($0) } }
+
+    /// Karodaki içe aktarılmış paketler; yalnız bunlar silinebilir.
+    private var importedIds: [String] {
+        pack.packIds.filter { GamePackImporter.installedFile(id: $0, directory: GamePackLibrary.userDirectory) != nil }
+    }
 
     /// Adın kelimelerinin baş harfleri (en çok üç): "Red Dead Redemption 2" → "RDR".
     private var initials: String {
@@ -882,13 +894,20 @@ struct PackTile: View {
             // Kapak (Perde oyun kapağı; görsel yoksa adından türeyen degrade); tıklayınca kapak seçilir, sağ tıkta seç/kaldır
             // (Windows ile aynı).
             Button(action: chooseCover) {
-                DSGameCover(title: pack.title, image: cover.map { Image(nsImage: $0) }, status: playing ? "Playing" : nil,
-                            selected: playing, width: 120)
+                DSGameCover(title: pack.title, image: cover.map { Image(nsImage: $0) }, status: !isOn ? "Off" : playing ? "Playing" : nil,
+                            selected: playing && isOn, width: 120)
+                    .opacity(isOn ? 1 : 0.5)
             }
             .buttonStyle(DSFocusPlainStyle(cornerRadius: DS.radius("cover")))
             .help(Text("Choose game cover…"))
             .accessibilityLabel(Text(verbatim: pack.title))
+            .accessibilityValue(Text(isOn ? "On" : "Off"))
             .contextMenu {
+                Button(isOn ? "Turn Off Pack" : "Turn On Pack") { model.setPacks(pack.packIds, on: !isOn) }
+                if !importedIds.isEmpty {
+                    Button("Delete", role: .destructive) { confirmDelete = true }.disabled(deleting)
+                }
+                Divider()
                 Button("Choose game cover…", action: chooseCover)
                 Button("Remove game cover") {
                     GameCoverStore.remove(for: pack.id)
@@ -897,7 +916,7 @@ struct PackTile: View {
                 .disabled(cover == nil)
             }
             HStack(spacing: DS.space("xxs")) {
-                Circle().fill(Color.dsSuccess).frame(width: 6, height: 6).accessibilityHidden(true)
+                Circle().fill(isOn ? Color.dsSuccess : Color.dsFaint).frame(width: 6, height: 6).accessibilityHidden(true)
                 Text(verbatim: String(format: String(localized: "%@ lines"), pack.entries.formatted()))
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(Color.dsMuted)
@@ -907,8 +926,27 @@ struct PackTile: View {
                 Text("The game cover could not be saved.").font(.dsCaption).foregroundStyle(Color.dsLive)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if deleteFailed {
+                Text("The pack could not be deleted.").font(.dsCaption).foregroundStyle(Color.dsLive)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(width: 120, alignment: .leading)
+        .confirmationDialog("Delete pack?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive, action: deletePack)
+        } message: {
+            Text(verbatim: String(format: String(localized: "%@ is removed from this computer. To use it again, import the file again."), pack.title))
+        }
+    }
+
+    private func deletePack() {
+        let ids = importedIds
+        deleteFailed = false
+        deleting = true
+        Task {
+            deleteFailed = !(await model.deleteImportedPacks(ids))
+            deleting = false
+        }
     }
 
     /// Resim seçilir, ortasından kare kesilip 128 piksellik PNG olarak kaydedilir (Windows ChoosePackCover ile aynı).
@@ -1038,6 +1076,9 @@ enum TranslationCard {
 /// DeepL anahtarı: kaydedilince bu ayki kullanım görünür.
 struct DeepLKeySection: View {
     @EnvironmentObject private var model: AppModel
+    /// "DeepL Anahtarı Ekle" ile açıldıysa alan hemen odaklanır.
+    var focused = false
+    @FocusState private var typing: Bool
     @State private var key = ""
     @State private var checking = false
     @State private var status: OnlineKeyCheck?
@@ -1051,7 +1092,8 @@ struct DeepLKeySection: View {
             .buttonStyle(.secondary)
         } else {
             HStack(spacing: Theme.space("m")) {
-                SecureField("DeepL API key", text: $key).textFieldStyle(CSTextFieldStyle())
+                SecureField("DeepL API key", text: $key).textFieldStyle(CSTextFieldStyle()).focused($typing)
+                    .onAppear { if focused { typing = true } }
                 Button("Save and test") {
                     checking = true
                     Task {
@@ -1084,7 +1126,11 @@ struct DeepLKeySection: View {
 /// Yapay zekâ modeli (yalnız listedekiler), anahtar ve örnek satırla deneme.
 struct AIKeySection: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.openURL) private var openURL
     let provider: AIProvider
+    /// "Gemini Anahtarı Ekle" ile açıldıysa alan hemen odaklanır.
+    var focused = false
+    @FocusState private var typing: Bool
     @State private var key = ""
     @State private var checking = false
     @State private var result: Result<String, AIFailure>?
@@ -1113,7 +1159,8 @@ struct AIKeySection: View {
             }
         } else {
             HStack(spacing: Theme.space("m")) {
-                SecureField("API key", text: $key).textFieldStyle(CSTextFieldStyle()).disabled(checking)
+                SecureField("API key", text: $key).textFieldStyle(CSTextFieldStyle()).disabled(checking).focused($typing)
+                    .onAppear { if focused { typing = true } }
                 Button(checking ? LocalizedStringKey("Testing…") : LocalizedStringKey("Save and test")) {
                     let typed = key
                     run {
@@ -1128,8 +1175,13 @@ struct AIKeySection: View {
             if model.settings.translationEngine == engine {
                 HintText(text: "Add your key to start. Until then the free translation is used.")
             }
-            Link(String(format: String(localized: "Get a %@ API key"), provider.displayName), destination: provider.keyPage)
-                .font(.csCallout)
+            // Gemini anahtarı ücretsiz: "Ücretsiz Anahtar Al" anahtar alanının altında durur.
+            if provider == .gemini {
+                Button("Get a Free Key") { openURL(provider.keyPage) }.buttonStyle(.secondary)
+            } else {
+                Link(String(format: String(localized: "Get a %@ API key"), provider.displayName), destination: provider.keyPage)
+                    .font(.csCallout)
+            }
         }
         if let result {
             switch result {

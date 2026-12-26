@@ -241,12 +241,14 @@ final class FakeServices: AppServices {
     }
     /// Her Android kurulumunda "güncelse de aç" istendi mi.
     var androidOpenRequests: [Bool] = []
+    /// TV'deki mağaza kopyası: denetim ona dokunmaz, sürümünü döndürür (#1809).
+    var androidVersionKept: String?
     func installAndroidApp(host: String, app: BundledTVApp, open: Bool, onEvent: @escaping @Sendable (TVInstallEvent) -> Void) async throws -> String {
         androidOpenRequests.append(open)
         events.forEach(onEvent)
         if let installError { throw installError }
         brandInstalls.append((.androidTV, host))
-        return app.version
+        return androidVersionKept ?? app.version
     }
 }
 
@@ -713,6 +715,31 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(services.pairCount, 1)
     }
 
+    /// Kurulumun TV adımı ekrandayken TV'nin eşleşme isteği alınır (eskiden 409); adımdan çıkınca yeni istek alınmaz ama
+    /// bekleyen istek yine onaylanabilir.
+    func testTVStepKeepsPairingOpenUntilLeft() async throws {
+        let services = FakeServices()
+        let model = AppModel(services: services, store: MemoryStore(), defaults: .isolated())
+        func ask() async -> Int? {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(model.serverPort)/pair")!)
+            request.httpMethod = "POST"
+            return try? await (URLSession.shared.data(for: request).1 as? HTTPURLResponse)?.statusCode
+        }
+        model.holdTVPairing()
+        for _ in 0..<100 where model.tvPairingRequest == nil {
+            _ = await ask()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let pending = try XCTUnwrap(model.tvPairingRequest)
+        model.releaseTVPairing()
+        try await Task.sleep(nanoseconds: 2_100_000_000)
+        let closed = await ask()
+        XCTAssertEqual(closed, 409)
+        model.resolveTVPairing(SubtitlePairing.Ticket(id: pending.id, code: pending.code, host: "192.168.1.40"), accept: true)
+        for _ in 0..<100 where !model.hasTV { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertTrue(model.hasTV)
+    }
+
     /// "TV'de test et": TV uygulaması bağlı değilse önce TV'de açılır (Samsung 65S95F'de TV'ye hiçbir şey gelmiyordu);
     /// çeviri sürmüyorsa geçici bekçi bekleme bitince kapanır.
     func testTestOnTVOpensTheTVAppWhenItIsNotConnected() async {
@@ -896,21 +923,16 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(OnlineIssueText.keySavedNote(.quotaExceeded, engine: .gemini)?.contains("Google AI Studio") == true)
         XCTAssertNotEqual(OnlineIssueText.keySavedNote(.quotaExceeded, engine: .deepSeek),
                           OnlineIssueText.keySavedNote(.quotaExceeded, engine: .gemini))
+        // Gemini kotasında sınırın yenilenme saati yazılır; öbür hizmetlerin metni değişmez.
+        let renewal = QuotaHold.clockText(QuotaHold.nextPacificMidnight(after: Date()))
+        XCTAssertTrue(OnlineIssueText.describe(.quotaExceeded, engine: .gemini, server: nil, keychainFailure: "").contains(renewal))
+        XCTAssertFalse(OnlineIssueText.describe(.quotaExceeded, engine: .openAI, server: nil, keychainFailure: "").contains(renewal))
         XCTAssertNotNil(OnlineIssueText.keySavedNote(.modelRejected, engine: .openAI))
         XCTAssertNotNil(OnlineIssueText.keySavedNote(.busy, engine: .claude))
         XCTAssertNil(OnlineIssueText.keySavedNote(.valid, engine: .gemini))
         XCTAssertNil(OnlineIssueText.keySavedNote(.invalid, engine: .gemini))
         XCTAssertNil(OnlineIssueText.keySavedNote(.quotaExceeded, engine: .deepL))
         XCTAssertNil(OnlineIssueText.keySavedNote(.quotaExceeded, engine: .local))
-    }
-
-    /// Ayarlardaki "Ücretsiz anahtar al" Gemini'yi seçer; anahtar gelene dek ücretsiz çeviri sürer.
-    func testChooseFreeGeminiSelectsGeminiWithoutAKey() {
-        let model = AppModel(services: FakeServices(), store: MemoryStore(), defaults: .isolated())
-        model.chooseFreeGemini()
-        XCTAssertEqual(model.settings.translationEngine, .gemini)
-        XCTAssertFalse(model.onlineTranslationActive)
-        XCTAssertFalse(model.usesFreeGemini)
     }
 
     /// Yeni metinler ortak metin dosyasında Türkçesiyle durur (Windows da aynı dosyayı okur).
@@ -1332,6 +1354,18 @@ final class AppModelRunTests: XCTestCase {
                        String(localized: "Can't reach the PS5. It will reconnect on its own when the PS5 is back on the network."))
     }
 
+    /// CS-FP6D4M: kopma bu bilgisayarın kendi ağındansa PS5 suçlanmaz; PS5'in söylediği nedenler olduğu gibi kalır.
+    func testDropOfThisComputersNetworkIsNamed() {
+        for reason in [DisconnectReason.network, .unreachable, .notFound("192.168.1.70"), .other("x")] {
+            XCTAssertEqual(AppModel.statusText(.disconnected(reason), running: true, deviceNetwork: true), DeviceNetworkText.lost)
+        }
+        XCTAssertEqual(AppModel.statusText(.disconnected(.reconnectGaveUp), running: true, deviceNetwork: true), DeviceNetworkText.stopped)
+        XCTAssertEqual(AppModel.statusText(.disconnected(.consoleClosedRepeatedly), running: true, deviceNetwork: true),
+                       AppModel.statusText(.disconnected(.consoleClosedRepeatedly), running: true))
+        XCTAssertEqual(XboxText.session(.deviceNetwork), DeviceNetworkText.lost)
+        XCTAssertEqual(XboxText.stopped(.deviceNetwork, "x"), DeviceNetworkText.stopped)
+    }
+
     /// GitHub #519: İngilizce "Remote Play on Console has crashed" yerine yerelleştirilmiş yönlendirme.
     func testConsoleRemotePlayCrashIsExplained() {
         XCTAssertEqual(AppModel.statusText(.disconnected(.consoleRemotePlayCrashed), running: true),
@@ -1341,6 +1375,11 @@ final class AppModelRunTests: XCTestCase {
     func testDisconnectReasonsAreExplained() {
         XCTAssertEqual(AppModel.statusText(.disconnected(.consoleAsleep), running: true), String(localized: "Turn on your PS5"))
         XCTAssertEqual(AppModel.statusText(.disconnected(.inUse), running: true), String(localized: "Remote Play is in use on another device"))
+        // Yeniden deneme sürerken (kendi eski oturumumuz) "başka cihaz" denmez (#1920).
+        XCTAssertEqual(AppModel.statusText(.disconnected(.inUse), running: true, inUseReleasing: true),
+                       String(localized: "The PS5 is closing the previous connection. Reconnecting in a few seconds…"))
+        XCTAssertEqual(AppModel.inUseEvent(.disconnected(.inUse)), .inUse)
+        XCTAssertEqual(AppModel.inUseEvent(.disconnected(.network)), .otherDisconnect)
         XCTAssertEqual(AppModel.statusText(.disconnected(.refused), running: true), String(localized: "The PS5 did not accept the connection yet. It may still be starting up, or its network address may have changed. Reconnecting and searching for the PS5… If this keeps happening, make sure the PS5 is on and on the same network."))
         XCTAssertEqual(AppModel.statusText(.disconnected(.network), running: true),
                        String(localized: "Lost the connection to the PS5. Reconnecting… If this keeps happening, connect the PS5 to the router with a cable."))
@@ -1780,6 +1819,17 @@ final class TVAppInstallTests: XCTestCase {
         XCTAssertEqual(services.installs, 0)
         model.tvAppReported("0.5.0", from: "192.168.1.153")
         XCTAssertEqual(model.tvAppOutdated, TVAppOutdated(installed: "0.5.0", bundled: "0.6.1"))
+    }
+
+    /// TV'de kumandayla seçilen giriş "TV girişi" ayarına yazılır; başka TV'nin seçimi yazılmaz.
+    func testInputChosenOnTheTVIsSaved() async throws {
+        let model = model(FakeServices())
+        try await model.pair(tv)
+        model.settings.style.hdmiInput = 1
+        model.tvInputChosen(3, from: "192.168.1.41")
+        XCTAssertEqual(model.settings.style.hdmiInput, 1)
+        model.tvInputChosen(3, from: "192.168.1.153")
+        XCTAssertEqual(model.settings.style.hdmiInput, 3)
     }
 
     /// Eski TV uygulaması bağlı (eksik değil) ve geliştirici modu kapalı: TV adımında Developer Mode adımları görünür.
@@ -2327,6 +2377,35 @@ final class TVAppInstallTests: XCTestCase {
         XCTAssertEqual(model.tvApp, .upToDate("0.7.0"))
         XCTAssertEqual(model.tv?.host, "192.168.1.40")
         XCTAssertEqual(store.load(LGTV.self, for: StoreKey.tv)?.host, "192.168.1.40")
+    }
+
+    /// #1809 (CS-XDRMVH): TV'nin Play Store'undan kurulan 0.9.140 paketten eski ama mağazada yenisi yok: öneri çıkmaz; sessiz
+    /// denetim kaynağını öğrenir. Mağazada hiç olmayan sürüm (hata ayıklamayla kurulmuş) için öneri çıkar. Windows ile aynı.
+    func testStoreCopyOfTheTVAppIsNotCalledOutdated() async {
+        let host = "192.168.1.40"
+        let services = FakeServices()
+        services.bundled[.androidTV] = BundledTVApp(url: URL(fileURLWithPath: "/tmp/a_0.9.149.apk"), version: "0.9.149")
+        services.androidVersionKept = "0.9.140"
+        services.androidHosts = [host]
+        let store = MemoryStore()
+        let model = model(services, store: store)
+        model.tv = LGTV(name: "Android TV", host: host, brand: .androidTV)
+        model.tvAppReported("0.9.140", from: host)
+        XCTAssertNil(model.tvAppOutdated)
+        await model.refreshTVApp()
+        XCTAssertEqual(model.tvApp, .upToDate("0.9.140"))
+        XCTAssertEqual(store.load(Bool.self, for: StoreKey.tvAppFromPlay), true)
+        model.tvAppReported("0.9.140", from: host)
+        XCTAssertNil(model.tvAppOutdated)
+        model.tvAppReported("0.9.144", from: host)
+        XCTAssertEqual(model.tvAppOutdated, TVAppOutdated(installed: "0.9.144", bundled: "0.9.149"))
+    }
+
+    /// Kullanıcı mağaza kopyasının üstüne kurmak isterse: hata metni ve günlük isteme satırı değil, "bir şey yapmanız gerekmez".
+    func testStoreCopyMessageSaysNothingIsNeeded() {
+        let text = TVAppCard.message(for: .playCopy, brand: .androidTV, reason: "TV'deki CouchSubs TV 0.9.140 Google Play'den")
+        XCTAssertEqual(text, TVAppCard.message(for: .playCopy, brand: .androidTV))
+        XCTAssertEqual(TVHelper.error(code: "PlayCopy"), .playCopy)
     }
 
     // #352, #389: TV'den kaldırılan uygulama; TV sihirbazda yeniden seçilince adres boşalıyor, kayıtlı sürüm kalıyordu.

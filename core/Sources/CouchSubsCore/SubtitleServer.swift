@@ -270,6 +270,10 @@ public final class SubtitleServer: @unchecked Sendable {
     /// 403 alan Origin değerleri günlüğe bir kez yazılır (GitHub #1132).
     private let rejectedOrigins = SubtitleAccess.RejectedOrigins()
     private let tvEvents = SubtitleAccess.TvEventLog()
+    /// Samsung TV uygulamayı açılır açılmaz arka plana atıyor mu (Anynet+, CS-NP2RR2; TV'nin olay satırlarından).
+    public let sourceSwitch = SamsungSourceSwitch()
+    /// `sourceSwitch` döngüyü tanıdı (bir kez; sunucunun kuyruğunda). Uygulama ana ekranda uyarır ve günlüğe yazar.
+    public var onSourceSwitchLoop: (@Sendable () -> Void)?
     public var onPairingRequest: (@Sendable (SubtitlePairing.Ticket) -> Void)?
     private var legacySeen = false
     public var onLegacyClient: (@Sendable () -> Void)?
@@ -336,6 +340,14 @@ public final class SubtitleServer: @unchecked Sendable {
         set { queue.sync { latestVersion = newValue } }
     }
     private var latestVersion: String?
+
+    /// Kayıtlı Android TV'nin (adresi) uygulaması için bu cihazda bilinenler: mağazadan kurulmuş kopyaya `latest` bildirilmez,
+    /// yoksa TV'nin paneli mağazada olmayan sürüm için "TV uygulaması eski" der (#1809). nil: bilinmiyor. Windows ve Android ile aynı.
+    public var knownTVApp: (host: String, known: TVAppSource.Known)? {
+        get { queue.sync { knownApp } }
+        set { queue.sync { knownApp = newValue } }
+    }
+    private var knownApp: (host: String, known: TVAppSource.Known)?
 
     /// Bağlantı canlı tutma çerçevesi: yorum satırını EventSource görmez; adlı "ping" olayını TV görür ve
     /// bir süre gelmezse yarı açık kalmış bağlantıyı kapatıp yeniden bağlanır (Windows ile aynı).
@@ -450,6 +462,7 @@ public final class SubtitleServer: @unchecked Sendable {
     public var consolePort: Int? { queue.sync { reportedPort } }
 
     private var reportedVersion: String?
+    private var reportedFromPlay = false
 
     /// Sürüm bildirmeyen (0.9.69'den eski) TV bağlantıları. Bunlara `clear` geciktirilerek gider (bkz. `legacyClearHold`).
     private var legacyClients: Set<ObjectIdentifier> = []
@@ -472,9 +485,25 @@ public final class SubtitleServer: @unchecked Sendable {
     /// hiç "TV uygulamasını güncelle" çıkmıyordu (GitHub #884, #891). Windows ve Android ile aynı.
     public var tvAppVersion: String? { queue.sync { reportedVersion } }
 
+    /// Son bağlanan TV uygulaması Google Play'den kurulmuş (`/events?store=play`; TV 0.9.149+, Android TV): güncellemesi TV'deki
+    /// Play Store'dan yapılır. Windows ve Android ile aynı.
+    public var tvAppFromPlay: Bool { queue.sync { reportedFromPlay } }
+
+    /// `store` parametresi Google Play mi.
+    public static func isPlayStore(_ value: String?) -> Bool {
+        value?.trimmingCharacters(in: .whitespaces).lowercased() == "play"
+    }
+
     /// TV uygulaması altyazı akışına her bağlandığında bildirdiği sürümle (boş: eski TV uygulaması) ve bağlanan TV'nin
     /// adresiyle (bilinmiyorsa boş; bkz. `SubtitleAccess.tvHost`) ana iş parçacığında çağrılır.
     public var onTVAppVersion: (@Sendable (_ version: String, _ host: String) -> Void)?
+
+    /// Kullanıcı girişi TV'de kumandayla seçti (TV 0.9.150+, `/events?hdmi=2&hdmiBy=tv`): giriş ve TV'nin adresi
+    /// (bilinmiyorsa boş), ana iş parçacığında. Uygulama kendi "TV girişi" ayarına yazar. Windows ve Android ile aynı.
+    public var onTVInputChosen: (@Sendable (_ port: Int, _ host: String) -> Void)?
+
+    /// Akışın bildirdiği giriş TV'de elle seçildiyse numarası; TV'nin kendiliğinden açtığı giriş ve eski TV uygulaması nil.
+    static func chosenInput(hdmi: String?, by: String?) -> Int? { by == "tv" ? hdmiPort(hdmi) : nil }
 
     /// `v` parametresi: yalnız rakam ve nokta, en çok 20 karakter; yoksa ya da bozuksa boş (eski TV sayılır).
     static func tvAppVersion(_ value: String?) -> String {
@@ -886,11 +915,14 @@ public final class SubtitleServer: @unchecked Sendable {
     /// TV blokları başvuru yerinde (çapanın kurulduğu okumadaki telefonun yerinde) gösterir.
     public func sendRegion(id: String, text: String, box: TextBox?, lineHeight: Double?, icons: [IconPlacement]?,
                            blocks: [ScreenTranslation.Item]?, anchor: AnchorPose?) {
+        regionOrder.lock()
+        defer { regionOrder.unlock() }
         var (text, blocks) = Self.guarded(text: text, box: box, blocks: blocks)
         if id != "game-phone", let shown = blocks { blocks = steadied(shown) }
         if id != "game-phone" {
-            let sent = (text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: blocks)
             let visible: [ScreenTranslation.Item]? = screenStyleGuard.withLock {
+                regionSerial += 1
+                let sent = RegionSent(serial: regionSerial, text: text, box: box, lineHeight: lineHeight, icons: icons, blocks: blocks)
                 regionShown[id] = text.isEmpty || (blocks ?? []).isEmpty ? nil : sent
                 regionVisible[id] = regionShown[id] == nil ? nil : blocks?.map { !presence.hidden($0) }
                 return blocks?.filter { !presence.hidden($0) }
@@ -915,6 +947,7 @@ public final class SubtitleServer: @unchecked Sendable {
         if let blocks, !blocks.isEmpty, !text.isEmpty { json["blocks"] = blocks.map { Self.json($0, phone: id == "game-phone") } }
         if let box { json["box"] = Self.json(box) }
         if let lineHeight { json["line"] = Self.unitNumber(lineHeight) }
+        if text.isEmpty { regionLive.remove(id) } else { regionLive.insert(id) }
         broadcast(event: "region", json: json)
         if id == "game-phone" { onEvent?(.gamePhone(text.isEmpty ? [] : blocks ?? [])) }
         else if let blocks, !blocks.isEmpty, !text.isEmpty, blocks.contains(where: { $0.look != nil }) {
@@ -930,14 +963,45 @@ public final class SubtitleServer: @unchecked Sendable {
     private var presence = ScreenPresence()
     /// `ScreenPresence`'ın kaldırma ve geri getirme kararları altyazı günlüğüne (`DropLog`; sınırlı, tekrarsız).
     var presenceDrops = DropLog()
+    /// Kaldırılmış alanın geri çizilmeyen eski çevirisi (`regionOrder`, #1385); `presenceDrops`'un dakikalık sınırına takılmaz.
+    private let staleDrops = DropLog()
     private var screenShown: (items: [ScreenTranslation.Item], until: Int)?
     /// Her `sendScreen` ve `clearScreen` bir üst numara verir. `observe` değişikliği kilidin dışında gönderir; arada çeviri
     /// kaldırıldıysa eski öğeler yeniden gönderilmez (kaldırılan çeviri TV'de geri çiziliyordu, #1182).
     private var screenEpoch = 0
     private var screenVisible: [Bool] = []
-    private var regionShown: [String: (text: String, box: TextBox?, lineHeight: Double?, icons: [IconPlacement]?,
-                                       blocks: [ScreenTranslation.Item]?)] = [:]
+    /// Gönderilmiş ek alan çevirisi; `serial` her gönderimde artar (`observe` kararının hâlâ geçerli olduğu bundan anlaşılır).
+    private struct RegionSent {
+        let serial: Int
+        let text: String
+        let box: TextBox?
+        let lineHeight: Double?
+        let icons: [IconPlacement]?
+        let blocks: [ScreenTranslation.Item]?
+    }
+    private var regionSerial = 0
+    private var regionShown: [String: RegionSent] = [:]
     private var regionVisible: [String: [Bool]] = [:]
+    /// Ek alan gönderimlerinin sırası: bir alanın durumu (`regionShown`), TV'ye giden olayı (`liveRegions`) ve `onEvent` tek
+    /// parça ilerler. `observe` kararını verip olayı kilidin dışında gönderiyordu; ekran yazısı izleyicisi arada alanı
+    /// kaldırınca eski çeviri kaldırma olayından SONRA gidiyor, kutu `liveRegions`'da kalıp 5 sn'de bir `keep` ile
+    /// yenileniyor, yazı ekrandan kalktığı hâlde dakikalarca TV'de duruyordu (#1385, Android). Windows ve Android aynı.
+    private let regionOrder = NSRecursiveLock()
+    /// TV'de kutusu duran ek alanlar (`regionOrder` ile; `liveRegions` sunucunun kuyruğunda tutulur).
+    private var regionLive: Set<String> = []
+    /// Tutulan ek alanların kimlikleri (testler).
+    var liveRegionIds: Set<String> { queue.sync { Set(liveRegions.keys) } }
+
+    /// Emniyet: ekran yazısı izleyicisinin artık bilmediği kutu TV'de kalmaz (#1385). `ids`: izleyicinin gösterdiğini bildiği
+    /// alanlar; telefon kartı dışında listede olmayan alan kaldırılır, kimliği döner (günlük için).
+    public func retainRegions(_ ids: Set<String>) -> [String] {
+        regionOrder.lock()
+        defer { regionOrder.unlock() }
+        let held = regionLive.union(screenStyleGuard.withLock { regionShown.keys })
+        let orphans = held.filter { $0 != "game-phone" && !ids.contains($0) }.sorted()
+        for id in orphans { sendRegion(id: id, text: "", box: nil) }
+        return orphans
+    }
 
     static func uptimeMs() -> Int { Int(ProcessInfo.processInfo.systemUptime * 1000) }
 
@@ -988,7 +1052,7 @@ public final class SubtitleServer: @unchecked Sendable {
             screenShown = nil
         }
         screenVisible = screen.isEmpty || screenGone ? [] : screenFlags
-        var regionChanges: [(String, String, TextBox?, Double?, [IconPlacement]?, [ScreenTranslation.Item])] = []
+        var regionChanges: [(id: String, sent: RegionSent, flags: [Bool])] = []
         var offset = screen.count
         var flagsById: [String: [Bool]] = [:]
         for (id, sent) in regions {
@@ -1000,10 +1064,7 @@ public final class SubtitleServer: @unchecked Sendable {
             for (index, block) in blocks.enumerated() where index < before.count && before[index] != flags[index] {
                 flips.append((block.source, flags[index], reasons[offset - blocks.count + index] ?? ""))
             }
-            if flags != before {
-                let kept = zip(blocks, flags).filter(\.1).map(\.0)
-                regionChanges.append((id, kept.isEmpty ? "" : sent.text, sent.box, sent.lineHeight, sent.icons, kept))
-            }
+            if flags != before { regionChanges.append((id, sent, flags)) }
         }
         regionVisible = flagsById
         let until = screenShown?.until ?? now
@@ -1020,9 +1081,19 @@ public final class SubtitleServer: @unchecked Sendable {
         } else if let screenChange, screenStyleGuard.withLock({ screenEpoch == epoch }) {
             emitScreen(screenChange, durationMs: max(1, until - now))
         }
-        for change in regionChanges {
-            emitRegion(id: change.0, text: change.1, box: change.2, lineHeight: change.3, icons: change.4,
-                       blocks: change.5.isEmpty ? nil : change.5)
+        for (id, sent, flags) in regionChanges {
+            regionOrder.lock()
+            // Alan arada kaldırıldıysa ya da yeni çeviriyle gönderildiyse eski çeviri onun üstüne yazılmaz (`regionOrder`).
+            let current: Bool? = screenStyleGuard.withLock {
+                regionShown[id].map { $0.serial == sent.serial && regionVisible[id] == flags }
+            }
+            if current == true {
+                let kept = zip(sent.blocks ?? [], flags).filter(\.1).map(\.0)
+                emitRegion(id: id, text: kept.isEmpty ? "" : sent.text, box: sent.box, lineHeight: sent.lineHeight, icons: sent.icons,
+                           blocks: kept.isEmpty ? nil : kept)
+            }
+            regionOrder.unlock()
+            if current == nil { staleDrops.note("ScreenPresence", "alan arada kaldırıldı, eski çevirisi geri çizilmedi", id) }
         }
     }
 
@@ -1116,10 +1187,13 @@ public final class SubtitleServer: @unchecked Sendable {
     }
 
     public func clearRegions() {
+        regionOrder.lock()
+        defer { regionOrder.unlock() }
         screenStyleGuard.withLock {
             regionShown = [:]
             regionVisible = [:]
         }
+        regionLive = []
         broadcast(event: "region-clear", json: [:])
         onEvent?(.regionClear)
     }
@@ -1175,21 +1249,30 @@ public final class SubtitleServer: @unchecked Sendable {
             return
         }
         connection.start(queue: queue)
-        readRequest(connection, buffer: Data())
+        // İsteğini tamamlamayan bağlantı (yarım başlık, sessiz soket) açık kalmaz. Yalnız başlık okunurken geçerlidir; /events
+        // akışını etkilemez (Windows ve Android ile aynı süre).
+        let deadline = DispatchWorkItem { connection.cancel() }
+        queue.asyncAfter(deadline: .now() + requestTimeout, execute: deadline)
+        readRequest(connection, buffer: Data(), deadline: deadline)
     }
 
-    private func readRequest(_ connection: NWConnection, buffer: Data) {
+    /// İstek başlığının tamamlanması için tanınan süre (sn).
+    var requestTimeout: TimeInterval = 10
+
+    private func readRequest(_ connection: NWConnection, buffer: Data, deadline: DispatchWorkItem) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             var buffer = buffer
             if let data { buffer.append(data) }
             if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                deadline.cancel()
                 let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
                 self.route(connection, requestLine: head)
             } else if isComplete || error != nil || buffer.count > 65536 {
+                deadline.cancel()
                 connection.cancel()
             } else {
-                self.readRequest(connection, buffer: buffer)
+                self.readRequest(connection, buffer: buffer, deadline: deadline)
             }
         }
     }
@@ -1247,18 +1330,27 @@ public final class SubtitleServer: @unchecked Sendable {
             }
             if !obs, let port = Self.hdmiPort(request.parameter("hdmi")) { reportedPort = port }
             var unreported = false
+            var latest = ""
             if !obs {
                 let version = Self.tvAppVersion(request.parameter("v"))
                 reportedVersion = version
+                reportedFromPlay = Self.isPlayStore(request.parameter("store"))
                 unreported = version.isEmpty
                 var peer = ""
                 if case let .hostPort(host, _) = connection.endpoint { peer = SubtitleAccess.tvHost(fromPeer: "\(host)") }
                 // TV uygulamasının sistemi (Tizen/webOS/Android TV): yanlış markayla kaydedilmiş TV'nin onarımı için (#1862).
                 TVAppPlatform.Registry.shared.record(host: peer, userAgent: request.userAgent)
+                latest = TVAppSource.latest(for: TVAppPlatform.of(userAgent: request.userAgent), version: version, reportsPlay: reportedFromPlay,
+                                            bundled: Self.tvAppVersion(latestVersion),
+                                            known: knownApp.flatMap { Self.isFromSavedTV(reporter: peer, saved: $0.host) ? $0.known : nil })
                 if let handler = onTVAppVersion { DispatchQueue.main.async { handler(version, peer) } }
+                if let handler = onTVInputChosen,
+                   let port = Self.chosenInput(hdmi: request.parameter("hdmi"), by: request.parameter("hdmiBy")) {
+                    DispatchQueue.main.async { handler(port, peer) }
+                }
             }
             openStream(connection, viewer: obs, legacy: unreported, cors: cors,
-                       viewerKind: ViewerLinkLog.kind(request.parameter("viewer")))
+                       viewerKind: ViewerLinkLog.kind(request.parameter("viewer")), latest: latest)
         } else if method == "GET" && path == "/ack" {
             // TV'nin alındısı (bkz. ackTimeout). Bilinmeyen kimlik: sunucuda bu bağlantı yok, TV yeniden bağlanmalı.
             if let id = linkIds[request.parameter("c") ?? ""], clients[id] != nil {
@@ -1272,6 +1364,10 @@ public final class SubtitleServer: @unchecked Sendable {
             // TV uygulamasının olay satırı (TV 0.9.116; bkz. SubtitleAccess.TvEventLog): HDMI'nin yeniden kurulması,
             // sayfanın yenilenmesi, uygulamanın yeniden açılması nedeniyle günlüğe.
             if let line = tvEvents.line(message: request.parameter("m"), age: request.parameter("a"), now: Date()) { SubtitleLog.write(line) }
+            if sourceSwitch.note(event: SubtitleAccess.TvEventLog.clean(request.parameter("m")), age: request.parameter("a"),
+                                 now: Date().timeIntervalSince1970) {
+                onSourceSwitchLoop?()
+            }
             // LG'nin ekran satırı adresiyle saklanır: kurulum 1280x720 paket kararını ondan da verebilir (#1098).
             if case let .hostPort(peer, _) = connection.endpoint {
                 LgHdPackage.remember(host: SubtitleAccess.tvHost(fromPeer: "\(peer)"),
@@ -1309,7 +1405,7 @@ public final class SubtitleServer: @unchecked Sendable {
     }
 
     private func openStream(_ connection: NWConnection, viewer: Bool = false, legacy: Bool = false, cors: String = "",
-                            viewerKind: String = "viewer") {
+                            viewerKind: String = "viewer", latest: String = "") {
         var head = "HTTP/1.1 200 OK\r\n"
         head += "Content-Type: text/event-stream; charset=utf-8\r\n"
         head += "Cache-Control: no-cache\r\n"
@@ -1327,7 +1423,7 @@ public final class SubtitleServer: @unchecked Sendable {
             let link = Self.makeLinkId()
             linkIds[link] = id
             var json: [String: Any] = ["id": link]
-            if let latest = latestVersion, !Self.tvAppVersion(latest).isEmpty { json["latest"] = latest }
+            if !latest.isEmpty { json["latest"] = latest }
             head += Self.frame(event: "link", json: json)
         }
         head += regionReplay(tv: viewer || tvEnabled)
