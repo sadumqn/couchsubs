@@ -1160,7 +1160,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private void OpenResult(TvOpenProblem? problem, TvBrand brand)
     {
         OpenProblem = isRunning && tvClients == 0
-            ? TvOpenText.Shown(problem, brand, !string.IsNullOrEmpty(store.Load<string>(StoreKeys.TvKey))) : null;
+            // sdb ile açılan Samsung'da uzaktan kumanda izni gerekmez.
+            ? TvOpenText.Shown(problem, brand, !string.IsNullOrEmpty(store.Load<string>(StoreKeys.TvKey))
+                                               || (brand == TvBrand.Samsung && SamsungAppKnowledge.OpensWithSdb(tv?.Host))) : null;
         if (OpenProblem is not null && brand == TvBrand.Samsung) _ = CheckHostPcDriftAsync();
         if (OpenProblem is not null && brand == TvBrand.Lg) _ = CheckLgDevModeAsync();
     }
@@ -1222,7 +1224,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         ForgetSourceSwitch();
         if (!isRunning) return;
         if (keeper is null) StartKeeper();
-        else keeper.Reconnect();
+        else keeper.OpenNow();
     }
 
     private bool TestTvNotConnected { get => testTvNotConnected; set => Set(ref testTvNotConnected, value, [nameof(ShowTestTvHint)]); }
@@ -1359,9 +1361,14 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     /// </summary>
     public bool TranslatorNeedsWarning =>
         translatorGap.NeedsWarning(TranslatorStatus, settings.UsesPackOnlySubtitles(), PacksActive && installedPacks.Count > 0);
-    /// <summary>Ücretsiz çeviri bu bilgisayarda çalışabilir durumda mı (model kurulu, motor açılabildi). Çevrimiçi motor açıkken
-    /// <see cref="TranslatorStatus"/> ücretsiz motoru söylemez; "bu arada ücretsiz çeviri kullanılıyor" metni buna bakar.</summary>
-    public bool FreeTranslationWorks => ModelInstalled && !services.Translation.EngineFailed;
+    /// <summary>
+    /// Çevrimiçi motor çevirmezken ne olduğu (metnin anahtarı): ücretsiz çeviri çeviriyor, modeli henüz indirilmemiş ya da motoru bu
+    /// bilgisayarda açılamıyor. Çevrimiçi motor açıkken <see cref="TranslatorStatus"/> ücretsiz motoru söylemez. Mac ve iPhone:
+    /// OnlineIssueText.notice (#1322, #1977).
+    /// </summary>
+    public string OnlineMeanwhile => !ModelInstalled ? "The free translation isn't downloaded yet."
+        : services.Translation.EngineFailed ? "The free translation doesn't work on this system, so meanwhile only game packs translate."
+        : "Meanwhile the free translation is used.";
     private bool gpuFallbackWarning;
     /// <summary>CUDA kullanılamadığı için ücretsiz çeviri CPU'da çalışıyor.</summary>
     public bool GpuFallbackWarning { get => gpuFallbackWarning; private set => Set(ref gpuFallbackWarning, value); }
@@ -2125,6 +2132,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             version = string.IsNullOrWhiteSpace(version) ? bundled.Version : version;
             store.Save(StoreKeys.TvAppVersion, version);
             SamsungAppKnowledge.Mark(target.Host);
+            // sdb ile kuruldu ya da sürümü okundu: bu TV geliştirici bağlantısıyla açılabiliyor (SamsungRemoteRule).
+            SamsungAppKnowledge.MarkSdb(target.Host);
             TvApp = new TvAppState(TvAppKind.UpToDate, version);
             if (installed) await OpenTvAppAfterInstallAsync(target);
         }
@@ -2536,6 +2545,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             // Bilgi bu denetleyicinin kaydına doğrudan yazılır: SamsungAppKnowledge.Changed ortak bir kanca, aynı anda başka bir
             // denetleyici kurulursa (testlerde paralel) başka kayda gidebiliyordu.
             if (SamsungAppKnowledge.IsKnown(moved.Host)) store.Save(StoreKeys.TvAppSeen, moved.Host);
+            if (SamsungAppKnowledge.OpensWithSdb(moved.Host)) store.Save(StoreKeys.TvSamsungSdb, moved.Host);
         }
         tv = moved;
         store.Save(StoreKeys.Tv, moved);
@@ -2647,6 +2657,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         store.Remove(StoreKeys.TvDevKey);
         store.Remove(StoreKeys.TvAppVersion);
         store.Remove(StoreKeys.TvAppSeen);
+        store.Remove(StoreKeys.TvSamsungSdb);
+        SamsungAppKnowledge.ForgetSdb(target.Host);
         tvAppMissing = false;
         lastLgSkipReason = null;
         TvNotResponding = false;
@@ -2986,7 +2998,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     {
         IKeeper? temporary = null;
         ForgetSourceSwitch();
-        if (keeper is not null) keeper.Reconnect();
+        if (keeper is not null) keeper.OpenNow();
         else
         {
             var running = server;
@@ -3399,8 +3411,9 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         xboxGeneration++;
         services.Xbox?.Clear();
         foreach (var key in new[] { StoreKeys.AccountId, StoreKeys.Console, StoreKeys.ConsoleKind, StoreKeys.ConsoleKindLocked, StoreKeys.XboxToken, StoreKeys.XboxConsole,
-                     StoreKeys.Tv, StoreKeys.TvKey, StoreKeys.TvDevKey, StoreKeys.TvAppVersion, StoreKeys.TvAppFromPlay, StoreKeys.TvAppSeen, StoreKeys.SetupComplete, StoreKeys.LoginPasscode }) store.Remove(key);
+                     StoreKeys.Tv, StoreKeys.TvKey, StoreKeys.TvDevKey, StoreKeys.TvAppVersion, StoreKeys.TvAppFromPlay, StoreKeys.TvAppSeen, StoreKeys.TvSamsungSdb, StoreKeys.SetupComplete, StoreKeys.LoginPasscode }) store.Remove(key);
         SamsungAppKnowledge.Forget(tv?.Host);
+        SamsungAppKnowledge.ForgetSdb(tv?.Host);
         accountId = null;
         console = null;
         consoleKind = GameConsoleKind.PlayStation;
@@ -3477,8 +3490,11 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                 + $"yalnızca oyun paketi: {(!demoMode && settings.UsesPackOnlySubtitles() ? "açık" : "kapalı")}, "
                 + $"görüntü: {(demoMode ? "deneme modu" : readsCapture ? IsXbox ? "seçilen pencere (Xbox, bağlanılmaz)" : "seçilen pencere" : IsXbox ? "Xbox" : readsWindow ? "Remote Play penceresi" : "PS5")}"
                 + $", {SessionSummary.Output(settings)}, {ocrSummary}, {SessionSummary.ScreenText(settings)}, {SessionSummary.ScreenTextKinds(settings)}, {SessionSummary.Packs(settings)}");
+            if (OwnAreas.Summary(settings.WatchedAreas()) is { } ownAreas) SubtitleLog.Write(ownAreas);
             // Dinlenen port her oturumda günlüğe (#1709: 8787 başka uygulamadaydı, günlükte görünmüyordu).
             SubtitleLog.Write(serverStarted ? PortLogLine() : "Altyazı sunucusu açılamadı; TV bağlanamaz");
+            // Wi-Fi bandı ve sinyali: kopan ağın nedeni günlükten okunabilsin (CS-FP6D4M; Mac/Android ile aynı).
+            _ = WriteWifiLineAsync();
 
             IStreamSession stream;
             if (demoMode)
@@ -3820,6 +3836,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     {
         if (!isRunning) return;
         services.WriteTvInstallLog(SenderAddressWatcher.Line(old, now));
+        _ = WriteWifiLineAsync();
         if (keeper is null) return;
         RestartKeeperForMovedTv();
         keeper?.Reconnect();
@@ -3873,6 +3890,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     {
         inUseRetry.Reset();
         deviceNetworkDrop.Reset();
+        if (tv is { } known) stream.AvoidHosts([known.Host]);
         stream.StateChanged += state => post(() =>
         {
             if (ReferenceEquals(session, stream)) SessionStateChanged(state);
@@ -5076,6 +5094,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
             var detector = screenText;
             regionWatcher.Rejected = detector is null ? null : detector.Reject;
             regionWatcher.Hud = detector is null ? null : detector.MarkHud;
+            // Haritanın yazısı ekranda durdukça dedektör yazıyı menüdeki gibi arar (CS-37EEVX).
+            regionWatcher.OnMap = detector is null ? null : shown => detector.NoteMap(shown, Environment.TickCount64);
             regionWatcher.OnPage = detector is null ? null : detector.OnPage;
             regionWatcher.PackLookup = PacksActive && !demoMode ? FindInEnabledPacks : null;
             regionWatcher.SkipsTurkish = settings.TargetLanguage == "tr";
@@ -5208,7 +5228,7 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                 watching.WritesBeside = settings.ScreenTextBeside;
                 watching.Picture = picture;
             }
-            regionWatcher?.Offer(frame, watchedAreas);
+            regionWatcher?.Offer(frame, watchedAreas, arrived);
             // Çözücü kareleri reddederken bulucu seyrekleşir (#1803): kare işi çözücüyle aynı işlemciyi yoruyor.
             if (screenText is { } paced)
             {
@@ -5227,13 +5247,15 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
                 // olarak bulunur, hazır alan o sırada okunmaz (RegionWatcher.YieldingPresets, #1391).
                 // Kenar bildirimi ve bildirim kartı (NoticeCard, #1443) kendi alanında okunur: başlığı ikinci kez ekran yazısı
                 // olmaz (Mac/iPhone ve Android aynı).
-                IReadOnlyList<CropRegion> excluded = [.. savedWatchedAreas.Select(item => item.Region),
+                // Kullanıcının kendi ek alanı ayrı verilir: içindeki yazı önerilmez, kenarını aşan yazı bütün önerilir (OwnAreas).
+                IReadOnlyList<CropRegion> owns = [.. savedWatchedAreas.Where(OwnAreas.IsOwn).Select(item => item.Region)];
+                IReadOnlyList<CropRegion> excluded = [.. savedWatchedAreas.Where(item => !OwnAreas.IsOwn(item)).Select(item => item.Region),
                                                       .. Volatile.Read(ref noticeAreas).Select(item => item.Region),
                                                       .. phoneArea is null or { Parked: true } ? [] : new[] { phoneArea.Region },
                                                       .. phoneSeen && phoneBounds is { } bounds ? new[] { ScreenTextDetector.PaddedPhone(bounds) } : [],
                                                       .. WindowPicture.Outside(picture)];
                 var subtitle = settings.Region;
-                _ = Task.Run(() => SampleScreenText(detector, frame, arrived, excluded, subtitle));
+                _ = Task.Run(() => SampleScreenText(detector, frame, arrived, excluded, subtitle, owns));
             }
         }
         finally { Monitor.Exit(regionGate); }
@@ -5241,12 +5263,13 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         if (requestWatcher) post(UpdateRegionWatcher);
     }
 
-    private void SampleScreenText(ScreenTextDetector detector, Frame frame, long arrived, IReadOnlyList<CropRegion> excluded, CropRegion subtitle)
+    private void SampleScreenText(ScreenTextDetector detector, Frame frame, long arrived, IReadOnlyList<CropRegion> excluded, CropRegion subtitle,
+                                  IReadOnlyList<CropRegion> owns)
     {
         var requestWatcher = false;
         try
         {
-            detector.Sample(frame, arrived, excluded, subtitle);
+            detector.Sample(frame, arrived, excluded, subtitle, owns);
             var next = detector.Areas;
             lock (regionGate)
             {
@@ -5728,6 +5751,12 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     private bool serverPortBusy;
     public string ServerPortBusyText => text[TvOpenText.ServerPortBusyReason];
 
+    /// <summary>Bu bilgisayarın Wi-Fi bandı ve sinyali günlüğe (kablolu ya da okunamazsa yazılmaz).</summary>
+    private static async Task WriteWifiLineAsync()
+    {
+        if (await WifiLink.ReadAsync().ConfigureAwait(false) is { } output && WifiLink.Parse(output) is { } line) SubtitleLog.Write(line);
+    }
+
     /// <summary>Her oturumda günlüğe yazılan port satırı (#1709).</summary>
     private string PortLogLine() =>
         SubtitleServer.PortLogLine(ServerPort, ServerPort != requestedServerPort ? requestedServerPort : null);
@@ -5746,6 +5775,12 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
         SamsungAppKnowledge.Missing = host => post(() => SamsungAppMissing(host));
         SamsungAppKnowledge.Log = SubtitleLog.Write;
         SamsungAppKnowledge.Mark(store.Load<string>(StoreKeys.TvAppSeen), notify: false);
+        SamsungAppKnowledge.SdbChanged = (host, works) =>
+        {
+            if (works) store.Save(StoreKeys.TvSamsungSdb, host);
+            else if (SamsungAppKnowledge.SameHost(store.Load<string>(StoreKeys.TvSamsungSdb), host)) store.Remove(StoreKeys.TvSamsungSdb);
+        };
+        SamsungAppKnowledge.MarkSdb(store.Load<string>(StoreKeys.TvSamsungSdb), notify: false);
         if (tv is { Brand: TvBrand.Samsung } known && InstalledAppVersion is not null) SamsungAppKnowledge.Mark(known.Host, notify: false);
     }
 
@@ -6122,6 +6157,8 @@ public sealed class AppController : INotifyPropertyChanged, IDisposable
     /// <summary>Bu derlemede dublaj var mı (ses motoru uygulamayla geliyor mu).</summary>
     public bool DubbingAvailable => services.Dubbing is not null || services.FastDubbing is not null;
     public bool FastDubbingAvailable => services.FastDubbing is not null;
+    /// <summary>Hızlı ses seçiliyken bilgisayarda hiç Türkçe sesi olmayan cinsiyet (seslendirme kartındaki not).</summary>
+    public VoiceGender? MissingDubbingGender => settings.Dubbing.Engine == DubbingEngine.Fast ? services.FastDubbing?.MissingGender : null;
     /// <summary>Ayarlarda seçili motor; hızlı ses yoksa doğal sese düşer.</summary>
     private IDubbingModel? ActiveDubbing =>
         settings.Dubbing.Engine == DubbingEngine.Fast && services.FastDubbing is { } fast ? fast : services.Dubbing;

@@ -125,6 +125,8 @@ public sealed partial class RegionWatcher
         public double PhoneScale;
         /// <summary>Boş okumanın art arda kaç turdur sürdüğü: <see cref="PhoneSteady.MissTurns"/> tur sürmeden ekran silinmez.</summary>
         public int PhoneEmpties;
+        /// <summary>Okunan (boş olmayan) son sayfada telefonun yerindeki sahne (<see cref="PhoneScene"/>): boş okumada yazı gerçekten gitti mi.</summary>
+        public double[]? PhoneReadScene;
         /// <summary>Telefonun okunduğu karenin eni / boyu (sohbet panelinin yeri için).</summary>
         public double PhoneAspect = 16.0 / 9;
         /// <summary>Telefonun son okunduğu kare: liste kartlarının avatarı, rozeti ve seçim çerçevesi bundan kesilir (<see cref="PhoneListLook"/>).</summary>
@@ -135,6 +137,8 @@ public sealed partial class RegionWatcher
         public PhoneGlow.Glow? PhoneGlow;
         public CancellationToken? PhonePrintLifetime;
         public Frame? LastReadCrop;
+        /// <summary>Alanın son okunduğu karenin zamanı (<see cref="Rejected"/>).</summary>
+        public long? ReadAt;
         public TextBox[] Lines = [];
         public long LastFullCheck;
         public string? LastRead;
@@ -178,6 +182,8 @@ public sealed partial class RegionWatcher
         public byte[]? ShownTrace;
         /// <summary>Bir önceki turun izi (<see cref="BigChangeShare"/> için; <see cref="Signature"/> yalnız okumada güncellenir).</summary>
         public byte[]? PassSignature;
+        /// <summary>Son okumada kendi ek alanın kenarını aşan yazının satırları (<see cref="OwnAreas.Split"/>, kareye oranla).</summary>
+        public IReadOnlyList<TextBox> Cut = [];
         public int NextPhoneBlock;
         public (string Prefix, double X, double Y)[] PhoneOrderAnchors = [];
         /// <summary>Son taze telefon okumasının balonları (yazı, telefona oranlı üst kenar): kaydırmayı tanımak için.</summary>
@@ -254,6 +260,8 @@ public sealed partial class RegionWatcher
     private readonly DropLog drops;
     /// <summary>"Yazı okunmadı" ret satırının seyreltmesi (<see cref="ReadTally"/>, #1774).</summary>
     private readonly ReadTally.Log readTallyLog = new();
+    /// <summary>Soldan kesik okunan alan satırının seyreltmesi (<see cref="AutoAreaTrace"/>).</summary>
+    private readonly ReadTally.Log cutLog = new();
     /// <summary>Bozuk okunduğu için çeviriye gönderilmeyen parçaların günlüğü, seyreltilmiş (<see cref="ReadPlausibility"/>; GitHub #1293).</summary>
     private readonly ReadPlausibility.Log implausibleLog;
     /// <summary>Telefonun sessiz yolları (<see cref="PhoneTrace"/>): ayrı sınır, öbür düşen satırları bastırmasın.</summary>
@@ -280,7 +288,7 @@ public sealed partial class RegionWatcher
     private long? lastPhonePass;
     private long? confirmAt;
     private readonly object captureGate = new();
-    private (Frame Frame, IReadOnlyList<WatchedArea> Areas)? latest;
+    private (Frame Frame, IReadOnlyList<WatchedArea> Areas, long? CapturedAt)? latest;
     private int busy;
     private int session;
     private int passes;
@@ -400,8 +408,14 @@ public sealed partial class RegionWatcher
     /// Bu tür ekran yazısı çevrilir mi (Ayarlar'daki türler, <see cref="ScreenTextKind"/>); verilmezse hepsi.
     /// </summary>
     public Func<ScreenTextKind, bool>? Allows { get; set; }
-    /// <summary>Otomatik alan okundu ama yazı yok ya da gürültü (<see cref="ScreenTextNoise"/>): alanın kimliği.</summary>
-    public Action<string>? Rejected { get; set; }
+    /// <summary>
+    /// Otomatik alan okundu ama yazı yok ya da gürültü (<see cref="ScreenTextNoise"/>): alanın kimliği ve okunan karenin zamanı
+    /// (<see cref="ScreenTextDetector.Reject"/>).
+    /// </summary>
+    public Action<string, long?>? Rejected { get; set; }
+    /// <summary>Harita ekranda mı (<see cref="MapWatch"/>): harita açıkken her tur sonunda true, kapandığı turda bir kez false.
+    /// Uygulama dedektöre iletir (<see cref="ScreenTextDetector.NoteMap"/>).</summary>
+    public Action<bool>? OnMap { get; set; }
     /// <summary>
     /// Menü durumundaki otomatik alanın yazısı tuş ipucu ya da görev/HUD yazısı (<see cref="ScreenTextKinds.IsHud"/>): alanın
     /// kimliği. Dedektör bu alanı menü bileşeni saymaz (<see cref="ScreenTextDetector.MarkHud"/>, #1240).
@@ -449,8 +463,11 @@ public sealed partial class RegionWatcher
     /// <summary>Tur aralığının çarpanı (<see cref="ReadPressure.Slowdown"/>); verilmezse 1.</summary>
     public Func<int>? Slowdown { get; set; }
 
-    /// <summary>Her karede çağrılır; tur zamanı geldiyse ve önceki tur bittiyse turu arka planda başlatır, hemen döner.</summary>
-    public void Offer(Frame frame, IReadOnlyList<WatchedArea> areas)
+    /// <summary>
+    /// Her karede çağrılır; tur zamanı geldiyse ve önceki tur bittiyse turu arka planda başlatır, hemen döner.
+    /// <paramref name="capturedAt"/>: karenin zamanı, dedektöre verilenle aynı (<see cref="ScreenTextDetector.Sample"/>).
+    /// </summary>
+    public void Offer(Frame frame, IReadOnlyList<WatchedArea> areas, long? capturedAt = null)
     {
         // Telefon paneli yeni açıldı: telefonun ekranına çizilmiş otomatik ekran yazısı kutuları beklemeden kalkar.
         var phoneOpen = areas.Any(area => area.PanelLifetime.HasValue && !area.Parked);
@@ -465,10 +482,11 @@ public sealed partial class RegionWatcher
         {
             if (IsBusy)
             {
-                latest = (frame, areas);
+                latest = (frame, areas, capturedAt);
                 return;
             }
-            if (areas.Count == 0 && !AnyShown() && !(locksScreen && screenLock.Holds)) return;
+            // Haritanın yazısını okuyan alan kalktıysa boş tur da atılır: harita kapanmış sayılır (MapWatch).
+            if (areas.Count == 0 && !AnyShown() && !(locksScreen && screenLock.Holds) && !MapRecentlyRead) return;
             // Tutulan (kapanmış) telefon paneli okunmaz (WatchedArea.Parked).
             var hasPhone = areas.Any(area => area.PanelLifetime.HasValue && !area.Parked);
             var hasRegular = !hasPhone || areas.Any(area => !area.PanelLifetime.HasValue);
@@ -498,7 +516,7 @@ public sealed partial class RegionWatcher
         }
         _ = Task.Run(async () =>
         {
-            try { await PassAsync(frame, areas, started, regularDue, confirmOnly, phoneDue).ConfigureAwait(false); }
+            try { await PassAsync(frame, areas, capturedAt, started, regularDue, confirmOnly, phoneDue).ConfigureAwait(false); }
             catch (Exception error) { Log?.Invoke($"ek alan turu hata verdi: {error.Message}"); }
             finally
             {
@@ -511,7 +529,7 @@ public sealed partial class RegionWatcher
         });
     }
 
-    private (Frame Frame, IReadOnlyList<WatchedArea> Areas)? Latest()
+    private (Frame Frame, IReadOnlyList<WatchedArea> Areas, long? CapturedAt)? Latest()
     {
         lock (captureGate) return latest;
     }
@@ -523,10 +541,10 @@ public sealed partial class RegionWatcher
     }
 
     /// <summary>Bir tur: kaldırılan alanların kutusu kalkar, her alan gerekirse okunur ve kararlı yazısı çevrilir. Testler doğrudan çağırır.</summary>
-    public Task PassAsync(Frame frame, IReadOnlyList<WatchedArea> areas) =>
-        PassAsync(frame, areas, Volatile.Read(ref session), regularDue: true, confirmOnly: false, phoneDue: true);
+    public Task PassAsync(Frame frame, IReadOnlyList<WatchedArea> areas, long? capturedAt = null) =>
+        PassAsync(frame, areas, capturedAt, Volatile.Read(ref session), regularDue: true, confirmOnly: false, phoneDue: true);
 
-    private async Task PassAsync(Frame frame, IReadOnlyList<WatchedArea> all, int started, bool regularDue, bool confirmOnly, bool phoneDue)
+    private async Task PassAsync(Frame frame, IReadOnlyList<WatchedArea> all, long? capturedAt, int started, bool regularDue, bool confirmOnly, bool phoneDue)
     {
         if (Volatile.Read(ref session) != started) return;
         // Tur dönüyor: TV'deki alanlar yenilenebilir (#1271). Tur takılırsa (donma) yenileme durur, TV alanları kendisi kaldırır.
@@ -534,7 +552,7 @@ public sealed partial class RegionWatcher
         var begun = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
-            await PassAreasAsync(frame, all, started, regularDue, confirmOnly, phoneDue).ConfigureAwait(false);
+            await PassAreasAsync(frame, all, capturedAt, started, regularDue, confirmOnly, phoneDue).ConfigureAwait(false);
         }
         finally
         {
@@ -658,10 +676,101 @@ public sealed partial class RegionWatcher
     /// <summary>Son turda öbürüne yol verdiği için okunmayan alanlar (<see cref="YieldingPresets"/>; günlüğe değişince yazılır).</summary>
     private HashSet<string> yieldLogged = [];
 
-    private async Task PassAreasAsync(Frame frame, IReadOnlyList<WatchedArea> all, int started, bool regularDue, bool confirmOnly, bool phoneDue)
+    /// <summary>Kendi ek alanların kenarını aşan, otomatik alanın bütün okuduğu yazılar (<see cref="OwnAreas"/>).</summary>
+    private readonly OwnAreaYield ownYield = new();
+    /// <summary>Bu turda okunan kendi ek alanların yeri.</summary>
+    private volatile IReadOnlyList<CropRegion> ownRegions = [];
+
+    /// <summary>
+    /// Bu alan kendi ek alanların kenarını aşan yazıyı bütün okuyabilir: onlardan birine taşan otomatik alan ve bilgi kutusu
+    /// (kenar bildirimi ve görev satırı kendi kurallarıyla).
+    /// </summary>
+    private bool ReadsAcrossOwn(WatchedArea area) =>
+        ((area.Auto && !ScreenNotices.IsNotice(area.Id) && area.Id != MissionLine.AreaId) || InfoBox.IsBox(area.Id))
+        && ownRegions.Any(own => area.Region.Left < own.Right && area.Region.Right > own.Left
+                                 && area.Region.Top < own.Bottom && area.Region.Bottom > own.Top);
+
+    /// <summary>Kendi ek alanlar kenarlarını aşan yazıyı okuyan alanlardan sonra okunur (<see cref="OwnAreas"/>); böyle yazı yoksa sıra değişmez.</summary>
+    private IReadOnlyList<WatchedArea> OwnAreasLast(IReadOnlyList<WatchedArea> areas)
+    {
+        var owns = areas.Where(OwnAreas.IsOwn).ToList();
+        ownRegions = [.. owns.Select(area => area.Region)];
+        ownYield.Expire(now());
+        ownYield.Keep([.. owns.Select(area => area.Id)]);
+        return ownYield.Any || areas.Any(ReadsAcrossOwn) ? [.. areas.Where(area => !OwnAreas.IsOwn(area)), .. owns] : areas;
+    }
+
+    /// <summary>
+    /// Kendi ek alan, kenarını aşan yazıyı bütün okuyan alana yol verir ya da yazı kalkınca yeniden okur (<see cref="OwnAreas"/>):
+    /// yazının kesik kutusu kalkar, alandaki başka yazının kutusu kalır. true: alan bu tur okunmaz (bütün yazı okundu ama
+    /// henüz çizilmedi; kesik kutu o zamana dek yerinde kalır). Mac/iPhone ve Android aynı.
+    /// </summary>
+    private bool YieldOwn(WatchedArea area, Dictionary<string, State> map, int started)
+    {
+        var taken = ownYield.In(area.Region, now());
+        State? state;
+        lock (map) state = map.GetValueOrDefault(area.Id);
+        if (ownYield.Switch(area.Id, taken.Key) is { } before)
+        {
+            if (before.Length == 0) Log?.Invoke(OwnAreas.YieldLine(area.Name));
+            if (taken.IsEmpty) Log?.Invoke(OwnAreas.BackLine(area.Name));
+            // Okuma baştan başlar: bekleyen kesik okuma çizilmesin, bırakılan yazı görüntü değişmese de yeniden okunsun.
+            if (state is not null) Reread(state);
+        }
+        if (taken.IsEmpty || state is not { HoldsBox: true }) return false;
+        IReadOnlyList<TextBox> boxes = state.RenderedBlocks is { } blocks ? [.. blocks.Select(block => block.Item.Box)]
+            : state.RenderedBox is { } single ? [single] : [];
+        if (!boxes.Any(box => OwnAreas.Covers(taken.Drawn, box))) return boxes.Any(box => OwnAreas.Covers(taken.Waiting, box));
+        var kept = (state.RenderedBlocks ?? []).Where(block => !OwnAreas.Covers(taken.Drawn, block.Item.Box)).ToList();
+        if (kept.Count == 0)
+        {
+            if (Volatile.Read(ref session) != started) return false;
+            lock (map) map.Remove(area.Id);
+            Emit(area.Id, "", null);
+            return false;
+        }
+        var text = string.Join("\n", kept.Select(block => block.Item.Translation));
+        SendTracked(area, state, started, text, state.RenderedBox, state.RenderedLineHeight, null, [.. kept.Select(block => block.Item)]);
+        state.Shown = state.ShownText = "";
+        state.ShownIcons = 0;
+        state.RenderedKey = null;
+        state.RenderedText = text;
+        state.RenderedIcons = null;
+        state.RenderedBox = null;
+        state.RenderedLineHeight = null;
+        state.RenderedLayout = null;
+        state.RenderedBlocks = kept;
+        Reread(state);
+        return false;
+
+        static void Reread(State state)
+        {
+            state.Signature = null;
+            state.LastReadCrop = null;
+            state.LastRead = null;
+            state.Candidate = null;
+        }
+    }
+
+    /// <summary>
+    /// Kenarı aşan yazıyı okuyan alanın (<see cref="ReadsAcrossOwn"/>) okuması: çizilecek bloklar kaydedilir. Kapalı türün,
+    /// gürültünün yazısı kaydedilmez; onu kendi alan eskisi gibi okur.
+    /// </summary>
+    private void NoteAcrossOwn(Candidate candidate, WatchedArea area, IReadOnlyList<TextBox> cut)
+    {
+        var readable = candidate.Key.Length > 0
+            && !(area.Auto && Allows is { } allows
+                 && Kind(area, candidate, MapShown(area), allows(ScreenTextKind.Menu)) is { } kind && !allows(kind))
+            && !(area.Auto && ScreenTextNoise.IsNoise(string.Join(' ', candidate.Paragraphs), area.Menu || IsUiLabel(candidate)));
+        IEnumerable<TextBox> blocks = candidate.Blocks is { } list ? list.Select(block => block.Box)
+            : candidate.Box is { } box ? [box] : [];
+        ownYield.Read(area.Id, readable ? [.. blocks.Where(block => cut.Any(line => OwnAreas.Covers([block], line)))] : [], now());
+    }
+
+    private async Task PassAreasAsync(Frame frame, IReadOnlyList<WatchedArea> all, long? capturedAt, int started, bool regularDue, bool confirmOnly, bool phoneDue)
     {
         // Ayarlar'da kapalı türün alanı (menü, hazır yardım/mesaj alanı, görev satırı) okunmaz; kutusu kalkar.
-        IReadOnlyList<WatchedArea> offered = Allows is { } allows ? [.. all.Where(area => ScreenTextKinds.Reads(area, allows))] : all;
+        IReadOnlyList<WatchedArea> offered = Allows is { } allows ? [.. all.Where(area => ScreenTextKinds.Reads(area, allows, MapRecentlyRead))] : all;
         var areas = YieldingPresets(offered, MapRecentlyRead);
         infoBox = all.FirstOrDefault(area => InfoBox.IsBox(area.Id))?.Region;
         var map = states;
@@ -701,14 +810,14 @@ public sealed partial class RegionWatcher
             foreach (var id in map.Keys.Where(id => !ids.Contains(id)).ToList()) map.Remove(id);
         }
         foreach (var id in removed) Emit(id, "", null);
-        KeepMapAreas(ids);
+        if (regularDue) KeepMapAreas(ids, all.Select(area => area.Id).ToHashSet());
         lock (consoleLines)
         {
             foreach (var id in consoleLines.Keys.Where(id => !ids.Contains(id)).ToList()) consoleLines.Remove(id);
             consoleHeld.RemoveWhere(id => !ids.Contains(id));
         }
         RefreshConsole();
-        foreach (var area in areas)
+        foreach (var area in OwnAreasLast(areas))
         {
             var current = Latest();
             if (area.PanelLifetime.HasValue)
@@ -722,12 +831,25 @@ public sealed partial class RegionWatcher
                     Timing.Add(StagePhone, System.Diagnostics.Stopwatch.GetElapsedTime(phoneBegun));
                 }
             }
+            else if ((regularDue || confirmOnly) && OwnAreas.IsOwn(area) && YieldOwn(area, map, started))
+            {
+                lock (rowPaints) mapWatch.Release(area.Id);
+            }
             else if ((regularDue || confirmOnly) && (current is null || current.Value.Areas.Contains(area)))
-                await VisitAsync(area, current?.Frame ?? frame, map, started, confirmOnly).ConfigureAwait(false);
+            {
+                await VisitAsync(area, current?.Frame ?? frame, current is { } newer ? newer.CapturedAt : capturedAt, map, started, confirmOnly).ConfigureAwait(false);
+                if (ReadsAcrossOwn(area))
+                {
+                    State? visited;
+                    lock (map) visited = map.GetValueOrDefault(area.Id);
+                    ownYield.Offered(area.Id, [.. (visited?.RenderedBlocks ?? []).Select(block => block.Item.Box)], now());
+                }
+            }
             server.RegionsAlive();
             if (Volatile.Read(ref session) != started) return;
         }
         if (!regularDue || Volatile.Read(ref session) != started) return;
+        SettleMap();
         if (!locksScreen)
         {
             RetainShown(started);
@@ -795,6 +917,7 @@ public sealed partial class RegionWatcher
         screenLock.Release("oyunun görüntü alanı değişti");
         screenLock.DropCache();
         lock (observedBlocks) observedBlocks.Clear();
+        ownYield.Clear();
         foreach (var id in cleared)
         {
             if (ScreenLock.Covers(id)) server.SendRegion(id, "", null);
@@ -947,7 +1070,7 @@ public sealed partial class RegionWatcher
     /// <summary>Çeviri motoru bu süreyi aşarsa tur biter (aday sonraki turda yeniden denenir): asılı istek turu kilitliyordu.</summary>
     public int TranslationTimeoutMs { get; set; } = 8000;
 
-    private async Task VisitAsync(WatchedArea area, Frame frame, Dictionary<string, State> map, int started, bool confirmOnly)
+    private async Task VisitAsync(WatchedArea area, Frame frame, long? capturedAt, Dictionary<string, State> map, int started, bool confirmOnly)
     {
         State state;
         lock (map)
@@ -1004,6 +1127,7 @@ public sealed partial class RegionWatcher
             state.LastReadCrop = null;
             state.Candidate = null;
             (state.Held, state.Holds) = (null, 0);
+            lock (rowPaints) mapWatch.Lose(area.Id);
             lock (consoleLines) consoleLines.Remove(area.Id);
             if (++state.PanelMisses < PanelMissTurns && state.Shown.Length > 0) return;
             // Kilit de bu alanın yazısını gitmiş sayar (#1391: hazır alan kilitte).
@@ -1045,7 +1169,12 @@ public sealed partial class RegionWatcher
                 }
             }
         }
-        if (!(candidate.Key.Length == 0 && candidate.Unsure.Count > 0)) NoteObserved(candidate, area);
+        state.ReadAt = capturedAt;
+        if (!(candidate.Key.Length == 0 && candidate.Unsure.Count > 0))
+        {
+            NoteObserved(candidate, area);
+            if (ReadsAcrossOwn(area)) NoteAcrossOwn(candidate, area, state.Cut);
+        }
         if (!candidate.Unsure.SequenceEqual(state.UnsureLogged))
         {
             state.UnsureLogged = candidate.Unsure;
@@ -1359,7 +1488,8 @@ public sealed partial class RegionWatcher
         catch
         {
             // OCR hatası boş alan değildir. Eski kutuyu koru; aynı kareyi sonraki normal turda yeniden oku.
-            // Başarısız kare, önceki adayın kararlılığını da doğrulayamaz.
+            // Başarısız kare, önceki adayın kararlılığını da doğrulayamaz. Haritanın yazısı da doğrulanmadı: yalnız süre işler.
+            lock (rowPaints) mapWatch.Release(area.Id);
             state.Signature = null;
             state.LastRead = null;
             state.Candidate = null;
@@ -1420,6 +1550,10 @@ public sealed partial class RegionWatcher
         // "Tuş ipuçlarını da çevir" kapalıyken (#1662) hazır alanın ve menü dışı otomatik alanın tuş çubuğu satırları
         // çevrilmez; görev kartı ve açıklaması kalır. Mac/iPhone ve Android aynı.
         var mapLines = reading.Lines.Select(line => line.Text).ToList();
+        // Otomatik alanın yazısı soldan kesik okunduysa alanın yeri günlüğe (AutoAreaTrace, CS-HHF85X). Mac/iPhone ve Android aynı.
+        if (area.Auto && area.Id != MissionLine.AreaId && area.Id != GameAreaPresets.PhoneId && !ScreenNotices.IsNotice(area.Id)
+            && AutoAreaTrace.CutLine(area.Region, reading.Lines) is { } cutLine && cutLog.Due(AutoAreaTrace.At(area.Region), "", now()))
+            Log?.Invoke(cutLine);
         // Harita açıkken hazır mesaj alanı tuş çubuğunu okumaz; o yalnız otomatik alandan çizilir (#1717, CS-YE6CTV).
         // Haritayı gösteren satırlar (mapLines) yine sayılır.
         if (ScreenTextKinds.DropsMapBar(area, mapLines))
@@ -1435,6 +1569,26 @@ public sealed partial class RegionWatcher
             var barred = reading;
             reading = ScreenTextKinds.WithoutButtonBar(reading);
             tally.Dropped("tuş çubuğu", barred.Lines, reading.Lines);
+        }
+        // Kendi ek alanın kenarını aşan yazı bütün okunur ve bir kez çizilir (OwnAreas): otomatik alan kendi alanın tamamen
+        // içindeki yazıyı, kendi alan da otomatik alanın bütün okuduğu yazıyı bırakır. Mac/iPhone ve Android aynı.
+        var across = ReadsAcrossOwn(area);
+        if (across || OwnAreas.IsOwn(area))
+        {
+            var place = new TextBox(area.Region.Left, area.Region.Top, area.Region.Right, area.Region.Bottom);
+            var shared = reading;
+            var boxes = shared.Lines.Select(line => line.Box?.PlacedIn(place)).ToList();
+            if (across)
+            {
+                // Bu alanın da kenarında kesilen yazı bütün değildir: iki yol da eskisi gibi okur.
+                var clipped = Enumerable.Range(0, shared.Lines.Count).Where(index => CutAtAreaEdge(shared.Lines[index], area.Region)).ToHashSet();
+                var (cut, inside) = OwnAreas.Split(boxes, ownRegions, clipped, ownYield.Holds(area.Id));
+                state.Cut = [.. cut.Select(index => boxes[index]!.Value)];
+                if (inside.Count > 0) reading = new Reading([.. shared.Lines.Where((_, index) => !inside.Contains(index))]);
+            }
+            else if (ownYield.In(area.Region, now()) is { IsEmpty: false } taken)
+                reading = new Reading([.. shared.Lines.Where((_, index) => !(boxes[index] is { } box && OwnAreas.Covers(taken.Boxes, box)))]);
+            tally.Dropped("kendi ek alan", shared.Lines, reading.Lines);
         }
         // Kullanıcının kendi ek alanı da (#1324: "Telefon (sağ alt)" alanındaki tuş ipuçları) hazır ve otomatik alan gibi
         // özgün stilinde, grup grup ve çizim kipiyle (yanına yazma, ikiz kutu) çizilir: önceden tek kutu tuş simgelerinin
@@ -2014,6 +2168,18 @@ public sealed partial class RegionWatcher
         return false;
     }
 
+    /// <summary><see cref="RejectedAt"/>: kesik okunan alanda bundan kısa süredir yerinde duran karo reddedilmez.</summary>
+    internal const long CutSettleMs = 1000;
+
+    /// <summary>
+    /// Reddin sayılacağı kare zamanı (<see cref="Rejected"/>). Haritada satırı alanın kenarında kesik okunan alan
+    /// (<see cref="CutAtAreaEdge"/>) <see cref="CutSettleMs"/> öncesinden sayılır: görev kartı belirirken karoları ayrı ayrı
+    /// duruluyor, yarım alanda okunan satırlar atılınca kartın o parçası reddediliyor, kalanı da hep kesik okunup kartın
+    /// açıklaması hiç çevrilmiyordu (CS-4RTRJH). Mac/iPhone ve Android aynı.
+    /// </summary>
+    internal static long? RejectedAt(ReadTally tally, bool map, long? readAt) =>
+        map && tally.Count("kenar") > 0 ? readAt - CutSettleMs : readAt;
+
     /// <summary><see cref="CutAtAreaEdge"/> payı (karo genişliği cinsinden).</summary>
     internal const double AreaEdgeTiles = 0.25;
 
@@ -2253,7 +2419,7 @@ public sealed partial class RegionWatcher
     {
         if (!area.Auto || consoleScreen || !HoldsParagraph(candidate.Blocks)) return [];
         lock (worldText) if (worldText.TryGetValue(candidate.Text, out var until) && until > now()) return [];
-        if (Allows is { } allows && Kind(area, candidate, MapShown(area)) is { } kind && !allows(kind)) return [];
+        if (Allows is { } allows && Kind(area, candidate, MapShown(area), allows(ScreenTextKind.Menu)) is { } kind && !allows(kind)) return [];
         var texts = BlockTexts(candidate);
         return [.. candidate.Blocks!.Select((block, c) => (Group: c, Item: block.Rows >= FlatRows && block.Count == 1 ? FreshRow(block, texts[c].Text) : null))
             .Where(row => row.Item is not null).Select(row => (row.Group, row.Item!))];
@@ -2434,20 +2600,29 @@ public sealed partial class RegionWatcher
     /// satırı, menü) ya da okunan yazıdan çıkar. Kullanıcının kendi alanı null (her zaman çevrilir).
     /// </summary>
     /// <remarks><paramref name="map"/>: harita açık (<see cref="MapShown"/>); kartın başlıksız okunan açıklaması görevdir
-    /// (<see cref="ScreenTextKinds.IsMapCardText"/>).</remarks>
-    internal static ScreenTextKind? Kind(WatchedArea area, Candidate candidate, bool map = false)
+    /// (<see cref="ScreenTextKinds.IsMapCardText"/>). <paramref name="menusOn"/>: Ayarlar'da menüler açık (menü alanındaki
+    /// harita tuş çubuğu ve sekmeler için, <see cref="ScreenTextKinds.MenuKind"/>).</remarks>
+    internal static ScreenTextKind? Kind(WatchedArea area, Candidate candidate, bool map = false, bool menusOn = false)
     {
         if (area.Auto && candidate.MissionCard) return ScreenTextKind.Mission;
-        if (ScreenTextKinds.Of(area) is { } kind) return kind;
+        if (ScreenTextKinds.Of(area) is { } kind)
+            return kind == ScreenTextKind.Menu ? ScreenTextKinds.MenuKind(candidate.Paragraphs, candidate.Box, map, menusOn) : kind;
         return area.Auto ? ScreenTextKinds.Of(candidate.Paragraphs, candidate.Box, map) : null;
     }
 
     private async Task CommitAsync(Candidate candidate, WatchedArea area, State state, int started)
     {
+        // Kısa görev ("Find Mia") görev kutusunda gürültü değildir (#1978).
+        var objective = area.Id == MissionLine.AreaId && MissionLine.IsNamed(string.Join(' ', candidate.Paragraphs));
         // Görev kutusu boş ya da gürültü okumayla kalkmaz (ClearIfUnsteady): görev satırı ekrandan kalkınca alan listeden
         // çıkar (MissionLine.HoldMs). Mac/iPhone ve Android aynı.
         if (area.Id == MissionLine.AreaId && state.Shown.Length > 0
-            && (candidate.Key.Length == 0 || ScreenTextNoise.IsNoise(string.Join(' ', candidate.Paragraphs), false)))
+            && (candidate.Key.Length == 0 || ScreenTextNoise.IsNoise(string.Join(' ', candidate.Paragraphs), objective)))
+            return;
+        // Görevin yarım ya da başka harflerle okunuşu kutuyu değiştirmez, yalnız fiili okunan görev gösterilmez (#1978).
+        if (area.Id == MissionLine.AreaId && candidate.Key.Length > 0 && state.Shown != candidate.Key
+            && !MissionLine.Updates(string.IsNullOrEmpty(state.RenderedText) ? "" : state.ShownText,
+                                    string.Join(' ', candidate.Paragraphs)))
             return;
         // Menü dışındaki otomatik alanın türü okunan yazıdan çıkar (yardım/eylem ya da diğer); kapalı tür gürültü gibi
         // çizilmez, dedektöre bildirilir.
@@ -2457,18 +2632,19 @@ public sealed partial class RegionWatcher
         // Harita açık mı (CS-8H8GWC): kartın başlıksız okunan açıklaması yardım değil görevdir.
         if (area.Auto && candidate.MissionCard) Interlocked.Exchange(ref cardSeenAt, now());
         var map = area.Auto && MapShown(area);
-        var unwanted = area.Auto && Allows is { } allows && Kind(area, candidate, map) is { } kind && !allows(kind);
+        var kind = area.Auto ? Kind(area, candidate, map, Allows?.Invoke(ScreenTextKind.Menu) ?? true) : null;
+        var unwanted = kind is { } found && Allows is { } allows && !allows(found);
         // Arayüz sözlüğündeki tek sözcüklük menü/ipucu etiketi ("Map", "Settings", "EXIT") ve tuş simgeli ipucu kısa olsa da
         // menü etiketi gibi çevrilir: kısa metin filtresi (en az 8 harf, iki sözcük) menü durumu kısa süre kaçınca onları
         // atıyordu (Sinan Bey, beta.93: "Map", "Settings", "EXIT" İngilizce kaldı).
-        var labelLike = area.Menu || IsUiLabel(candidate);
+        var labelLike = area.Menu || objective || IsUiLabel(candidate);
         // Reddin nedeni günlüğe (#1576 tanısı: Mortal Shell II menüleri ve eğitim kartları okunduğu hâlde hiçbir satır
         // yazılmadan çevrilmiyordu; hangi süzgecin attığı görünmüyordu). DropLog sınırlı yazar. Mac/iPhone ve Android aynı.
         var rejected = !area.Auto ? null
             : candidate.Key.Length == 0 ? "yazı okunmadı"
             : ScreenTextNoise.IsNoise(string.Join(' ', candidate.Paragraphs), labelLike) ? "gürültü ya da kısa yazı"
-            : !area.Menu && IsWorldText(candidate) ? "dünya yazısı (yeri ya da boyu değişti)"
-            : unwanted ? $"kapalı tür ({Kind(area, candidate, map)})"
+            : !area.Menu && area.Id != MissionLine.AreaId && IsWorldText(candidate) ? "dünya yazısı (yeri ya da boyu değişti)"
+            : unwanted ? $"kapalı tür ({kind})"
             : null;
         // Kutunun yeri de (CS-J2BUG2): görev hedefi mi, haritanın kartı mı, yer adı mı günlükten ayrılsın.
         var rejectedBox = rejected?.StartsWith("kapalı tür", StringComparison.Ordinal) == true && candidate.Box is { } rejectedAt
@@ -2501,7 +2677,10 @@ public sealed partial class RegionWatcher
             state.RenderedText = "";
             state.RenderedBox = null;
             state.RenderedLineHeight = null;
-            if (Volatile.Read(ref session) == started) Rejected?.Invoke(area.Id);
+            ownYield.Reject(area.Id, now());
+            // Çizilmeyen alan yeniden önerilmez; haritanın yazısını okuduysa bu haritanın kapandığını göstermez.
+            lock (rowPaints) mapWatch.Release(area.Id);
+            if (Volatile.Read(ref session) == started) Rejected?.Invoke(area.Id, RejectedAt(candidate.Tally, map, state.ReadAt));
             return;
         }
         // Eksik parçalı kart: süresi gelince (EngineRetryAt) motora yeniden sorulur; o zamana dek aday korunur, görüntü
@@ -2849,13 +3028,13 @@ public sealed partial class RegionWatcher
     internal const double RowPaintShift = 0.02;
 
     /// <summary>Haritanın yazısı okunduktan sonra kendi alanlar bu kadar süre harita sayılır (<see cref="MapText"/>; ms).</summary>
-    internal const long MapTextHoldMs = 3000;
+    internal const long MapTextHoldMs = MapWatch.HoldMs;
 
     /// <summary>Bir alanın haritanın yazısını son okuduğu an (<see cref="MapText"/>).</summary>
     private long? mapTextAt;
 
-    /// <summary>Son okuması haritanın yazısı olan alanlar (<see cref="MapText"/>); alan başka yazı okuyunca ya da kalkınca çıkar.</summary>
-    private readonly HashSet<string> mapAreas = [];
+    /// <summary>Haritanın yazısını okuyan alanlar (<see cref="MapText"/>, <see cref="MapRecentlyRead"/>); <c>rowPaints</c> kilidiyle.</summary>
+    private readonly MapWatch mapWatch = new();
 
     /// <summary>
     /// Haritanın yazısı okundu mu (#1385, #1664): okunan yazı haritanın yazısıysa (<see cref="UiCommands.IsMapScreen"/>), son
@@ -2864,24 +3043,26 @@ public sealed partial class RegionWatcher
     /// dedektör yanda koyu liste paneli arar; kendi alanlarda hiç yok, harita yalnız kart ve tuş çubuğuyla açıkken (#1664,
     /// beta.121 Windows: "RECENTER 2D VIEW ADD MARKER" okunuyor, düzen bulunmuyor) otomatik alanda da bulunmuyordu; kartlar
     /// haritanın üstünde 29×26'lık ikiz kutulara, tuş çubuğu satırı arkasındaki koyu denizin ikizine çiziliyordu.
-    /// Tuş çubuğu okunduktan sonra yazısı yerinde durup yeniden okunmasa da (alan değişmedi) harita sürer.
+    /// Tuş çubuğu okunduktan sonra yazısı yerinde durup yeniden okunmasa da (alan değişmedi) harita sürer; çubuğu yarım okuyan
+    /// alan (<see cref="UiCommands.MentionsMapBar"/>) haritayı bırakmaz.
     /// <paramref name="area"/> verilmezse yalnız süre tutulur. Mac/iPhone (mapText) ve Android (mapText) aynı.
     /// </summary>
     internal bool MapText(IEnumerable<string> paragraphs, string? area = null)
     {
+        IReadOnlyList<string> lines = [.. paragraphs];
         var time = now();
         var started = false;
         lock (rowPaints)
         {
-            if (UiCommands.IsMapScreen(paragraphs))
+            if (UiCommands.IsMapScreen(lines))
             {
                 mapTextAt = time;
-                started = area is not null && mapAreas.Count == 0 && mapAreas.Add(area);
+                started = mapWatch.Read(area, time);
             }
             else
             {
-                if (area is not null) mapAreas.Remove(area);
-                return mapAreas.Count > 0 || (mapTextAt is { } at && time - at <= MapTextHoldMs);
+                if (area is not null && !(mapWatch.Areas.Contains(area) && UiCommands.MentionsMapBar(lines))) mapWatch.Lose(area);
+                return mapWatch.Areas.Count > 0 || (mapTextAt is { } at && time - at <= MapTextHoldMs);
             }
         }
         if (started) Log?.Invoke($"ek alan {area}: haritanın yazısı okundu, harita sayılıyor (ikiz kutu yok)");
@@ -2889,20 +3070,31 @@ public sealed partial class RegionWatcher
     }
 
     /// <summary>
-    /// Son <see cref="MapTextHoldMs"/> içinde bir alan haritanın yazısını ("RECENTER", "SET DESTINATION", "ADD MARKER";
-    /// <see cref="UiCommands.IsMapScreen"/>) okudu: ekranda harita var. Altyazı hattı bu sırada satırları menüdeki gibi
+    /// Ekranda harita var (<see cref="MapWatch"/>): bir alan haritanın yazısını ("RECENTER", "SET DESTINATION", "ADD MARKER";
+    /// <see cref="UiCommands.IsMapScreen"/>) okudu ve yazı yerinde duruyor. Altyazı hattı bu sırada satırları menüdeki gibi
     /// bekletir (MenuPausedSender). Dedektör yan liste paneli olmayan haritayı menü saymıyordu (#1664); harita açıkken
     /// altyazı alanına düşen yer adları ("Tequesta Retreat", "Gambit Bay", "Little Cuba", kesik "horn Station Garag")
-    /// altyazı sanılıp çevriliyordu (GitHub #1735, Windows beta.123 günlüğü 7 Ara). Yalnız süreye bakılır: haritanın
-    /// yazısını okumuş hazır alan sonra boş okununca listede kalabildiği için (<see cref="MapText"/>) altyazıyı uzun süre
-    /// bekletmesin. Mac/iPhone (mapRecentlyRead) ve Android (mapRecentlyRead) aynı.
+    /// altyazı sanılıp çevriliyordu (GitHub #1735, Windows beta.123 günlüğü 7 Ara). Yazı gidince aynı turda biter; tur
+    /// dönmüyorsa son okumadan <see cref="MapTextHoldMs"/> sonra. Mac/iPhone (mapRecentlyRead) ve Android (mapRecentlyRead) aynı.
     /// </summary>
     public bool MapRecentlyRead
     {
         get
         {
-            lock (rowPaints) return mapTextAt is { } at && now() - at <= MapTextHoldMs;
+            var time = now();
+            lock (rowPaints) return mapWatch.Shown(time);
         }
+    }
+
+    /// <summary>Tur bitti: harita sürüyor mu, bu turda kapandı mı (<see cref="MapWatch.Settle"/>) uygulamaya bildirilir.</summary>
+    private void SettleMap()
+    {
+        var time = now();
+        bool? shown;
+        lock (rowPaints) shown = mapWatch.Settle(time);
+        if (shown is not { } open) return;
+        if (!open) Log?.Invoke(MapWatch.ClosedLine);
+        OnMap?.Invoke(open);
     }
 
     /// <summary>
@@ -2926,16 +3118,17 @@ public sealed partial class RegionWatcher
         var time = now();
         lock (rowPaints)
         {
-            if (mapAreas.Count > 0 || (mapTextAt is { } at && time - at <= MapTextHoldMs)) return true;
+            if (mapWatch.Areas.Count > 0 || (mapTextAt is { } at && time - at <= MapTextHoldMs)) return true;
         }
         var card = Interlocked.Read(ref cardSeenAt);
         return card != long.MinValue && time - card <= MapCardHoldMs;
     }
 
-    /// <summary>Artık okunmayan alanlar haritanın yazısını okuyan alanlardan çıkar (<see cref="MapText"/>).</summary>
-    internal void KeepMapAreas(IReadOnlySet<string> ids)
+    /// <summary>Artık okunmayan alanlar haritanın yazısını okuyan alanlardan çıkar (<see cref="MapText"/>);
+    /// <paramref name="offered"/>: yol verenler dahil önerilenler.</summary>
+    internal void KeepMapAreas(IReadOnlySet<string> ids, IReadOnlySet<string>? offered = null)
     {
-        lock (rowPaints) mapAreas.RemoveWhere(id => !ids.Contains(id));
+        lock (rowPaints) mapWatch.Keep(ids, offered ?? new HashSet<string>());
     }
 
     /// <summary>
@@ -3581,7 +3774,7 @@ public sealed partial class RegionWatcher
         {
             rowPaints.Clear();
             mapTextAt = null;
-            mapAreas.Clear();
+            mapWatch.Clear();
             Interlocked.Exchange(ref cardSeenAt, long.MinValue);
         }
         lock (observedBlocks)
@@ -3595,6 +3788,7 @@ public sealed partial class RegionWatcher
             consoleHeld.Clear();
             consoleScreen = false;
         }
+        ownYield.Reset();
         if (screenLock.Holds) anyShown = true;
         screenLock.Reset();
         if (anyShown) server.ClearRegions();

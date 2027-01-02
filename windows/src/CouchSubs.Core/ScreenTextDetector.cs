@@ -205,6 +205,7 @@ public sealed class ScreenTextDetector
     public Action<string>? OnLog { get; set; }
     private List<string> notes = [];
     private AutoAreaLog areaLog = new();
+    private long? rejectLoggedAt;
     private string? mapPanelSeen;
     /// <summary>Tanınmış harita düzeni; tek karelik ıskada düşmez (<see cref="MapHold"/>).</summary>
     private MapHold mapHold;
@@ -234,15 +235,17 @@ public sealed class ScreenTextDetector
     }
 
     /// <summary>
-    /// Kareyi örnekler ve alanları günceller. <paramref name="excluded"/>: kullanıcının etkin ek alanları ve hazır alanlar
-    /// (merkezi bunların içinde kalan karo aday olmaz). <paramref name="subtitle"/>: altyazı alanı; menü durumunda dışlanmaz
-    /// (menünün alttaki satırları ve tuş çubuğu da okunur). Alan listesi değiştiyse true.
+    /// Kareyi örnekler ve alanları günceller. <paramref name="excluded"/>: kenar bildirimi, telefon (merkezi bunların içinde
+    /// kalan karo aday olmaz). <paramref name="subtitle"/>: altyazı alanı; menü durumunda dışlanmaz (menünün alttaki satırları
+    /// ve tuş çubuğu da okunur). <paramref name="owns"/>: kullanıcının okunan ek alanları; içlerinde kalan yazı önerilmez,
+    /// kenarlarını aşan yazı bütün önerilir (<see cref="Whole"/>). Alan listesi değiştiyse true.
     /// </summary>
-    public bool Sample(Frame frame, long now, IReadOnlyList<CropRegion> excluded, CropRegion? subtitle = null)
+    public bool Sample(Frame frame, long now, IReadOnlyList<CropRegion> excluded, CropRegion? subtitle = null,
+                       IReadOnlyList<CropRegion>? owns = null)
     {
         try
         {
-            return SampleLocked(frame, now, excluded, subtitle);
+            return SampleLocked(frame, now, excluded, subtitle, owns ?? []);
         }
         finally
         {
@@ -251,7 +254,10 @@ public sealed class ScreenTextDetector
             lock (gate)
             {
                 // Önerilen alan sayısı (AutoAreaLog, #1654 tanısı): değişince, en çok 5 sn'de bir.
-                if (areaLog.Line(Current().Count, menu, mapPanelSeen is not null, now) is { } areaLine) notes.Add(areaLine);
+                var places = Current().Select(area => new AutoAreaTrace.Place(area.Region,
+                    AutoAreaTrace.LeftRejected(area.Region, (column, row) => tiles[row * Columns + column].IsRejected))).ToList();
+                if (areaLog.Line(places.Count, menu, mapPanelSeen is not null, now, places, tiles.Count(tile => tile.IsRejected)) is { } areaLine)
+                    notes.Add(areaLine);
                 pending = notes;
                 notes = [];
             }
@@ -259,7 +265,7 @@ public sealed class ScreenTextDetector
         }
     }
 
-    private bool SampleLocked(Frame frame, long now, IReadOnlyList<CropRegion> excluded, CropRegion? subtitle)
+    private bool SampleLocked(Frame frame, long now, IReadOnlyList<CropRegion> excluded, CropRegion? subtitle, IReadOnlyList<CropRegion> owns)
     {
         lock (gate)
         {
@@ -271,6 +277,14 @@ public sealed class ScreenTextDetector
             var paperAnywhere = new bool[tiles.Length];
             var paper = new bool[tiles.Length];
             var dimOnly = new bool[tiles.Length];
+            // Menü dışındaki kuralla da aday olan karolar (MapTexts; menü dışında menü kanıtı yalnız bunlar).
+            var plainAnywhere = new bool[tiles.Length];
+            var plain = new bool[tiles.Length];
+            // Harita ekranda ama menü sayılmadı (NoteMap): yazı menüdeki gibi aranır, alanlar menü alanı sayılmaz.
+            var wide = menu;
+            // Kendi ek alanların içindeki yazı karoları (menü kanıtı değildir; bkz. Whole).
+            var inner = new bool[tiles.Length];
+            var innerAnywhere = new bool[tiles.Length];
             var surface = new bool[tiles.Length];
             var toneOf = new double[tiles.Length];
             // Soluk görüntü (#1385, DimTone): karenin parlaklık dağılımına bakılır; soluksa noktalar açılarak ölçülür.
@@ -290,8 +304,10 @@ public sealed class ScreenTextDetector
             var onPage = pageSeen.Select(seen => seen is { } at && now - at <= PageHoldMs).ToArray();
             pageReach = PrintedPage.Reach(onPage);
             // GTA 6 bilgi kutusu (#1897, InfoBox): kendi alanıdır, karoları aday olmaz, o durdukça menü açılmaz.
-            NoteInfoBox(InfoBox.Find(frame), now, subtitle is { } avoided ? [.. excluded, avoided] : excluded);
+            NoteInfoBox(InfoBox.Find(frame), now, subtitle is { } avoided ? [.. excluded, avoided] : excluded, owns);
             CropRegion? boxed = infoBox is { } shown ? Padded(shown) : null;
+            var onMap = MapNoted(now) && !menu;
+            wide |= onMap;
             for (var row = 0; row < Rows; row++)
                 for (var column = 0; column < Columns; column++)
                 {
@@ -328,17 +344,23 @@ public sealed class ScreenTextDetector
                     var dim = dimAllowed && DimText(m);
                     var textLike = lightOnDark
                         || dim
-                        || (menu && dark is >= BrightMin and <= BrightMax && bright >= DarkMin)
-                        || (menu && Outlined(bright, dark));
+                        || (wide && dark is >= BrightMin and <= BrightMax && bright >= DarkMin)
+                        || (wide && Outlined(bright, dark));
                     var allowed = now - tile.StableSince >= StableMs && !tile.IsRejected
                                   && !onPage[index] && !Excluded(column, row, excluded)
                                   && !(boxed is { } held && Touches(index, held));
                     var outsideSubtitle = subtitle is not { } area || !Excluded(column, row, [area]);
-                    anywhere[index] = textLike && allowed;
+                    var owned = Excluded(column, row, owns);
+                    var onPaper = !textLike && paperLike && allowed && now - tile.InkSince >= StableMs;
+                    anywhere[index] = textLike && allowed && !owned;
                     candidate[index] = anywhere[index] && outsideSubtitle;
                     dimOnly[index] = !lightOnDark && dim;
-                    paperAnywhere[index] = !textLike && paperLike && allowed && now - tile.InkSince >= StableMs;
+                    plainAnywhere[index] = anywhere[index] && (lightOnDark || dim);
+                    plain[index] = plainAnywhere[index] && outsideSubtitle;
+                    paperAnywhere[index] = onPaper && !owned;
                     paper[index] = paperAnywhere[index] && outsideSubtitle;
+                    innerAnywhere[index] = owned && ((textLike && allowed) || onPaper);
+                    inner[index] = owned && textLike && allowed && outsideSubtitle;
                     surface[index] = PaperSurface(m);
                     toneOf[index] = m.Mean;
                 }
@@ -348,15 +370,19 @@ public sealed class ScreenTextDetector
             // Soluk yazı karoları (DimText) menü kanıtı sayılmaz: menü kararı eskisi gibi yalnız açık yazı karolarından.
             var cards = dimAllowed ? PaperCards(surface, paper, toneOf) : [];
             PaperCardSeen = cards.Count > 0;
-            var classic = candidate.Select((value, index) => value && !dimOnly[index]).ToArray();
+            var classic = (menu ? candidate : plain).Select((value, index) => value && !dimOnly[index]).ToArray();
             var inMenu = IsMenu([.. Components(classic), .. cards], classic, now, cards.Count > 0);
             // Menüde altyazı alanındaki satırlar da menünün parçasıdır (alttaki seçenekler, tuş çubuğu).
-            if (inMenu) candidate = anywhere.Select((value, index) => value || paperAnywhere[index]).ToArray();
+            if (inMenu) (candidate, inner, plain) = (anywhere.Select((value, index) => value || paperAnywhere[index]).ToArray(), innerAnywhere, plainAnywhere);
+            wide = inMenu || onMap;
             var all = Components(candidate);
+            if (MapNoted(now)) all = MapTexts(all, plain, now);
             // Menü dışında yalnız arayüz kanıtı olan bileşen alan olur: düz panel zemini ve yerinde sabitlik. Oyun dünyasındaki
             // yazı (poster, plaka, tabela) dokulu zeminde ya da kamerayla kayarak durur, çevrilmez.
             List<(Cells Cells, List<int> Tiles)> components;
-            if (inMenu) components = MenuColumns(all);
+            // Kendi alanın kenarını aşan yazı menüde sütunlar birleşmeden bütünlenir: sütun ekranın büyük bölümünü kaplıyorsa
+            // yazı kesik kalmasın.
+            if (wide) components = MenuColumns(Whole(all, candidate, inner, int.MaxValue, _ => true));
             else
             {
                 // Bölgeleri kesişen bileşenler tek alan (tuş çubuğu iki alana bölünüp kesik okunuyordu); sütunda hizalı en az üç
@@ -367,23 +393,87 @@ public sealed class ScreenTextDetector
                 components = [.. merged.Where((item, index) => IsInterface(item.Cells, item.Tiles, now)
                                                              || ((aligned[index] || RowsAligned(item.Tiles)) && item.Tiles.All(tile => now - tiles[tile].StableSince >= UiStableMs)))];
             }
-            Update([.. components.OrderByDescending(item => item.Tiles.Count).Take(inMenu ? MenuMaxAreas : MaxAreas)], candidate, now, inMenu);
+            List<(Cells Cells, List<int> Tiles)> ranked = [.. components.OrderByDescending(item => item.Tiles.Count).Take(wide ? MenuMaxAreas : MaxAreas)];
+            Update(wide ? ranked : Whole(ranked, candidate, inner, MaxAreas, text => IsInterface(text.Cells, text.Tiles, now)),
+                   candidate.Select((value, index) => value || inner[index]).ToArray(), now, inMenu, wide ? MenuMaxAreas : MaxAreas);
             return !before.SequenceEqual(Current());
         }
     }
 
     /// <summary>
-    /// Alan okundu ama yazı bulunmadı ya da gürültüydü: karoları bu görüntüde reddedilir (görüntü belirgin değişene dek
-    /// yeniden önerilmez) ve alan çıkar.
+    /// Kendi ek alanın kenarını aşan yazının alanı bütün yazıyı kapsar (<see cref="OwnAreas"/>, CS-HHF85X: "Bildirim" alanı
+    /// görev kartının ortasından geçince otomatik alan kartın yalnız dışarıda kalan yarısını buluyordu).
+    /// <paramref name="ranked"/>: kendi alanların dışında (<paramref name="outer"/>) bulunan alanlar; içerideki karolarla
+    /// (<paramref name="inner"/>) aynı bileşende olan alan bütün bileşene büyür, ekranın büyük bölümünü kaplayacaksa bütün
+    /// yazı ayrı alan olur. Yazının dışarıda kalan ucu tek başına alan olmayacak kadar küçükse bütünü arayüz yazısıysa
+    /// (<paramref name="accepts"/>; menüde hep) önerilir. Mac/iPhone ve Android aynı.
     /// </summary>
-    public void Reject(string id)
+    private static List<(Cells Cells, List<int> Tiles)> Whole(List<(Cells Cells, List<int> Tiles)> ranked, bool[] outer, bool[] inner,
+                                                              int limit, Func<(Cells Cells, List<int> Tiles), bool> accepts)
+    {
+        var result = new List<(Cells Cells, List<int> Tiles)>();
+        if (!inner.Contains(true)) return ranked;
+        // Yalnız bitişik karolar: yakındaki başka yazı (listenin üstündeki sekmeler) aynı yazı sayılmaz.
+        var joined = Components(outer.Select((value, index) => value || inner[index]).ToArray(), whole: true)
+            .Where(text => text.Tiles.Any(index => inner[index]) && text.Tiles.Any(index => outer[index])).ToList();
+        static (Cells Cells, List<int> Tiles) Item(IEnumerable<int> tiles)
+        {
+            List<int> list = [.. tiles.Distinct().Order()];
+            return (new Cells(list.Min(i => i % Columns), list.Min(i => i / Columns), list.Max(i => i % Columns), list.Max(i => i / Columns)), list);
+        }
+        static bool Fits(Cells cells) => cells.Area <= MaxShare * Columns * Rows;
+        var used = new HashSet<int>();
+        foreach (var area in ranked)
+        {
+            var parts = Enumerable.Range(0, joined.Count).Where(index => joined[index].Tiles.Any(area.Tiles.Contains)).ToList();
+            var inside = parts.SelectMany(index => joined[index].Tiles).ToHashSet();
+            var grown = Item(area.Tiles.Concat(inside));
+            if (parts.Count == 0) result.Add(area);
+            else if (Fits(grown.Cells))
+            {
+                // İki dış parça aynı yazının uçları (kendi alan ortasından geçiyor): tek alan.
+                var same = result.FindIndex(item => item.Tiles.Any(grown.Tiles.Contains));
+                if (same >= 0 && Item(grown.Tiles.Concat(result[same].Tiles)) is var both && Fits(both.Cells)) result[same] = both;
+                else result.Add(grown);
+            }
+            else if (parts.All(index => Fits(joined[index].Cells)))
+            {
+                // Alan yazının ucunu başka yazıyla (sekmeler) birleştirmiş: bütün yazı kendi alanı olur, kalanı eski alan.
+                List<int> rest = [.. area.Tiles.Where(tile => !inside.Contains(tile))];
+                if (rest.Count > 0) result.Add(Item(rest));
+                result.AddRange(parts.Where(index => !used.Contains(index)).Select(index => joined[index]));
+            }
+            else result.Add(area);
+            used.UnionWith(parts);
+        }
+        for (var index = 0; index < joined.Count && result.Count < limit; index++)
+            if (!used.Contains(index) && Fits(joined[index].Cells) && accepts(joined[index])) result.Add(joined[index]);
+        return [.. result.Take(limit)];
+    }
+
+    /// <summary>
+    /// Alan okundu ama yazı bulunmadı ya da gürültüydü: karoları bu görüntüde reddedilir (görüntü belirgin değişene dek
+    /// yeniden önerilmez) ve alan çıkar. <paramref name="readAt"/>: okunan karenin zamanı (Sample'ın now'ı ile aynı saat;
+    /// bilinmiyorsa null). O kareden sonra değişen karo okunmadı, reddedilmez: yavaş okuma sürerken aynı yerde açılan yazı
+    /// (haritadaki görev kartı, CS-HHF85X) hiç önerilmiyordu. Ret okumayla aynı anda gelseydi karo değişince zaten yeniden aday
+    /// olurdu. Mac/iPhone (reject) ve Android (rejected) aynı.
+    /// </summary>
+    public void Reject(string id, long? readAt = null)
     {
         lock (gate)
         {
             var area = tracked.FirstOrDefault(item => item.Id == id);
             if (area is null) return;
+            // Okuma sürerken ekrandaki yazı değiştiyse ret yeni yazıya kalır; günlükte görünsün (AutoAreaTrace, CS-HHF85X).
+            if (lastSample is { } now && !(rejectLoggedAt is { } at && now >= at && now - at < AutoAreaTrace.RejectIntervalMs)
+                && AutoAreaTrace.RejectLine(Region(area.Cells), [.. area.Tiles.Select(index => now - tiles[index].StableSince)]) is { } line)
+            {
+                rejectLoggedAt = now;
+                notes.Add(line);
+            }
             foreach (var index in area.Tiles)
             {
+                if (tiles[index].StableSince > readAt) continue;
                 lastMasks.AsSpan(index * Words, Words).CopyTo(rejectedMasks.AsSpan(index * Words, Words));
                 lastInkMasks.AsSpan(index * Words, Words).CopyTo(rejectedInkMasks.AsSpan(index * Words, Words));
                 tiles[index].IsRejected = true;
@@ -440,16 +530,19 @@ public sealed class ScreenTextDetector
     private CropRegion? infoBox;
     private readonly InfoBox.Track infoTrack = new();
 
-    /// <summary>Bilgi kutusu izlenir; en az yarısı altyazı alanının, kullanıcının ek alanının ya da telefonun içindeyse kendi alanı olmaz.</summary>
-    private void NoteInfoBox(TextBox? found, long now, IReadOnlyList<CropRegion> avoid)
+    /// <summary>
+    /// Bilgi kutusu izlenir; en az yarısı altyazı alanının ya da telefonun içindeyse, bütün yazısı kullanıcının ek alanının
+    /// içindeyse (<see cref="OwnAreas.HoldsBox"/>) kendi alanı olmaz. Ek alanın kenarını aşan kutuyu kendi alanı bütün okur.
+    /// </summary>
+    private void NoteInfoBox(TextBox? found, long now, IReadOnlyList<CropRegion> avoid, IReadOnlyList<CropRegion> owns)
     {
         CropRegion? free = infoTrack.Next(found, now) is { } box ? new CropRegion(box.Top, box.Bottom, box.Left, box.Right) : null;
-        if (free is { } r && avoid.Any(other =>
+        if (free is { } r && (owns.Any(own => OwnAreas.HoldsBox(own, r)) || avoid.Any(other =>
             {
                 var w = Math.Min(r.Right, other.Right) - Math.Max(r.Left, other.Left);
                 var h = Math.Min(r.Bottom, other.Bottom) - Math.Max(r.Top, other.Top);
                 return w > 0 && h > 0 && w * h >= 0.5 * (r.Right - r.Left) * (r.Bottom - r.Top);
-            })) free = null;
+            }))) free = null;
         if (free is null != infoBox is null) notes.Add(free is { } line ? InfoBox.FoundLine(line) : InfoBox.GoneLine);
         infoBox = free;
         if (free is null) return;
@@ -483,6 +576,57 @@ public sealed class ScreenTextDetector
         lock (gate) listAt = now;
     }
 
+    /// <summary>Haritanın yazısı son bildirildiğinden bu kadar süre sonra (izleyici durduysa) harita sayılmaz.</summary>
+    public const int MapNoteMs = 5000;
+    private long? mapNotedAt;
+
+    /// <summary>
+    /// Haritanın yazısı (tuş çubuğu) ekranda mı (<see cref="RegionWatcher.OnMap"/>; CS-37EEVX, CS-M56QGJ). Yanında liste
+    /// paneli olmayan haritada harita düzeni (<see cref="MapPanel(Func{int, bool}, long)"/>) bulunmuyor: menü ya hiç
+    /// açılmıyor ya da oyuncu haritaya hareketsiz bakarken <see cref="MenuLifeMs"/> dolunca bitiyor, sonradan açılan görev
+    /// kartı tek başına menüyü açamıyordu. Menü dışında, siyahı yüksek yakalamada yarı saydam kartın karoları aday olmadığı
+    /// için kart hiç önerilmiyor ya da ortasından kesiliyordu. Yazı ekranda durdukça açık menü sürer; menü açılmadıysa yazı
+    /// menüdeki kuralla aranır ama alanlar menü alanı sayılmaz (türü yazısından çıkar). Konuşma satırı
+    /// (<see cref="NoteDialogue"/>) ve bilgi kutusu önceliklidir. Mac/iPhone (noteMap) ve Android aynı.
+    /// </summary>
+    public void NoteMap(bool shown, long now)
+    {
+        lock (gate) mapNotedAt = shown ? now : null;
+    }
+
+    private bool MapNoted(long now) =>
+        mapNotedAt is { } noted && now - noted <= MapNoteMs && infoBox is null && !(dialogueAt is { } spoken && now - spoken <= DialogueMs);
+
+    /// <summary>
+    /// Haritada menü kuralı (kontur yazı) haritanın yollarını ve kıyılarını da aday yapıyor; görev kartı onlarla ekranın büyük
+    /// bölümünü kaplayan tek bileşende kalıp hiç önerilmiyordu (gerçek kare gta6-1717-kart-casa). Böyle kaybolan yazı menü
+    /// dışındaki kuralla (<paramref name="plain"/>: koyu zeminde açık yazı, <see cref="IsInterface"/>) bulunur: kart menü
+    /// dışında bulunuyorsa haritada da bulunur. <paramref name="all"/>: menü kuralının bileşenleri. Mac/iPhone ve Android aynı.
+    /// </summary>
+    private List<(Cells Cells, List<int> Tiles)> MapTexts(List<(Cells Cells, List<int> Tiles)> all, bool[] plain, long now)
+    {
+        List<(Cells Cells, List<int> Tiles)> result = [.. all];
+        foreach (var text in Components(plain))
+        {
+            if (text.Tiles.Count < 2 || !IsInterface(text.Cells, text.Tiles, now)) continue;
+            if (result.Any(part => text.Tiles.All(part.Tiles.Contains))) continue;
+            // Yazının bir parçasını taşıyan bileşen bütün yazıya büyür; sığmıyorsa yazı kendi alanı olur.
+            var grown = text;
+            for (var index = 0; index < result.Count; index++)
+            {
+                var part = result[index];
+                if (!part.Tiles.Any(text.Tiles.Contains)) continue;
+                var union = new Cells(Math.Min(part.Cells.Left, grown.Cells.Left), Math.Min(part.Cells.Top, grown.Cells.Top),
+                                      Math.Max(part.Cells.Right, grown.Cells.Right), Math.Max(part.Cells.Bottom, grown.Cells.Bottom));
+                if (union.Area > MaxShare * tiles.Length) continue;
+                grown = (union, [.. grown.Tiles.Union(part.Tiles).Order()]);
+                result.RemoveAt(index--);
+            }
+            result.Add(grown);
+        }
+        return result;
+    }
+
     /// <summary>Çeviri durdu ya da oturum sıfırlandı: alanlar ve karo durumu silinir.</summary>
     public void Reset()
     {
@@ -502,12 +646,14 @@ public sealed class ScreenTextDetector
             menuFloor = null;
             dialogueAt = null;
             listAt = null;
+            mapNotedAt = null;
             infoBox = null;
             infoTrack.Reset();
             mapPanelSeen = null;
             mapHold = default;
             notes = [];
             areaLog = new();
+            rejectLoggedAt = null;
             tone.Reset();
         }
     }
@@ -907,7 +1053,8 @@ public sealed class ScreenTextDetector
         NotePanel(panel, quietShare);
         // Harita düzeni yerinde: menü sürer (MenuLifeMs dolmaz, bileşen ve sakin zemin şartı aranmaz); oyuncu haritaya
         // hareketsiz baksa da, harita kayıp kararsa da liste, görev kartı ve tuş çubuğu menü alanı kalır (#1365).
-        if (panel is not null)
+        // Haritanın tuş çubuğu ekrandaysa (NoteMap) açık menü yan panel olmasa da sürer (CS-37EEVX).
+        if (panel is not null || (menu && MapNoted(now)))
         {
             if (!menu) menuEnteredAt = now;
             if (components.Count > 0) menuAnchors = components.SelectMany(item => item.Tiles).ToHashSet();
@@ -1104,18 +1251,33 @@ public sealed class ScreenTextDetector
     /// <summary>
     /// Harita düzeninde panelin içindeki (karolarının en az yarısı panelde) alanın bölgesi panelin kenarında biter: bölge
     /// yazının karolarından bir karo geniş olduğu için okuma haritaya taşıyor, haritanın yer adları ("Lake Leonida",
-    /// "Draper Islan") listeye ve karta karışıyordu (#1365). Panelin dışındaki alana (görev kartı, tuş çubuğu) dokunulmaz.
+    /// "Draper Islan") listeye ve karta karışıyordu (#1365). Panelin dışındaki alana (görev kartı, tuş çubuğu) dokunulmaz;
+    /// yazısı panelin kenarını aşan alana da (<see cref="CrossesEdge"/>).
     /// </summary>
-    internal static CropRegion Clipped(CropRegion region, IReadOnlyList<int> tiles, (bool Left, int Width) panel)
+    internal static CropRegion Clipped(CropRegion region, IReadOnlyList<int> tiles, (bool Left, int Width) panel, Func<int, bool> dark)
     {
         var own = tiles.Count(tile =>
         {
             var column = tile % Columns;
             return panel.Left ? column < panel.Width : column >= Columns - panel.Width;
         });
-        if (tiles.Count == 0 || own < 0.5 * tiles.Count) return region;
+        if (tiles.Count == 0 || own < 0.5 * tiles.Count || CrossesEdge(tiles, panel, dark)) return region;
         var edge = (double)panel.Width / Columns;
         return panel.Left ? region with { Right = Math.Min(region.Right, edge) } : region with { Left = Math.Max(region.Left, 1 - edge) };
+    }
+
+    /// <summary>
+    /// Alanın yazısı panelin kenarını aşıyor: en az iki satırda kenarın iki yanındaki karo da alanın ve dıştakinin zemini de
+    /// koyu (<paramref name="dark"/>). Liste panelin kenarından önce biter, yanındaki yer adı açık haritadadır. GTA 6
+    /// haritasının sağındaki koyu deniz panel sanılıyor, üstüne taşan görev kartı x 0,625'te kesilip açıklaması hiç
+    /// çevrilmiyordu (CS-4RTRJH). Mac/iPhone ve Android (crossesEdge) aynı.
+    /// </summary>
+    internal static bool CrossesEdge(IReadOnlyList<int> tiles, (bool Left, int Width) panel, Func<int, bool> dark)
+    {
+        int inner = panel.Left ? panel.Width - 1 : Columns - panel.Width, outer = panel.Left ? inner + 1 : inner - 1;
+        var own = tiles.ToHashSet();
+        return Enumerable.Range(0, Rows).Count(row =>
+            own.Contains(row * Columns + inner) && own.Contains(row * Columns + outer) && dark(row * Columns + outer)) >= 2;
     }
 
     /// <summary>Harita düzeninin bulunuşu ve bitişi günlüğe bir kez yazılır (<see cref="OnLog"/>; #1365 tanısı).</summary>
@@ -1163,7 +1325,7 @@ public sealed class ScreenTextDetector
         return [.. items.Select(item => (item.Cells, item.Tiles))];
     }
 
-    private void Update(List<(Cells Cells, List<int> Tiles)> components, bool[] candidate, long now, bool inMenu)
+    private void Update(List<(Cells Cells, List<int> Tiles)> components, bool[] candidate, long now, bool inMenu, int limit)
     {
         var closed = menu && !inMenu;
         menu = inMenu;
@@ -1179,7 +1341,7 @@ public sealed class ScreenTextDetector
             var existing = tracked.Where(item => !matched.Contains(item)).FirstOrDefault(item => item.Cells.Overlap(cells) >= KeepOverlap);
             if (existing is null)
             {
-                if (tracked.Count >= (inMenu ? MenuMaxAreas : MaxAreas)) continue;
+                if (tracked.Count >= limit) continue;
                 existing = new Tracked(ScreenTextAreas.Prefix + ++counter, cells, list, now);
                 tracked.Add(existing);
             }
@@ -1204,7 +1366,7 @@ public sealed class ScreenTextDetector
         return [.. box, .. tracked.Select(item =>
         {
             var region = Region(item.Cells);
-            if (item.Menu && panel is { } open) region = Clipped(region, item.Tiles, open);
+            if (item.Menu && panel is { } open) region = Clipped(region, item.Tiles, open, index => tiles[index].DarkCount >= Points / 2);
             return new WatchedArea(item.Id, AreaName, region) { Auto = true, Menu = item.Menu, Map = item.Menu && panel is not null };
         })];
     }
@@ -1344,19 +1506,23 @@ internal sealed class AutoAreaLog
     private string? last;
     private long? at;
 
-    internal string? Line(int count, bool menu, bool map, long now)
+    /// <summary><paramref name="places"/>, <paramref name="rejected"/>: satıra eklenen yerler ve reddedilmiş karolar
+    /// (<see cref="AutoAreaTrace"/>, CS-HHF85X). Yerin değişmesi yeni satır yazdırmaz; bir alanın solunda reddedilmiş karo
+    /// belirmesi ya da kalkması yazdırır.</summary>
+    internal string? Line(int count, bool menu, bool map, long now, IReadOnlyList<AutoAreaTrace.Place>? places = null, int rejected = 0)
     {
         var line = Text(count, menu, map);
-        if (line == last) return null;
+        var key = line + (places?.Any(place => place.Left > 0) == true ? ", ret" : "");
+        if (key == last) return null;
         if (last is null && count == 0)
         {
-            last = line;
+            last = key;
             return null;
         }
         if (at is { } previous && now >= previous && now - previous < IntervalMs) return null;
-        last = line;
+        last = key;
         at = now;
-        return line;
+        return line + AutoAreaTrace.Places(places ?? [], rejected);
     }
 
     internal static string Text(int count, bool menu, bool map) =>

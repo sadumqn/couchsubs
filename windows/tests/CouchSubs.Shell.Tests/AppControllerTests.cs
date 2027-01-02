@@ -61,6 +61,9 @@ internal sealed class FakeStream : IStreamSession
     /// <summary>Çeviri sürerken verilen ses ayarları (Xbox).</summary>
     public List<bool> PlayAudioChanges { get; } = [];
     public void SetPlayAudio(bool enabled) => PlayAudioChanges.Add(enabled);
+    /// <summary>Ağa duyuruda seçilmeyecek adresler (#1862).</summary>
+    public IReadOnlyList<string> AvoidedHosts { get; private set; } = [];
+    public void AvoidHosts(IReadOnlyList<string> hosts) => AvoidedHosts = hosts;
 }
 
 internal sealed class FakeKeeper : IKeeper
@@ -70,6 +73,9 @@ internal sealed class FakeKeeper : IKeeper
     public void Stop() => Running = false;
     public int Reconnects { get; private set; }
     public void Reconnect() => Reconnects++;
+    /// <summary>Kullanıcının istediği açmalar (<see cref="Reconnects"/> da artar).</summary>
+    public int OpenNows { get; private set; }
+    public void OpenNow() { OpenNows++; Reconnect(); }
 }
 
 internal sealed class FakeTranslation : ITranslationModel
@@ -1414,6 +1420,16 @@ public class AppControllerRunTests
         return (AppControllerTests.Make(services, store, settings, sleep), services, sleep);
     }
 
+    /// <summary>PS5 oturumu, ağa duyuruda (#1862) TV'nin adresini seçmesin diye onu bilir.</summary>
+    [Fact]
+    public async Task ConsoleStreamAvoidsTheTvAddress()
+    {
+        var (controller, services, _) = Ready();
+        await controller.StartAsync();
+        Assert.Equal(["127.0.0.1"], services.Streams[^1].AvoidedHosts);
+        controller.Dispose();
+    }
+
     [Fact]
     public void FreeTranslationDeviceDefaultsToCpuAndReportsGpuFallback()
     {
@@ -1811,6 +1827,11 @@ public class AppControllerRunTests
         controller.RetryTvOpen();
         Assert.False(controller.HasTvOpenReason);
         Assert.Equal(1, keeper.Reconnects);
+        // Kullanıcının isteği: Samsung'da gerekirse TV izin sorabilir (SamsungRemoteRule, #1862).
+        Assert.Equal(1, keeper.OpenNows);
+        controller.SystemResumed();
+        Assert.Equal(2, keeper.Reconnects);
+        Assert.Equal(1, keeper.OpenNows);
         services.OnOpenResult!(TvOpenProblem.Unreachable);
         controller.Stop();
         Assert.False(controller.ShowTvOpenHint);
@@ -2500,12 +2521,15 @@ public class AppControllerRunTests
     [Fact]
     public void FastVoiceNeedsNoDownload()
     {
-        var services = new FakeServices { Dubbing = new FakeDubbingModel(installed: false), FastDubbing = new FakeDubbingModel(installed: true) };
+        var services = new FakeServices { Dubbing = new FakeDubbingModel(installed: false), FastDubbing = new FakeDubbingModel(installed: true, VoiceGender.Female) };
         var (controller, _, _) = Ready(services);
         Assert.True(controller.DubbingAvailable);
         Assert.False(controller.DubbingInstalled);
+        Assert.Null(controller.MissingDubbingGender);
         controller.Settings = controller.Settings with { Dubbing = controller.Settings.Dubbing with { Engine = DubbingEngine.Fast } };
         Assert.True(controller.DubbingInstalled);
+        // Windows'ta yalnız Tolga (erkek) var: not yalnız Hızlı seste yazılır, doğal seslerde iki cinsiyet de var.
+        Assert.Equal(VoiceGender.Female, controller.MissingDubbingGender);
         controller.Dispose();
     }
 
@@ -3899,9 +3923,10 @@ public class TvAppInstallTests
         Assert.Equal(new TvAppOutdated("0.6.0", "0.7.0", true), controller.TvAppOutdated);
         Assert.False(controller.ShowTvAppUpdate);
         Assert.Equal(before, services.BrandInstalls.Count);
-        Assert.Contains("Play Store", controller.TvStatusText);
+        Assert.Contains("app store on the TV", controller.TvStatusText);
         var text = Localizer.ForLanguage("tr");
-        Assert.Contains("Play Store", text[TvAppMessages.PlayUpdateMessage]);
+        Assert.Contains("TV'nin uygulama mağazasından", text[TvAppMessages.PlayUpdateMessage]);
+        Assert.Equal("Google TV", controller.Tv?.ShownName);
         Assert.NotEqual(TvAppMessages.PlayUpdateMessage, text[TvAppMessages.PlayUpdateMessage]);
         // Telefon/bilgisayarın kurduğu APK (store yok): eski davranış, güncelleme önerilir.
         controller.TvAppReported("0.6.0", "192.168.1.40");
@@ -4375,6 +4400,7 @@ public class TvAppInstallTests
         var store = new MemoryStore();
         store.Save(StoreKeys.Tv, new LgTv("Samsung", old, TvBrand.Samsung));
         store.Save(StoreKeys.TvAppSeen, old);
+        store.Save(StoreKeys.TvSamsungSdb, old);
         try
         {
             var controller = Make(new FakeServices(), store);
@@ -4382,17 +4408,23 @@ public class TvAppInstallTests
             controller.TvMoved(new LgTv("Samsung", moved, TvBrand.Samsung));
             Assert.True(SamsungAppKnowledge.IsKnown(moved));
             Assert.Equal(moved, store.Load<string>(StoreKeys.TvAppSeen));
+            // sdb ile açılabildiği bilgisi de taşınır (SamsungRemoteRule, #1862).
+            Assert.True(SamsungAppKnowledge.OpensWithSdb(moved));
+            Assert.Equal(moved, store.Load<string>(StoreKeys.TvSamsungSdb));
         }
         finally
         {
             SamsungAppKnowledge.Forget(old);
             SamsungAppKnowledge.Forget(moved);
+            SamsungAppKnowledge.ForgetSdb(old);
+            SamsungAppKnowledge.ForgetSdb(moved);
         }
     }
 }
 
-internal sealed class FakeDubbingModel(bool installed) : IDubbingModel
+internal sealed class FakeDubbingModel(bool installed, VoiceGender? missing = null) : IDubbingModel
 {
+    public VoiceGender? MissingGender => missing;
     public bool IsInstalled => installed;
     public long DownloadBytes => 0;
     public Task DownloadAsync(IProgress<double> progress, CancellationToken cancellationToken) => Task.CompletedTask;

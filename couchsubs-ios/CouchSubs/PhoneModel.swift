@@ -196,6 +196,20 @@ final class PhoneModel: ObservableObject {
     private var historyFile: URL?
     private let historyQueue = DispatchQueue(label: "history.json", qos: .utility)
     @Published private(set) var translatorStatus: TranslatorStatus = .ready
+    /// Çevrimiçi motorun yedeği gerekti ama dil paketi inmemiş (#1977); paket inene dek saklanır.
+    private var fallbackDownload = FallbackDownload() {
+        didSet {
+            guard fallbackDownload != oldValue else { return }
+            defaults.set(fallbackDownload.needed, forKey: StoreKey.fallbackDownload)
+            SubtitleLog.write(fallbackDownload.needed ? "ücretsiz yedek gerekti ama dil paketi indirilmemiş: İndir kartı gösteriliyor"
+                              : "ücretsiz yedeğin dil paketi artık eksik değil")
+        }
+    }
+    /// "Dil paketi henüz indirilmedi" kartı ana ekranda ve çeviri ekranında görünsün mü. Çeviri sürerken deneme modunda (hazır
+    /// çeviriler) ve "Yalnızca Oyun Paketi"nde altyazı motora gitmez, kart çıkmaz.
+    var needsLanguagePack: Bool {
+        translatorStatus == .needsDownload && !(isRunning && (demoMode || settings.usesPackOnlySubtitles))
+    }
     /// Yazı tanıma (Vision) takıldı (#679); takılan okuma bitince kendiliğinden düzelir. iPhone'da ayrı süreçte yedek
     /// okuyucu açılamaz; takılıyken yeni okuma verilmez, ana ekranda not görünür (asıl okuyucu kilitlenip okumalar aynı
     /// süreçteki yedekte isabetli sürerken görünmez, #1503). Takılma
@@ -462,6 +476,7 @@ final class PhoneModel: ObservableObject {
                                platformChosen: platformChosen,
                                skipped: defaults.bool(forKey: Self.setupSkippedKey))
         disabledPacks = Set(defaults.stringArray(forKey: Self.disabledPacksKey) ?? [])
+        fallbackDownload = FallbackDownload(needed: defaults.bool(forKey: StoreKey.fallbackDownload))
         let testing = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         if !testing {
             RemotePlayLog.enable()
@@ -1000,6 +1015,7 @@ final class PhoneModel: ObservableObject {
             + "seçilen motor: \(settings.translationEngine.rawValue), "
             + "yalnızca oyun paketi: \(!demoMode && settings.usesPackOnlySubtitles ? "açık" : "kapalı"), "
             + "görüntü: \(demoMode ? "deneme modu" : xbox != nil ? "Xbox (Beta)" : "PS5"), " + SubtitleLog.settingsSummary(settings))
+        if let line = OwnAreas.summary(settings.activeExtraAreas) { SubtitleLog.write(line) }
         guard let (session, consoleName) = makeSession(xbox: xbox) else { return }
         // "Durdur / Başlat" takılı okumayı da bırakır: eskiden iPhone'da takılan okuma bitmezse yalnız uygulamayı kapatıp
         // açmak düzeltiyordu.
@@ -1069,6 +1085,7 @@ final class PhoneModel: ObservableObject {
         // Yeniden bağlanırken kapatılan eski oturumun geç gelen olayı (Xbox'ta "durdu") yeni oturumun durumunu ezmez.
         inUseRetry.reset()
         deviceNetworkDrop = DeviceNetworkDrop()
+        session.avoidHosts([tv?.host, installedTVApp?.host].compactMap { $0 })
         session.onState = { [weak self, weak session] state in
             Task { @MainActor in
                 guard let self, let session, self.session === session else { return }
@@ -1293,6 +1310,8 @@ final class PhoneModel: ObservableObject {
         if afterBackground, isRunning || serverStarted { Task { await reviveServerIfSilent() } }
         // Uygulama öndeyken gösterilemeyen (ya da arka plandayken gelen) eşleştirme isteği yeniden gösterilir.
         syncTVPairing()
+        // Dil paketi iPhone'un kendi Ayarlar'ından da indirilebilir: dönünce kart kalkar.
+        if translatorStatus == .needsDownload { Task { await refreshTranslatorStatus() } }
         guard isRunning else { return }
         if afterBackground { markBackground(false) }
         // Arka planda geçen süre (Resim içinde resim açıksa çeviri bu sürede de sürdü) ve şimdiki ısı günlüğe.
@@ -1565,7 +1584,9 @@ final class PhoneModel: ObservableObject {
 
     private func openResult(_ problem: TVOpenProblem?, brand: TVBrand) {
         guard isRunning, tvClients == 0 else { tvOpenProblem = nil; return }
-        tvOpenProblem = TVOpenProblem.shown(problem, brand: brand, hasKey: store.load(String.self, for: StoreKey.tvKey) != nil)
+        tvOpenProblem = TVOpenProblem.shown(problem, brand: brand, hasKey: store.load(String.self, for: StoreKey.tvKey) != nil
+                                                // sdb ile açılan Samsung'da uzaktan kumanda izni gerekmez.
+                                                || (brand == .samsung && SamsungAppKnowledge.shared.opensWithSdb(host: tv?.host)))
         if tvOpenProblem != nil, brand == .samsung { checkHostPcDrift() }
         if tvOpenProblem != nil, brand == .lg { checkLGDevMode() }
     }
@@ -1663,7 +1684,7 @@ final class PhoneModel: ObservableObject {
         lgDevModeChecked = -1
         forgetSourceSwitch()
         guard isRunning else { return }
-        if keeper == nil { startKeeper() } else { keeper?.reconnect() }
+        if keeper == nil { startKeeper() } else { keeper?.openNow() }
     }
 
     private func outputChanged() {
@@ -2216,8 +2237,8 @@ final class PhoneModel: ObservableObject {
             case .recovered(let ms): SubtitleLog.write("okuma düzeldi: takılan okuma \(ms) ms sonra bitti")
             case .rescueFailed(let stall, let failures):
                 SubtitleLog.write("yedek okuyucu da takıldı (\(failures). kez): \(stall.logText); takılan istek iptal edildi; \(failures >= ReadQueue.defaultMaxRescueFailures ? "yedek \(ReadQueue.defaultRescueRetryMs / 1000) sn sonra yeniden denenecek" : "yedek yeniden açıldı")")
-            case .abandonedFinished(let still):
-                SubtitleLog.write("bırakılan takılı okuma sonunda bitti (bitmeyen bırakılmış okuma: \(still))")
+            case .abandonedFinished(let still, let error):
+                SubtitleLog.write("bırakılan takılı okuma sonunda bitti\(error.map { ", okuyamadı: \($0)" } ?? "") (bitmeyen bırakılmış okuma: \(still))")
             case .abandoned(let ms, _, let cancelled):
                 SubtitleLog.write("takılan okuma bırakıldı, okuyucu yeniden kuruldu: okuma \(ms) ms'dir dönmüyordu\(cancelled ? " (istek iptal edildi)" : ""); okuma yeni okuyucuda hızlı düzeyde sürüyor")
             case .recoveredAfterRebuild(let reads):
@@ -2227,9 +2248,9 @@ final class PhoneModel: ObservableObject {
             case .probing(let attempt, let next):
                 SubtitleLog.write("yazı tanıma kilitli, okuma satır yeri vermeyen yedekte: asıl okuyucu yeni kuyrukta yeniden sınanıyor (\(attempt). deneme; tutmazsa \(next / 1000) sn sonra yeniden)")
             case .degraded(let stalls):
-                SubtitleLog.write("okuma \(stalls) kez takıldı; \(ReadQueue.shared.fastLevelHoldMs / 1000) sn hızlı düzeyde okunacak (Neural Engine yolu bırakıldı), sonra isabetli düzey yeniden denenecek")
-            case .restored(let ms):
-                SubtitleLog.write("hızlı düzeyin süresi doldu (\(ms / 1000) sn); okuma yeniden isabetli düzeyde")
+                SubtitleLog.write("okuma \(stalls) kez takıldı; \(ReadQueue.shared.accurateRetryMs / 1000) sn hızlı düzeyde okunacak (Neural Engine yolu bırakıldı), sonra isabetli düzey yeniden denenecek")
+            case .restored, .accurateFailing, .accurateProbeFailed, .primaryFailing, .recoveredFromErrors, .rescueFailing:
+                if let line = event.errorLogText { SubtitleLog.write(line) }
             case .backgroundYielded(let stall, let dropped, _):
                 SubtitleLog.write("altyazı arka plan okumasını bekledi (takılma sayılmadı): \(stall.logText); sıradaki \(dropped) arka plan okuması düşürüldü")
             }
@@ -2241,10 +2262,7 @@ final class PhoneModel: ObservableObject {
         }
         // Çevrimiçi motor açıkken yerel yedeğin bu iPhone'da olmaması (iOS 26 öncesi) gösterilmez; motorun gerçek hatası
         // (anahtar, kota, ağ) `onlineIssue` ile ana ekranda söylenir (GitHub #1322, Mac ile aynı).
-        pipeline.onTranslationResult = { [weak self] error in
-            guard let self else { return }
-            self.translatorStatus = TranslatorStatus.after(error, onlineActive: self.onlineTranslationActive)
-        }
+        pipeline.onTranslationResult = { [weak self] error in self?.noteTranslation(error) }
         // Ek alan okuyucusu yeni dil ve motorla, ilk ek alan karesinde yeniden kurulur.
         regionWatcher?.reset()
         regionWatcher = nil
@@ -2275,10 +2293,11 @@ final class PhoneModel: ObservableObject {
                             durationMs: 10000)
     }
 
-    /// Ana ekrandaki "yazı okuması takıldı" notu: asıl okuyucu takılı ve okumalar yedekte isabetli düzeyde sürmüyor.
+    /// Ana ekrandaki "yazı okuması takıldı" notu: asıl okuyucu takılı (ya da hızlı düzeyde de hata veriyor, #1999) ve
+    /// okumalar yedekte isabetli düzeyde sürmüyor.
     nonisolated private static var readingLooksStuck: Bool {
         let queue = ReadQueue.shared
-        return queue.stalledMs != nil && (!queue.isRescuing || queue.showsRescueNotice)
+        return (queue.stalledMs != nil || queue.isPrimaryFailing) && (!queue.isRescuing || queue.showsRescueNotice)
     }
 
     /// Kilitlenmede devreye giren yedek okuyucu bir kez kurulur (`ReadQueue.shared` süreç geneli).
@@ -2377,9 +2396,11 @@ final class PhoneModel: ObservableObject {
         watcher.onLog = { SubtitleLog.write($0) }
         watcher.onTiming = { SubtitleLog.write($0) }
         // Okunup yazısız ya da gürültülü çıkan otomatik alan dedektöre bildirilir (o görüntüde yeniden önerilmez).
-        watcher.onAutoRejected = { [weak self] id in self?.screenTextDetector?.reject(id) }
+        watcher.onAutoRejected = { [weak self] id, readAt in self?.screenTextDetector?.reject(id, readAt: readAt) }
         // Menüde okunan tuş ipucu ya da görev/HUD yazısı menü bileşeni sayılmaz (#1240).
         watcher.onAutoHud = { [weak self] id in self?.screenTextDetector?.markHud(id) }
+        // Haritanın yazısı ekranda durdukça dedektör yazıyı menüdeki gibi arar (CS-37EEVX).
+        watcher.onMap = { [weak self] shown in self?.screenTextDetector?.noteMap(shown, now: SubtitleStabilizer.uptimeMs()) }
         // Konsolun ana ekranı görülünce paketten tanınan oyun bırakılır (#1576: GTA 6'dan Lies of P'ye geçilince GTA 6'nın
         // alanları ve telefon araması sürüyordu). Windows ve Android aynı.
         watcher.onTextRead = { [weak self] text in
@@ -2416,10 +2437,12 @@ final class PhoneModel: ObservableObject {
             screenTextBusy = true
             // Hazır alanlar (GTA 6 yardım/mesaj köşesi) dışlanmaz: üstlerine taşan yazı (haritanın konum kartı) tek alan
             // olarak bulunur, hazır alan o sırada okunmaz (`RegionWatcher.yieldingPresets`, #1391).
-            let excluded = [settings.region] + watched.filter { !GameAreaPresets.isPreset($0.id) }.map(\.region)
+            // Kullanıcının kendi ek alanı ayrı verilir: içindeki yazı önerilmez, kenarını aşan yazı bütün önerilir (`OwnAreas`).
+            let excluded = [settings.region] + watched.filter { !GameAreaPresets.isPreset($0.id) && !OwnAreas.isOwn($0) }.map(\.region)
+            let owns = watched.filter(OwnAreas.isOwn).map(\.region)
             let blocked = phone.map { [ScreenTextDetector.paddedPhone($0)] } ?? []
             Task.detached(priority: .utility) { [weak self] in
-                autoreleasepool { _ = detector.sample(frame, now: capturedAt, excluded: excluded, blocked: blocked) }
+                autoreleasepool { _ = detector.sample(frame, now: capturedAt, excluded: excluded, blocked: blocked, owns: owns) }
                 await MainActor.run { self?.screenTextBusy = false }
             }
         }
@@ -2514,7 +2537,7 @@ final class PhoneModel: ObservableObject {
         // Telefon indirildi (yerindeki sahne değişti): TV'deki telefon kutusu beklemeden kalkar; başka kapanışta kutu kısa süre
         // tutulur, telefon aynı yerde yeniden açılınca yeniden gönderilmez (`PhoneRegionSession.closeHoldMs`; Windows ve Android aynı).
         if tracked?.sampled == true, gamePhoneTracker?.gone == true { regionWatcher?.closePhone() }
-        regionWatcher?.offer(frame, areas: areas, phone: pose)
+        regionWatcher?.offer(frame, areas: areas, phone: pose, capturedAt: capturedAt)
         // Ekranda menü açık (otomatik ekran yazısı menü durumunda): altyazı okunur ama gönderilmez, bekletilir; menü
         // kapanınca bekletilen konuşma satırı gönderilir (MenuHeldSender, #1240). Eskiden menüde altyazı hiç okunmuyordu;
         // menü sanılan anlarda konuşma satırları kayboluyordu.
@@ -2655,12 +2678,25 @@ final class PhoneModel: ObservableObject {
     /// Havuz kuyruğu: uygulama arka plana geçerken gönderilir (iOS sonra uygulamayı askıya alabilir).
     func flushPool() async { await pool.flush() }
 
+    /// Çeviri sonucunun durumu. Çevrimiçi motorun yedeği gerekip dil paketi inmemişse uyarı paket inene dek kalır: motor arada
+    /// bir satırı çevirince kart kalksaydı "İndir"e basılan sistem penceresi de kapanırdı (#1977).
+    private func noteTranslation(_ error: TranslatorError?) {
+        let online = onlineTranslationActive
+        fallbackDownload.lineResult(error, onlineActive: online)
+        translatorStatus = online && fallbackDownload.needed ? .needsDownload : TranslatorStatus.after(error, onlineActive: online)
+    }
+
     func refreshTranslatorStatus() async {
-        if onlineTranslationActive || Showcase.on {
+        let online = onlineTranslationActive
+        // Çevrimiçi motorda dil paketi yalnız yedek gerektiyse sorulur (`FallbackDownload`).
+        if Showcase.on || online && !fallbackDownload.needed {
             translatorStatus = .ready
             return
         }
-        translatorStatus = await Translator.status(source: settings.sourceLanguage, target: settings.targetLanguage)
+        let local = await Translator.status(source: settings.sourceLanguage, target: settings.targetLanguage)
+        // Beklerken motor ya da dil değiştiyse o değişiklik durumu kendisi yeniler.
+        guard online == onlineTranslationActive else { return }
+        translatorStatus = fallbackDownload.status(local: local, onlineActive: online)
     }
 
     /// Deneme modunda seçili motor çeviremezse (dil paketi yok, ağ ya da anahtar yok) örnek satırların hazır çevirisi.
@@ -3150,6 +3186,7 @@ final class PhoneModel: ObservableObject {
     /// Ekran çevrilemedi: nedeni telefonda ve TV'de birkaç saniye görünür.
     private func showScreenFailure(_ error: Error, translator: TextTranslator) {
         guard !Task.isCancelled else { return }
+        if error as? TranslatorError == .needsDownload { noteTranslation(.needsDownload) }
         screenState = .idle
         server.clear()
         let reason: String
@@ -3322,6 +3359,8 @@ final class PhoneModel: ObservableObject {
         } else {
             tvAppUpdate = nil
         }
+        // Sürüm sdb'den okundu: bu Samsung geliştirici bağlantısıyla açılabiliyor (SamsungRemoteRule; Android ile aynı).
+        if target.0 == .samsung { SamsungAppKnowledge.shared.markSdb(host: target.1) }
         saveInstalledTVApp(InstalledTVApp(brand: target.0, host: target.1, port: target.2, version: version, fromPlay: target.0 == .androidTV ? source.fromPlay : nil))
     }
 
@@ -3476,6 +3515,8 @@ final class PhoneModel: ObservableObject {
             tvAppStaleRunning = nil
         }
         saveInstalledTVApp(InstalledTVApp(brand: brand, host: host, port: port, version: version, fromPlay: brand == .androidTV ? fromPlay : nil))
+        // Samsung'a sdb ile kuruldu: bu TV geliştirici bağlantısıyla açılabiliyor (SamsungRemoteRule).
+        if brand == .samsung { SamsungAppKnowledge.shared.markSdb(host: host) }
         if tvAppUpdate?.brand == brand, fromPlay || !Versions.isNewer(tvAppUpdate?.bundled ?? "", than: version) { tvAppUpdate = nil }
         tvAppMissing = false
         // Kurulan TV altyazı hedefi olur (Android'deki TvAppUpdate.installed gibi); yoksa kurulumun 3. adımında "Devam"

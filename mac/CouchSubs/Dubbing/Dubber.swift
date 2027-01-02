@@ -9,6 +9,7 @@ import Foundation
 @MainActor
 final class Dubber {
     private let engine = PocketTTSEngine()
+    private var recentSpeech = RecentSpeech()
     /// "Hızlı" ses: Mac'in kendi Türkçe sesi (Windows'taki Hızlı dublaj; indirme yok).
     private let system = AVSpeechSynthesizer()
     private let server: SubtitleServer
@@ -45,7 +46,7 @@ final class Dubber {
 
     /// Model yüklenir, ilk cümle beklemesin.
     func prepare() {
-        guard voiceEngine == .natural else { return }
+        guard voiceEngine == .natural else { return SystemSpeech.prepare() }
         publishVoices()
         Task { [engine, weak self] in
             do { try await engine.start() } catch { self?.onError?(error.localizedDescription) }
@@ -78,10 +79,6 @@ final class Dubber {
     /// Ayarlardaki "Dinle" düğmesi.
     func preview(_ voice: DubbingVoice) {
         stop()
-        if voiceEngine == .fast {
-            system.speak(SystemSpeech.utterance("Merhaba, oyundaki karakterleri Türkçe seslendireceğim.", voice: voice))
-            return
-        }
         previewVoice = voice
         // Dublaj yalnız Türkçe: arayüz dili ne olursa olsun deneme cümlesi Türkçedir.
         speak([SpokenLine(english: "Listen.", turkish: "Merhaba, oyundaki karakterleri Türkçe seslendireceğim.")])
@@ -102,6 +99,7 @@ final class Dubber {
 
     func shutdown() async {
         stop()
+        recentSpeech = RecentSpeech()
         await engine.stop()
     }
 
@@ -135,10 +133,11 @@ final class Dubber {
         }
         if voiceEngine == .fast {
             // Mac'in kendi sesi: cümle WAV'a çevrilir, doğal sesle aynı yoldan (TV ya da bu Mac) çalar.
-            let utterance = SystemSpeech.utterance(line.turkish, voice: voice)
+            let speech = SystemSpeech.utterance(line.turkish, voice: voice)
             return Task { [system, weak self] in
-                guard let audio = await SystemSpeech.render(utterance, with: system) else {
-                    if !Task.isCancelled { self?.onError?(String(localized: "No Turkish voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content › System Voice › Manage Voices.")) }
+                guard let audio = await SystemSpeech.render(speech, with: system) else {
+                    // Yeni altyazı gelince yarıda bırakılan cümle hata değildir.
+                    if !SystemSpeech.hasTurkishVoice { self?.onError?(String(localized: "No Turkish voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content › System Voice › Manage Voices.")) }
                     return nil
                 }
                 return (audio, preview)
@@ -146,9 +145,13 @@ final class Dubber {
         }
         let text = SpeechText.prepare(line.turkish, emotion: SpeechEmotion.guess(english: line.english))
         let url = URL(string: "http://127.0.0.1:\(serverPort)/voices/\(voice.rawValue).wav")!
-        return Task { [engine, weak self] in
+        return Task { [engine, recentSpeech, weak self] in
             do {
-                return (try await engine.synthesize(text, voice: url).tightened(), preview)
+                if preview { return (try await engine.synthesize(text, voice: url).tightened(), true) }
+                let audio = try await recentSpeech.audio(voice: voice, text: text) {
+                    try await engine.synthesize(text, voice: url).tightened()
+                }
+                return (audio, false)
             } catch {
                 if !Task.isCancelled { await MainActor.run { self?.onError?(error.localizedDescription) } }
                 return nil

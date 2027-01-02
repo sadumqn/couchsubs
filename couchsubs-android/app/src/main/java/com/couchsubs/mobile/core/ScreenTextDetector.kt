@@ -122,6 +122,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         const val MENU_LIFE_MS = 5000L
         /** Menü listesi okunduktan sonra bu kadar süre konuşan adlı satır menüyü bitirmez, menü de süresi dolmuş sayılmaz. */
         const val LIST_MS = 1500L
+        /** Haritanın yazısı son bildirildiğinden bu kadar süre sonra (izleyici durduysa) harita sayılmaz ([noteMap]). */
+        const val MAP_NOTE_MS = 5000L
         /** Konuşma satırı okunduktan sonra bu kadar süre menü durumu açılmaz ([noteDialogue]). */
         const val DIALOGUE_MS = 1500L
         /** Menü durumu: bileşenlerin dışındaki karoların en az bu kadarı bulanık/karartılmış (düşük sapmalı). */
@@ -255,17 +257,34 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         /**
          * Harita düzeninde panelin içindeki (karolarının en az yarısı panelde) alanın bölgesi panelin kenarında biter: bölge
          * yazının karolarından bir karo geniş olduğu için okuma haritaya taşıyor, haritanın yer adları ("Lake Leonida",
-         * "Draper Islan") listeye ve karta karışıyordu (#1365). Panelin dışındaki alana (görev kartı, tuş çubuğu) dokunulmaz.
+         * "Draper Islan") listeye ve karta karışıyordu (#1365). Panelin dışındaki alana (görev kartı, tuş çubuğu) dokunulmaz;
+         * yazısı panelin kenarını aşan alana da ([crossesEdge]).
          */
-        fun clipped(region: CropRegion, tiles: Collection<Int>, panel: MapPanel): CropRegion {
+        fun clipped(region: CropRegion, tiles: Collection<Int>, panel: MapPanel, dark: (Int) -> Boolean): CropRegion {
             val own = tiles.count { tile ->
                 val column = tile % COLUMNS
                 if (panel.left) column < panel.width else column >= COLUMNS - panel.width
             }
-            if (tiles.isEmpty() || own < 0.5 * tiles.size) return region
+            if (tiles.isEmpty() || own < 0.5 * tiles.size || crossesEdge(tiles, panel, dark)) return region
             val edge = panel.width.toDouble() / COLUMNS
             return if (panel.left) region.copy(right = minOf(region.right, edge)) else region.copy(left = maxOf(region.left, 1 - edge))
         }
+
+        /**
+         * Alanın yazısı panelin kenarını aşıyor: en az iki satırda kenarın iki yanındaki karo da alanın ve dıştakinin zemini
+         * de koyu ([dark]). Liste panelin kenarından önce biter, yanındaki yer adı açık haritadadır. GTA 6 haritasının sağındaki
+         * koyu deniz panel sanılıyor, üstüne taşan görev kartı x 0,625'te kesilip açıklaması hiç çevrilmiyordu (CS-4RTRJH).
+         * Mac/iPhone (crossesEdge) ve Windows (CrossesEdge) aynı.
+         */
+        fun crossesEdge(tiles: Collection<Int>, panel: MapPanel, dark: (Int) -> Boolean): Boolean {
+            val inner = if (panel.left) panel.width - 1 else COLUMNS - panel.width
+            val outer = if (panel.left) inner + 1 else inner - 1
+            val own = tiles.toSet()
+            return (0 until ROWS).count { row ->
+                row * COLUMNS + inner in own && row * COLUMNS + outer in own && dark(row * COLUMNS + outer)
+            } >= 2
+        }
+
         /** Aday karoların bileşenleri: 4-komşuluk, ayrıca aynı satırda arada en çok bir boş karo. */
         internal fun components(candidate: BooleanArray): List<List<Int>> {
             val seen = BooleanArray(TILES)
@@ -337,6 +356,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val last = LongArray(WORDS)
         var hasLast = false
         var stableSince = 0L
+        /** Son değişimin görüldüğü karenin zamanı ([update]'in frameAt'i); [stableSince] karenin işlendiği andır. */
+        var changedAt = 0L
         var rejected: LongArray? = null
         /** Karo okununca tuş ipucu ya da görev/HUD yazısı çıktı ([markHud]): menü için sayılmaz. */
         var hud = false
@@ -344,9 +365,15 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val lastInk = LongArray(WORDS)
         var inkSince = 0L
         var rejectedInk: LongArray? = null
+        /** Son örnekteki koyu nokta sayısı ([crossesEdge]). */
+        var dark = 0
     }
 
-    private class Auto(val id: String, var region: CropRegion, var seen: Long, val tiles: MutableSet<Int>, var menu: Boolean = false)
+    private class Auto(
+        val id: String, var region: CropRegion, var seen: Long, val tiles: MutableSet<Int>, var menu: Boolean = false,
+        /** Kendi ek alanın içindeki yazıyla bütünlendi ([whole]). */
+        var grown: Boolean = false,
+    )
 
     private val lock = Any()
     private val tiles = Array(TILES) { Tile() }
@@ -429,6 +456,9 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
     @Volatile var onLog: ((String) -> Unit)? = null
     private val notes = mutableListOf<String>()
     private val areaLog = AutoAreaLog()
+    private var rejectLoggedAt: Long? = null
+    /** Son [update] anı ([Tile.stableSince] ile aynı saat). */
+    private var updatedAt: Long? = null
     private var mapPanelSeen: String? = null
     /** Bu örnekte bulunan harita düzeni ([isMenu]); menü onunla sürer ([MENU_LIFE_MS] dolmaz). */
     private var mapPanelNow: MapPanel? = null
@@ -459,7 +489,7 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
     /** Alanın dışa verilen hâli; harita düzeninde menü alanının bölgesi panelin kenarında biter ([clipped]). */
     private fun Auto.area(): ExtraArea {
         val panel = mapHold.panel
-        val clipped = if (menu && panel != null) clipped(region, tiles, panel) else region
+        val clipped = if (menu && panel != null) clipped(region, tiles, panel) { this@ScreenTextDetector.tiles[it].dark >= POINTS * POINTS / 2 } else region
         return ExtraArea(id, NAME, clipped, auto = true, menu = menu, map = menu && panel != null)
     }
 
@@ -581,14 +611,22 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
     }
 
     /**
-     * Örnek işlenir; önerilen otomatik alanlar döner. [excluded]: altyazı alanı ve kullanıcının ek alanları (oradaki
-     * karolar aday olmaz).
+     * Örnek işlenir; önerilen otomatik alanlar döner. [excluded]: kenar bildirimi ve telefon (oradaki karolar aday olmaz).
+     * [owns]: kullanıcının okunan ek alanları; içlerinde kalan yazı önerilmez, kenarlarını aşan yazı bütün önerilir ([whole]).
+     * [frameAt]: örneğin alındığı karenin zamanı, izleyiciye verilenle aynı ([RegionWatcher.offer]; bkz. [rejected]).
      */
-    fun update(sample: Sample, excluded: List<CropRegion>, now: Long = clock(), subtitle: CropRegion? = null): List<ExtraArea> {
+    fun update(
+        sample: Sample, excluded: List<CropRegion>, now: Long = clock(), subtitle: CropRegion? = null, owns: List<CropRegion> = emptyList(),
+        frameAt: Long = now,
+    ): List<ExtraArea> {
         val result = synchronized(lock) {
-            updateLocked(sample, excluded, now, subtitle).also { areas ->
+            updateLocked(sample, excluded, now, subtitle, owns, frameAt).also { areas ->
                 // Önerilen alan sayısı ([AutoAreaLog], #1654 tanısı): değişince, en çok 5 sn'de bir.
-                areaLog.line(areas.size, menu, mapPanelSeen != null, now)?.let { notes.add(it) }
+                updatedAt = now
+                val places = areas.map { area ->
+                    AutoAreaTrace.Place(area.region, AutoAreaTrace.leftRejected(area.region) { column, row -> tiles[row * COLUMNS + column].rejected != null })
+                }
+                areaLog.line(places.size, menu, mapPanelSeen != null, now, places, tiles.count { it.rejected != null })?.let { notes.add(it) }
             }
         }
         // Tanı satırları kilidin dışında yazılır.
@@ -597,14 +635,21 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         return result
     }
 
-    private fun updateLocked(sample: Sample, excluded: List<CropRegion>, now: Long, subtitle: CropRegion?): List<ExtraArea> {
+    private fun updateLocked(
+        sample: Sample, excluded: List<CropRegion>, now: Long, subtitle: CropRegion?, owns: List<CropRegion>, frameAt: Long,
+    ): List<ExtraArea> {
         val candidate = BooleanArray(TILES)
         val inSubtitle = BooleanArray(TILES)
         val inverse = BooleanArray(TILES)
         val measured = sample.lit.size == TILES
         val dimOnly = BooleanArray(TILES)
+        // Menü dışındaki kuralla da aday olan karolar ([mapTexts]; menü dışında menü kanıtı yalnız bunlar).
+        val plain = BooleanArray(TILES)
         val paper = BooleanArray(TILES)
         val paperInSubtitle = BooleanArray(TILES)
+        // Kendi ek alanların içindeki yazı karoları (menü kanıtı değildir; bkz. [whole]); [innerMenu] yalnız menüde sayılanlar.
+        val inner = BooleanArray(TILES)
+        val innerMenu = BooleanArray(TILES)
         // Basılı sayfanın karoları aday olmaz: ne alan ne menü bileşeni ne de kâğıt kartı ([PrintedPage], #1385).
         val surface = BooleanArray(TILES) { measured && paperSurface(sample.paper[it], sample.paperDeviation[it]) }
         if (sample.paperTone.size == TILES) {
@@ -615,13 +660,17 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val onPage = BooleanArray(TILES) { index -> pageSeen[index]?.let { now - it <= PAGE_HOLD_MS } ?: false }
         pageReach = PrintedPage.reach(onPage)
         // GTA 6 bilgi kutusu (#1897, [InfoBox]): kendi alanıdır, karoları aday olmaz, o durdukça menü açılmaz.
-        noteInfoBox(sample.infoBox, now, excluded + listOfNotNull(subtitle))
+        noteInfoBox(sample.infoBox, now, excluded + listOfNotNull(subtitle), owns)
         val boxed = infoBox?.let { padded(it) }
+        // Harita ekranda ama menü sayılmadı ([noteMap]): yazı menüdeki gibi aranır, alanlar menü alanı sayılmaz.
+        val noted = mapNoted(now)
+        val onMap = noted && !menu
         for (index in 0 until TILES) {
             val tile = tiles[index]
             val at = index * WORDS
             if (!tile.hasLast || distance(sample.masks, at, tile.last, 0) > HAMMING) {
                 tile.stableSince = now
+                tile.changedAt = frameAt
                 tile.hud = false
             }
             val paperLike = measured && paperText(sample.paper[index], sample.paperDeviation[index], sample.ink[index])
@@ -639,6 +688,7 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             val bright = sample.bright[index]
             // Koyu zeminde açık yazı ya da tersi: açık zeminde koyu yazı (menüde seçili satır).
             val dark = sample.dark[index]
+            tile.dark = dark
             val normal = bright in MIN_BRIGHT..MAX_BRIGHT && dark >= MIN_DARK
             // Menüde kontur yazı da (#1268): GTA 6 haritasının tuş listesi ("2D VIEW", "ADD MARKER") ve görev satırı doğrudan
             // açık, desenli haritanın üstünde beyaz harf + koyu kontur; yarı saydam kartın haritaya binen yarısı da yalnız orta
@@ -646,7 +696,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             // Siyah düz panelde soluk, ince yazı da (#1774, Lies of P; [dimText]). Menüde orta tonlu düz kâğıt zeminde koyu
             // yazı da ([paperText], aşağıda: eğitim kartı "Use Belt"). Mac/iPhone ve Windows ile aynı.
             val dim = measured && sample.dimAllowed && dimText(sample.lit[index], dark, sample.darkSum[index])
-            val textLike = normal || (dark in MIN_BRIGHT..MAX_BRIGHT && bright >= MIN_DARK) || dim || (menu && outlined(bright, dark))
+            val textLike = normal || (dark in MIN_BRIGHT..MAX_BRIGHT && bright >= MIN_DARK) || dim ||
+                ((menu || onMap) && outlined(bright, dark))
             inverse[index] = !normal && !dim
             if (now - tile.stableSince < STABLE_MS || tile.rejected != null) continue
             if (onPage[index]) continue
@@ -655,6 +706,11 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             if (excluded.any { x >= it.left && x <= it.right && y >= it.top && y <= it.bottom }) continue
             if (boxed != null && touches(index, boxed)) continue
             val atSubtitle = subtitle != null && x >= subtitle.left && x <= subtitle.right && y >= subtitle.top && y <= subtitle.bottom
+            if (owns.any { touches(index, it) }) {
+                inner[index] = textLike && !atSubtitle
+                innerMenu[index] = textLike || (paperLike && now - tile.inkSince >= STABLE_MS)
+                continue
+            }
             if (!textLike) {
                 if (paperLike && now - tile.inkSince >= STABLE_MS) {
                     paper[index] = true
@@ -665,6 +721,7 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             if (atSubtitle) inSubtitle[index] = true
             candidate[index] = true
             dimOnly[index] = dim && !normal
+            plain[index] = normal || (dark in MIN_BRIGHT..MAX_BRIGHT && bright >= MIN_DARK) || dim
         }
         // Açık zeminli karolar (seçili satır) büyük açık nesneleri (kumanda resmi) etiketlerle birleştirip bileşeni
         // %35'i aşırırsa o bileşen yalnız koyu zeminli karolarıyla yeniden kurulur: etiketler kaybolmaz.
@@ -682,14 +739,15 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         }
         fun only(members: List<Int>, keep: (Int) -> Boolean) =
             components(BooleanArray(TILES).also { mask -> members.forEach { if (keep(it)) mask[it] = true } })
-        fun split(list: List<List<Int>>): List<List<Int>> = joined(list.flatMap { members ->
+        fun pieces(list: List<List<Int>>): List<List<Int>> = list.flatMap { members ->
             if (regionOf(members) != null) return@flatMap listOf(members)
             val normal = if (members.any { inverse[it] }) only(members) { !inverse[it] } else listOf(members)
             normal.flatMap { part -> if (regionOf(part) != null) listOf(part) else only(part, ::flat) }
-        })
+        }
+        fun split(list: List<List<Int>>): List<List<Int>> = joined(pieces(list))
         // Soluk yazı karoları ([dimText]) menü kanıtı sayılmaz: menü kararı eskisi gibi yalnız açık yazı karolarından
         // (karanlık oyun sahnesinin HUD'u, görev yazısı menü sanılıp altyazı bekletilmesin); alan olurlar.
-        val classic = BooleanArray(TILES) { candidate[it] && !dimOnly[it] }
+        val classic = BooleanArray(TILES) { (if (menu) candidate[it] else plain[it]) && !dimOnly[it] }
         val evidenceAll = split(components(classic))
         // Kâğıt zeminli kart (#1774, Lies of P eğitim kartı): kart ([paperCards]) tek başına menü kanıtıdır.
         // Kart yalnız gerçek siyahı olan karede aranır (kararmış arka plan; sıkışık aralıklı yayında gökyüzü kart sanılabiliyordu).
@@ -716,8 +774,9 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         val floor = menuFloor
         // Önceki örnekte menü harita düzeniyle sürüyordu ([MapHold]): düzen bitince menü de biter, menüye girildiğindeki
         // yazılar (görev kartı) menüyü sürdürmez (Mac/iPhone ve Windows gibi; kart haritasız oyun sahnesinde de görünür).
-        val heldByMap = mapPanelNow != null
+        val heldByMap = mapPanelNow != null || heldByNote
         mapPanelNow = null
+        heldByNote = false
         if (spoken) {
             mapHold = MapHold()
             notePanel(null, 0.0)
@@ -742,7 +801,13 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         // Kâğıt kartı yerinde (#1774 g1035, Lies of P "Use Belt"): oyuncu kartı okurken hiçbir şey değişmiyor, menü
         // MENU_LIFE_MS (5 sn) dolunca bitiyor, kartın yazısı çevrilmiyordu. Kart göründükçe menü sürer (Mac/iPhone,
         // Windows ile aynı).
-        if (menu && wasMenu && mapPanelNow == null && cards.isEmpty()) {
+        // Haritanın tuş çubuğu ekrandaysa ([noteMap]) açık menü yan panel olmasa da sürer (CS-37EEVX).
+        if (wasMenu && noted && !spoken && mapPanelNow == null) {
+            menu = true
+            heldByNote = true
+            if (evidence.isNotEmpty()) menuAnchors = evidence.flatten().toSet()
+        }
+        if (menu && wasMenu && mapPanelNow == null && cards.isEmpty() && !heldByNote) {
             // Menünün geçmiş listesi altyazı alanında okunuyor ([noteList]): menü yerinde, süresi dolmaz.
             val listed = listAt?.takeIf { now - it <= LIST_MS } ?: 0L
             val activity = maxOf(menuEnteredAt, menuAnchors.maxOfOrNull { tiles[it].stableSince } ?: menuEnteredAt, listed)
@@ -754,7 +819,10 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         }
         // Altyazı alanındaki yazı bulucuya girmez; menü durumunda ise (altyazı duraklar) menünün oradaki etiketleri de alan olur.
         if (!menu && inSubtitle.any { it }) {
-            for (index in 0 until TILES) if (inSubtitle[index]) candidate[index] = false
+            for (index in 0 until TILES) if (inSubtitle[index]) {
+                candidate[index] = false
+                plain[index] = false
+            }
             all = split(components(candidate))
         }
         // Menüde kâğıt zeminli yazı karoları da aday (#1774, eğitim kartı).
@@ -762,22 +830,31 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
             for (index in 0 until TILES) if (paper[index]) candidate[index] = true
             all = split(components(candidate))
         }
+        val wide = menu || onMap
+        if (noted) all = mapTexts(all, split(components(plain)).filter { members ->
+            members.size >= 2 && members.all { now - tiles[it].stableSince >= WORLD_STABLE_MS } && panel(members, inverse, sample)
+        })
         // Mevcut alanlar: karolarından biri hâlâ adaysa görülmüş sayılır; 700 ms görülmeyen çıkar. Menü kapanınca menü
         // alanı, karoları aday olmaktan çıktığı ilk örnekte hemen kalkar.
-        for (auto in autos) if (auto.tiles.any { candidate[it] }) auto.seen = now
+        if (menu) innerMenu.copyInto(inner)
+        for (auto in autos) if (auto.tiles.any { candidate[it] || inner[it] }) auto.seen = now
         // Menüde gezinirken (seçim çerçevesi kayınca) alanlar 700 ms kuralıyla korunur, kutular yanıp sönmez.
         // Menü durumu süresi dolduğu için bittiyse karoları yerinde dursa da bütün menü alanları kalkar (RegionWatcher
         // çevirilerini TV'den kaldırır). Eskiden alan aday karolarıyla yaşamaya devam ediyor, menü yazısı oyundan kalksa da
         // çevirisi ekranda kalıyordu (#1198; Mac/iPhone, Windows ile aynı).
         autos.removeAll { now - it.seen >= GONE_MS || (it.menu && !menu && (expired || it.seen != now)) }
         // Menüde tek karoluk kısa etiketler ("OFF", "ON") de alan olur.
-        var components = (if (menu) menuColumns(all) else all)
-            .filter { it.size >= if (menu) 1 else 2 }
+        // Kendi alanın kenarını aşan yazı menüde sütunlar birleşmeden bütünlenir: sütun ekranın büyük bölümünü kaplıyorsa yazı
+        // kesik kalmasın. Yalnız bitişik karolar: yakındaki başka yazı (listenin üstündeki sekmeler) aynı yazı sayılmaz.
+        val joined = if (inner.none { it }) emptyList() else pieces(components(BooleanArray(TILES) { candidate[it] || inner[it] }))
+            .filter { text -> text.any { inner[it] } && text.any { candidate[it] } }
+        var components = (if (wide) menuColumns(whole(all, joined, Int.MAX_VALUE) { true }) else all)
+            .filter { it.size >= if (wide) 1 else 2 }
             .mapNotNull { tilesOf -> regionOf(tilesOf)?.let { tilesOf to it } }
             .sortedByDescending { it.first.size }
-        val limit = if (menu) MAX_MENU_AREAS else MAX_AREAS
+        val limit = if (wide) MAX_MENU_AREAS else MAX_AREAS
         // Dünya yazısı elemesi (poster, plaka, tabela): menü dışında bileşen ancak arayüz kanıtıyla alan olur.
-        if (!menu) {
+        if (!wide) {
             val inside = BooleanArray(TILES)
             components.forEach { (members, _) -> members.forEach { inside[it] = true } }
             var outside = 0
@@ -787,11 +864,13 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
                 if (now - tiles[index].stableSince < WORLD_STABLE_MS) moving++
             }
             val cameraMoving = outside > 0 && moving >= CAMERA_MOVING_SHARE * outside
-            components = components.filter { (members, _) ->
+            fun isInterface(members: List<Int>) =
                 // Kamera hareket ederken yerinde kalan yazı arayüzdür; yeni beliren yazı 600 ms sabit kalmalı.
                 (!cameraMoving || members.all { now - tiles[it].stableSince >= WORLD_STABLE_MS }) &&
                     panel(members, inverse, sample)
-            }
+            components = components.filter { (members, _) -> isInterface(members) }
+            if (joined.isNotEmpty()) components = whole(components.map { it.first }, joined, limit, ::isInterface)
+                .mapNotNull { tilesOf -> regionOf(tilesOf)?.let { tilesOf to it } }
         }
         // Her alan bir örnekte en çok bir bileşenle eşleşir: en çok ortak karosu olanla (bölge kesişimi yedek). Büyük bir
         // bileşen yanındaki küçük alanı ele geçirip kendi alanı açılamıyordu (kontrol şemasının orta sütunu).
@@ -818,24 +897,77 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
                 match.tiles.addAll(members)
                 match.seen = now
                 match.menu = menu
+                match.grown = members.any { inner[it] }
             } else if (autos.size < limit) {
-                autos.add(Auto("auto-${++counter}", region, now, members.toMutableSet(), menu))
+                autos.add(Auto("auto-${++counter}", region, now, members.toMutableSet(), menu, grown = members.any { inner[it] }))
             }
         }
         return listOfNotNull(infoBox?.let { ExtraArea(InfoBox.AREA_ID, InfoBox.AREA_NAME, it) }) + autos.map { it.area() }
     }
 
     /**
-     * [RegionWatcher] alanı okudu ama yazı bulamadı ya da yazı gürültüydü: karoları bu görüntüyle reddedilir (görüntü
-     * değişmedikçe aday olmaz), alan çıkar.
+     * Kendi ek alanın kenarını aşan yazının alanı bütün yazıyı kapsar ([OwnAreas], CS-HHF85X: "Bildirim" alanı görev kartının
+     * ortasından geçince otomatik alan kartın yalnız dışarıda kalan yarısını buluyordu). [ranked]: kendi alanların dışında
+     * bulunan alanların karoları; [joined]: içerideki karolarla süren bütün yazılar. Alan değdiği bütüne büyür, ekranın büyük
+     * bölümünü kaplayacaksa bütün yazı ayrı alan olur. Yazının dışarıda kalan ucu tek başına alan olmayacak kadar küçükse bütünü
+     * arayüz yazısıysa ([accepts]; menüde hep) önerilir. Mac/iPhone ve Windows aynı.
      */
-    fun rejected(id: String): Unit = synchronized(lock) {
+    private fun whole(
+        ranked: List<List<Int>>, joined: List<List<Int>>, limit: Int, accepts: (List<Int>) -> Boolean,
+    ): List<List<Int>> {
+        if (joined.isEmpty()) return ranked
+        val result = mutableListOf<List<Int>>()
+        val used = mutableSetOf<Int>()
+        for (area in ranked) {
+            val parts = joined.indices.filter { index -> joined[index].any { it in area } }
+            val inside = parts.flatMap { joined[it] }.toSet()
+            val grown = (area + inside).distinct().sorted()
+            if (parts.isEmpty()) {
+                result.add(area)
+            } else if (regionOf(grown) != null) {
+                // İki dış parça aynı yazının uçları (kendi alan ortasından geçiyor): tek alan.
+                val same = result.indexOfFirst { members -> members.any { it in grown } }
+                val both = if (same < 0) null else (result[same] + grown).distinct().sorted()
+                if (both != null && regionOf(both) != null) result[same] = both else result.add(grown)
+            } else if (parts.all { regionOf(joined[it]) != null }) {
+                // Alan yazının ucunu başka yazıyla (sekmeler) birleştirmiş: bütün yazı kendi alanı olur, kalanı eski alan.
+                (area - inside).takeIf { it.isNotEmpty() }?.let { result.add(it) }
+                parts.filter { it !in used }.forEach { result.add(joined[it]) }
+            } else {
+                result.add(area)
+            }
+            used.addAll(parts)
+        }
+        for (index in joined.indices) {
+            if (index !in used && result.size < limit && regionOf(joined[index]) != null && accepts(joined[index])) result.add(joined[index])
+        }
+        return result.take(limit)
+    }
+
+    /**
+     * [RegionWatcher] alanı okudu ama yazı bulamadı ya da yazı gürültüydü: karoları bu görüntüyle reddedilir (görüntü
+     * değişmedikçe aday olmaz), alan çıkar. [readAt]: okunan karenin zamanı ([update]'in frameAt'i ile aynı saat; bilinmiyorsa
+     * null). O kareden sonra değişen karo okunmadı, reddedilmez: yavaş okuma sürerken aynı yerde açılan yazı (haritadaki görev
+     * kartı, CS-HHF85X) hiç önerilmiyordu. Ret okumayla aynı anda gelseydi karo değişince zaten yeniden aday olurdu. Mac/iPhone
+     * (reject) ve Windows (Reject) aynı.
+     */
+    fun rejected(id: String, readAt: Long? = null): Unit = synchronized(lock) {
         val auto = autos.firstOrNull { it.id == id } ?: return
         val region = auto.region
+        // Okuma sürerken ekrandaki yazı değiştiyse ret yeni yazıya kalır; günlükte görünsün ([AutoAreaTrace], CS-HHF85X).
+        val now = updatedAt
+        if (now != null && rejectLoggedAt?.let { now >= it && now - it < AutoAreaTrace.REJECT_INTERVAL_MS } != true) {
+            AutoAreaTrace.rejectLine(region, auto.tiles.map { now - tiles[it].stableSince })?.let {
+                rejectLoggedAt = now
+                notes.add(it)
+            }
+        }
         for (index in 0 until TILES) {
+            if (readAt != null && tiles[index].changedAt > readAt) continue
             val x = (index % COLUMNS + 0.5) / COLUMNS
             val y = (index / COLUMNS + 0.5) / ROWS
-            if (index in auto.tiles || (x >= region.left && x <= region.right && y >= region.top && y <= region.bottom)) {
+            // Kendi ek alanın içine büyümüş alanın ([whole]) yeri başka yazıların (listenin üstündeki sekmeler) karolarını da kapsar.
+            if (index in auto.tiles || (!auto.grown && x >= region.left && x <= region.right && y >= region.top && y <= region.bottom)) {
                 tiles[index].rejected = tiles[index].last.copyOf()
                 tiles[index].rejectedInk = tiles[index].lastInk.copyOf()
             }
@@ -876,10 +1008,13 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
     private var infoBox: CropRegion? = null
     private val infoTrack = InfoBox.Track()
 
-    /** Bilgi kutusu izlenir; en az yarısı altyazı alanının, kullanıcının ek alanının ya da telefonun içindeyse kendi alanı olmaz. */
-    private fun noteInfoBox(found: TextBox?, now: Long, avoid: List<CropRegion>) {
+    /**
+     * Bilgi kutusu izlenir; en az yarısı altyazı alanının ya da telefonun içindeyse, bütün yazısı kullanıcının ek alanının
+     * içindeyse ([OwnAreas.holdsBox]) kendi alanı olmaz. Ek alanın kenarını aşan kutuyu kendi alanı bütün okur.
+     */
+    private fun noteInfoBox(found: TextBox?, now: Long, avoid: List<CropRegion>, owns: List<CropRegion>) {
         val free = infoTrack.next(found, now)?.let { CropRegion(it.top, it.bottom, it.left, it.right) }?.takeIf { box ->
-            avoid.none { other ->
+            owns.none { OwnAreas.holdsBox(it, box) } && avoid.none { other ->
                 val w = minOf(box.right, other.right) - maxOf(box.left, other.left)
                 val h = minOf(box.bottom, other.bottom) - maxOf(box.top, other.top)
                 w > 0 && h > 0 && w * h >= 0.5 * (box.right - box.left) * (box.bottom - box.top)
@@ -923,6 +1058,44 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
      */
     fun noteList(now: Long = clock()): Unit = synchronized(lock) { listAt = now }
 
+    private var mapNotedAt: Long? = null
+    /** Son örnekte menüyü yalnız haritanın yazısı sürdürdü ([noteMap]): harita bitince menü yeniden kanıtlanır. */
+    private var heldByNote = false
+
+    /**
+     * Haritanın yazısı (tuş çubuğu) ekranda mı ([RegionWatcher.onMap]; CS-37EEVX, CS-M56QGJ). Yanında liste paneli olmayan
+     * haritada harita düzeni ([mapPanel]) bulunmuyor: menü ya hiç açılmıyor ya da oyuncu haritaya hareketsiz bakarken
+     * [MENU_LIFE_MS] dolunca bitiyor, sonradan açılan görev kartı tek başına menüyü açamıyordu. Menü dışında, siyahı yüksek
+     * yakalamada yarı saydam kartın karoları aday olmadığı için kart hiç önerilmiyor ya da ortasından kesiliyordu. Yazı ekranda
+     * durdukça açık menü sürer; menü açılmadıysa yazı menüdeki kuralla aranır ama alanlar menü alanı sayılmaz (türü yazısından
+     * çıkar). Konuşma satırı ([noteDialogue]) ve bilgi kutusu önceliklidir. Mac/iPhone (noteMap) ve Windows (NoteMap) aynı.
+     */
+    fun noteMap(shown: Boolean, now: Long = clock()): Unit = synchronized(lock) { mapNotedAt = if (shown) now else null }
+
+    private fun mapNoted(now: Long): Boolean =
+        mapNotedAt?.let { now - it <= MAP_NOTE_MS } == true && infoBox == null && dialogueAt?.let { now - it <= DIALOGUE_MS } != true
+
+    /**
+     * Haritada menü kuralı (kontur yazı) haritanın yollarını ve kıyılarını da aday yapıyor; görev kartı onlarla ekranın büyük
+     * bölümünü kaplayan tek bileşende kalıp hiç önerilmiyordu (gerçek kare gta6-1717-kart-casa). Böyle kaybolan yazı menü
+     * dışındaki kuralla ([texts]: koyu zeminde açık yazı, arayüz zemini) bulunur: kart menü dışında bulunuyorsa haritada da
+     * bulunur. [all]: menü kuralının bileşenleri. Mac/iPhone ve Windows aynı.
+     */
+    private fun mapTexts(all: List<List<Int>>, texts: List<List<Int>>): List<List<Int>> {
+        val result = all.toMutableList()
+        for (text in texts) {
+            if (regionOf(text) == null || result.any { part -> regionOf(part) != null && part.containsAll(text) }) continue
+            // Yazının bir parçasını taşıyan bileşen bütün yazıya büyür; sığmıyorsa yazı kendi alanı olur.
+            var grown = text
+            result.removeAll { part ->
+                val union = if (part.any { it in text }) (grown + part).distinct().sorted() else null
+                (union != null && regionOf(union) != null).also { if (it) grown = union!! }
+            }
+            result.add(grown)
+        }
+        return result
+    }
+
     /** Çeviri durdu ya da oturum yenilendi: alanlar ve karo durumu sıfırlanır. */
     fun reset() {
         // Kilit sırası [sample] ile aynı: önce örnek kilidi (iç içe değil).
@@ -935,6 +1108,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
 
     private fun resetLocked(): Unit = synchronized(lock) {
         listAt = null
+        mapNotedAt = null
+        heldByNote = false
         infoBox = null
         infoTrack.reset()
         for (index in 0 until TILES) tiles[index] = Tile()
@@ -952,6 +1127,8 @@ class ScreenTextDetector(private val clock: () -> Long = monotonicClock) {
         mapHold = MapHold()
         notes.clear()
         areaLog.reset()
+        rejectLoggedAt = null
+        updatedAt = null
     }
 
     /**
@@ -1403,18 +1580,25 @@ class AutoAreaLog {
     private var last: String? = null
     private var at: Long? = null
 
-    fun line(count: Int, menu: Boolean, map: Boolean, now: Long): String? {
+    /**
+     * [places], [rejected]: satıra eklenen yerler ve reddedilmiş karolar ([AutoAreaTrace], CS-HHF85X). Yerin değişmesi yeni
+     * satır yazdırmaz; bir alanın solunda reddedilmiş karo belirmesi ya da kalkması yazdırır.
+     */
+    fun line(
+        count: Int, menu: Boolean, map: Boolean, now: Long, places: List<AutoAreaTrace.Place> = emptyList(), rejected: Int = 0,
+    ): String? {
         val line = text(count, menu, map)
-        if (line == last) return null
+        val key = line + (if (places.any { it.left > 0 }) ", ret" else "")
+        if (key == last) return null
         if (last == null && count == 0) {
-            last = line
+            last = key
             return null
         }
         val previous = at
         if (previous != null && now >= previous && now - previous < INTERVAL_MS) return null
-        last = line
+        last = key
         at = now
-        return line
+        return line + AutoAreaTrace.places(places, rejected)
     }
 
     /** Oturum sıfırlandı: sonraki açılıştaki "0 alan" yine yazılmaz. */

@@ -35,7 +35,7 @@
     <string name="phase_reconnect_gave_up">The connection to the PS5 kept dropping, so reconnecting stopped. Make sure the PS5 is on and on the same network, then press Reconnect.</string>
     <string name="phase_unreachable">Can\'t reach the PS5. It will reconnect on its own when the PS5 is back on the network.</string>
     <string name="phase_device_network">This phone lost its Wi-Fi connection. It will reconnect on its own when the connection is back.</string>
-    <string name="phase_device_network_stopped">This phone\'s Wi-Fi connection keeps dropping or isn\'t coming back. Move closer to the router, or restart the router and the phone, then press Reconnect.</string>
+    <string name="phase_device_network_stopped">This phone\'s Wi-Fi connection keeps dropping or isn\'t coming back. If you\'re far from the router, move closer; if you\'re near it, connect the phone to its 5 GHz network. If that doesn\'t help, restart the router and the phone, then press Reconnect.</string>
     <string name="phase_console_closed">The PS5 ended Remote Play. This usually happens when the user is switched on the PS5 during the game. Reconnecting…</string>
     <string name="phase_console_rp_crashed">Remote Play on the PS5 has crashed. Turn the PS5 off completely (not rest mode) and back on, then connect again.</string>
     <string name="phase_no_picture">No picture from the PS5. Is Remote Play turned off, or is the PS5 in rest mode? Check, then start translating again.</string>
@@ -50,6 +50,9 @@
     <string name="error_port">The subtitle server could not start (port 8787 is in use). Close any other app that shares subtitles or the screen, then stop translation and start it again. If it keeps happening, restart the phone.</string>
     <string name="server_port_busy">Port 8787 is being used by another app (the TV may not find you); close that app and reopen CouchSubs.</string>
     <string name="error_translation">Translation is unavailable right now; retrying.</string>
+    <string name="free_model_missing">The free translation isn\'t downloaded yet.</string>
+    <string name="free_model_download">Download</string>
+    <string name="free_model_downloading">Downloading…</string>
     <string name="error_model">The free translation model could not be downloaded. Try again and share the error log if it persists.</string>
     <string name="error_model_network">The translation model download failed due to a network issue. Check your connection and DNS/VPN settings, then try again.</string>
     <string name="error_model_storage">There is not enough free storage to download the translation model. Free up space and try again.</string>
@@ -389,7 +392,7 @@
     <string name="subtitle_connected_xbox">Xbox connected</string>
     <string name="subtitle_waiting">Connecting</string>
     <string name="subtitle_screen_note">Keep the phone screen on while you play; translation stops when the screen turns off. Keep it plugged in.</string>
-    <string name="subtitle_screen_gesture_hint">Drag the subtitle up or down; pinch to change the text size.</string>
+    <string name="subtitle_screen_gesture_hint">Tap the screen for the buttons. Drag the subtitle up or down; pinch to change the text size.</string>
     <string name="packs_auto">The pack is chosen automatically when the game opens. Lines not in the pack are translated with your chosen engine. Packs are free; new ones and fixes download automatically.</string>
     <string name="packs_now">now</string>
     <string name="packs_off">off</string>
@@ -716,6 +719,8 @@
     <string name="dubbing_setup">In the game\'s audio settings, turn the dialogue (voice) volume down; keep music and effects. If the game can show speaker names in subtitles, turn them on: every character then speaks with its own voice.</string>
     <string name="dubbing_engine_note">This phone\'s own Turkish voice: speaks at once, nothing to download. Sounds more mechanical.</string>
     <string name="dubbing_no_voice">No Turkish voice is installed on this phone. Add Turkish in the phone\'s text-to-speech settings (Settings › Accessibility › Text-to-speech output).</string>
+    <string name="dubbing_no_male_voice">No male Turkish voice is installed on this phone; male characters speak with a deeper tone of the same voice.</string>
+    <string name="dubbing_no_female_voice">No female Turkish voice is installed on this phone; female characters speak with a higher tone of the same voice.</string>
     <string name="dubbing_output">Play the voice on</string>
     <string name="dubbing_narrator">Narrator and unnamed lines</string>
     <string name="dubbing_partner">Second speaker in dialogue</string>

@@ -222,9 +222,12 @@ protocol StreamControlling: AnyObject {
     var pendingDecodes: Int? { get }
     /// Çözücü kareleri reddediyor (#1803): otomatik ekran yazısı bulucusu seyrekleşir.
     var decoderStrained: Bool { get }
+    /// PS5: oturum sürerken ağa yapılan duyuruda seçilmeyecek bilinen adresler (TV; `NetworkNotice`, #1862).
+    func avoidHosts(_ hosts: [String])
 }
 
 extension StreamControlling {
+    func avoidHosts(_ hosts: [String]) {}
     func setPlayAudio(_ enabled: Bool) {}
     var connectStep: ConnectStep? { nil }
     func useCadence(_ cadence: FrameCadence) {}
@@ -237,11 +240,14 @@ protocol KeeperControlling: AnyObject {
     func start(interval: Duration)
     func stop()
     func reconnect()
+    /// Kullanıcı açılmasını istedi ("Otomatik açmayı dene", "TV'de test et"; `TVKeeper.openNow`).
+    func openNow()
     /// LG: uygulama kapatıldı (kurulumdan sonra); bağlı görünse de bir kez açılır (TVKeeper.reopenApp).
     func reopenApp()
 }
 
 extension KeeperControlling {
+    func openNow() { reconnect() }
     func reopenApp() { reconnect() }
 }
 
@@ -371,10 +377,12 @@ final class LiveServices: AppServices {
             SamsungAppKnowledge.installLog = { TVInstallLog.write($0) }
             let token = SamsungTokenHolder(token: key, onChange: onKey)
             let paired = tv.host
+            let ask = SamsungOpenAsk()
             let locator = TVLocator(tv: tv, connect: { tv in
                 // Adresi değişen TV'de kurulu olduğu bilgisi yeni adrese de geçer (yoksa bekçi listeye bakıp açmayabilir).
                 SamsungAppKnowledge.shared.carry(from: paired, to: tv.host)
                 let client = SamsungClient(tv: tv, token: token.current)
+                client.appConnected = appConnected
                 do {
                     let received = try await client.connect()
                     token.received(received)
@@ -389,11 +397,18 @@ final class LiveServices: AppServices {
             // "resumed" (uygulama çalışıyor ama bağlı değil) 8002'ye düşmez; bağlanmazsa sdb ile kapatılıp açılır (#1248).
             // sdb yeniden bulucunun o anki adresine gider: TV yeni adreste bulununca eskiden çeviri bitene kadar eski adrese
             // gidiyordu (Samsung 55QN70F, 30 Kas; Tizen 9.0 8002'den açmayı yok saydığı için uygulama hiç açılmıyordu).
+            // TV uygulaması bağlıyken ve sdb ile açılan TV'de kısa kesintide 8002 açılmaz, TV izin sormaz (SamsungRemoteRule).
             return TVKeeper(connect: { SamsungLauncher(openWithSdb: { await Self.openSamsungApp(host: locator.current.host, restart: $0) },
                                                        appConnected: appConnected,
                                                        currentHost: { locator.current.host },
+                                                       ask: ask, hasPermission: { !(token.current ?? "").isEmpty },
+                                                       relocate: {
+                                                           guard await locator.relocate() else { return false }
+                                                           SamsungAppKnowledge.shared.carry(from: paired, to: locator.current.host)
+                                                           return true
+                                                       },
                                                        connectRemote: { try await locator.connect() }) },
-                            appId: AppIdentity.samsungAppId, params: params, appConnected: appConnected, onOpenResult: onOpenResult)
+                            appId: AppIdentity.samsungAppId, params: params, appConnected: appConnected, onOpenResult: onOpenResult, ask: ask)
         case .lg:
             break
         }
@@ -510,10 +525,10 @@ final class LiveServices: AppServices {
     }
 
     /// Kurulu TV uygulamasını geliştirici bağlantısıyla (sdb, `was_execute`) açar; `restart` ise önce kapatır (`was_kill`).
-    /// Geliştirici modu kapalıysa, Host PC IP başka bilgisayarınsa ya da TV açmadıysa `.failed`; uygulama zaten çalışıyor
-    /// ve yalnız öne geldiyse `.resumed`.
+    /// Geliştirici modu kapalıysa, Host PC IP başka bilgisayarınsa ya da TV o an ağda değilse `.unreachable`; TV açmadıysa
+    /// `.failed`; uygulama zaten çalışıyor ve yalnız öne geldiyse `.resumed`.
     static func openSamsungApp(host: String, restart: Bool = false) async -> SamsungSdbOpen {
-        guard !host.isEmpty, await isPortOpen(host: host, port: 26101) else { return .failed }
+        guard !host.isEmpty, await isPortOpen(host: host, port: 26101) else { return .unreachable }
         let arguments = ["samsung-open", "--host", host,
                          "--profiles", TVHelper.dataDirectory.appendingPathComponent("samsung").path,
                          "--log", TVInstallLog.file.path] + (restart ? ["--restart"] : [])
@@ -521,7 +536,7 @@ final class LiveServices: AppServices {
         let result = await TVLane.shared.runAsync(host: host, restart ? "kapatıp açma" : "açma", log: { TVInstallLog.write($0) }) {
             try? await TVHelper.run(arguments)
         }
-        return result.map(TVHelper.sdbOpen) ?? .failed
+        return result.map(TVHelper.sdbOpen) ?? .unreachable
     }
 
     /// 5555 ya da bu TV'nin hatırlanan kablosuz hata ayıklama portu yanıt veriyor (yardımcının `wireless.json`'u; AdbWireless).
@@ -973,6 +988,15 @@ final class AppModel: ObservableObject {
     private var historyFile: URL?
     private let historyQueue = DispatchQueue(label: "history.json", qos: .utility)
     @Published var translatorStatus: TranslatorStatus = .ready
+    /// Çevrimiçi motorun yedeği gerekti ama dil paketi inmemiş (#1977); paket inene dek saklanır (iPhone ile aynı).
+    private var fallbackDownload = FallbackDownload() {
+        didSet {
+            guard fallbackDownload != oldValue else { return }
+            defaults.set(fallbackDownload.needed, forKey: StoreKey.fallbackDownload)
+            SubtitleLog.write(fallbackDownload.needed ? "ücretsiz yedek gerekti ama dil paketi indirilmemiş: indirme kartı gösteriliyor"
+                              : "ücretsiz yedeğin dil paketi artık eksik değil")
+        }
+    }
     /// Motorun art arda çeviremediği satırlar; "çeviri yok" uyarısı buna göre gösterilir.
     @Published private(set) var translatorGap = TranslatorGap()
 
@@ -1324,6 +1348,9 @@ final class AppModel: ObservableObject {
         gameChoice.packs = packs
 
         disabledPacks = Set(defaults.stringArray(forKey: StoreKey.disabledPacks) ?? [])
+        // Önceki çalışmada yedek gerekmiş, dil paketi yokmuş: hâlâ yoksa uyarı ana ekranda.
+        fallbackDownload = FallbackDownload(needed: defaults.bool(forKey: StoreKey.fallbackDownload))
+        if fallbackDownload.needed { Task { await refreshTranslatorStatus() } }
         // Paketler ilk altyazıyı bekletmesin diye açılışta arka planda yüklenir.
         let packs = self.packs
         Task.detached(priority: .utility) { [weak self] in
@@ -2345,6 +2372,8 @@ final class AppModel: ObservableObject {
             }
             store.save(result.version, for: StoreKey.tvAppVersion)
             SamsungAppKnowledge.shared.mark(host: tv.host)
+            // sdb ile kuruldu: bu TV geliştirici bağlantısıyla açılabiliyor (SamsungRemoteRule).
+            SamsungAppKnowledge.shared.markSdb(host: tv.host)
             tvApp = .upToDate(result.version)
             if result.installed { await openTVAppAfterInstall(tv) }
         } catch let failure as DevModeFailure where remembered && failure.error == .unreachable {
@@ -2904,7 +2933,7 @@ final class AppModel: ObservableObject {
         var temporary: KeeperControlling?
         forgetSourceSwitch()
         if let keeper {
-            keeper.reconnect()
+            keeper.openNow()
         } else {
             let server = self.server
             let made = services.makeKeeper(tv: tv, key: store.load(String.self, for: StoreKey.tvKey), params: ["server": serverAddress(for: tv), "key": server.accessKey],
@@ -2997,6 +3026,8 @@ final class AppModel: ObservableObject {
 
         // Çevrimiçi motor açıkken ücretsiz motorun durumu sorulmaz: yanlış "çeviri yok" uyarısı çıkıyordu.
         translatorGap.reset()
+        // Dil paketi uyarısı önceki oturumdan sürmez: motor çeviriyorsa canlı akışın yerini almasın.
+        if onlineTranslationActive { translatorStatus = .ready }
         await refreshTranslatorStatus()
         try? await startServer()
         server.sendStyle(settings.style)
@@ -3017,8 +3048,11 @@ final class AppModel: ObservableObject {
             + "yalnızca oyun paketi: \(!demoMode && settings.usesPackOnlySubtitles ? "açık" : "kapalı"), "
             + "görüntü: \(demoMode ? "deneme modu" : xbox != nil ? "Xbox (Beta)" : readsWindow ? "PS Remote Play penceresi" : captureTarget != nil ? "seçilen pencere" : "PS5"), "
             + SubtitleLog.outputSummary(settings) + ", " + SubtitleLog.settingsSummary(settings))
+        if let line = OwnAreas.summary(settings.activeExtraAreas) { SubtitleLog.write(line) }
         // Dinlenen port her oturumda günlüğe (#1709: 8787 başka uygulamadaydı, günlükte görünmüyordu).
         SubtitleLog.write(SubtitleServer.portLogLine(listening: Int(serverPort), busy: serverPortBusy ? Int(AppIdentity.serverPort) : nil))
+        // Wi-Fi bandı ve sinyali: kopan ağın nedeni günlükten okunabilsin (CS-FP6D4M; Windows/Android ile aynı).
+        if let wifi = SetupCheck.wifiLogLine() { SubtitleLog.write(wifi) }
 
         let session: StreamControlling
         if demoMode {
@@ -3120,6 +3154,7 @@ final class AppModel: ObservableObject {
     private func attach(_ session: StreamControlling) {
         inUseRetry.reset()
         deviceNetworkDrop = DeviceNetworkDrop()
+        if let tv { session.avoidHosts([tv.host]) }
         session.onState = { [weak self, weak session] state in
             Task { @MainActor in
                 guard let self, let session, self.session === session else { return }
@@ -3196,6 +3231,7 @@ final class AppModel: ObservableObject {
     func senderAddressChanged(old: [String], new: [String]) {
         guard isRunning else { return }
         TVInstallLog.write(SenderAddressWatcher.line(old: old, new: new))
+        if let wifi = SetupCheck.wifiLogLine() { SubtitleLog.write(wifi) }
         guard keeper != nil else { return }
         keeper?.stop()
         keeper = nil
@@ -3305,7 +3341,9 @@ final class AppModel: ObservableObject {
 
     private func openResult(_ problem: TVOpenProblem?, brand: TVBrand) {
         guard isRunning, tvClients == 0 else { tvOpenProblem = nil; return }
-        tvOpenProblem = TVOpenProblem.shown(problem, brand: brand, hasKey: !(store.load(String.self, for: StoreKey.tvKey) ?? "").isEmpty)
+        tvOpenProblem = TVOpenProblem.shown(problem, brand: brand, hasKey: !(store.load(String.self, for: StoreKey.tvKey) ?? "").isEmpty
+                                                // sdb ile açılan Samsung'da uzaktan kumanda izni gerekmez.
+                                                || (brand == .samsung && SamsungAppKnowledge.shared.opensWithSdb(host: tv?.host)))
         if tvOpenProblem != nil, brand == .samsung { checkHostPcDrift() }
         if tvOpenProblem != nil, brand == .lg { checkLGDevMode() }
     }
@@ -3360,7 +3398,7 @@ final class AppModel: ObservableObject {
         lgDevModeChecked = -1
         forgetSourceSwitch()
         guard isRunning else { return }
-        if let keeper { keeper.reconnect() } else { startKeeper() }
+        if let keeper { keeper.openNow() } else { startKeeper() }
     }
 
     /// Çeviri sürerken bilgisayar ekranı da açık kalsın mı: görüntü bu Mac'teki Remote Play penceresinden okunuyorsa
@@ -3492,7 +3530,7 @@ final class AppModel: ObservableObject {
         do {
             result = try await RegionTranslation.translateOnce(frame, region: region, reader: reader, translator: makeTranslator())
         } catch let error as TranslatorError {
-            translatorStatus = TranslatorStatus.after(error, onlineActive: onlineTranslationActive)
+            noteTranslation(error)
             return (.translatorUnavailable, nil)
         } catch {
             return (.failed, nil)
@@ -3647,7 +3685,7 @@ final class AppModel: ObservableObject {
                     SubtitleLog.write(ScreenTranslateLog.failed("\(type(of: error)): \(error.localizedDescription)",
                                                                 milliseconds: ScreenTranslateLog.elapsedMs(since: started)))
                 }
-                if let self { self.translatorStatus = TranslatorStatus.after(error, onlineActive: self.onlineTranslationActive) }
+                self?.noteTranslation(error)
                 // İzlemenin yenilemesi başarısızsa eski kart kalır; aynı görüntü yeniden denenmez.
                 if refresh { self?.followPhone(in: frame) } else { self?.showScreenFailure(error, translator: translator) }
             } catch {
@@ -4096,7 +4134,7 @@ final class AppModel: ObservableObject {
         // Çevrimiçi motor açıkken yerel yedeğin bu Mac'te olmaması gösterilmez: motorun hatası ayrı uyarıda (#1322).
         pipeline.onTranslationResult = { [weak self] error in
             guard let self else { return }
-            self.translatorStatus = TranslatorStatus.after(error, onlineActive: self.onlineTranslationActive)
+            self.noteTranslation(error)
             if error != nil { self.translatorGap.lineFailed() }
         }
         pipeline.onReadResult = { [weak self] error in self?.noteRead(error) }
@@ -4214,9 +4252,11 @@ final class AppModel: ObservableObject {
         watcher.onLog = { SubtitleLog.write($0) }
         watcher.onTiming = { SubtitleLog.write($0) }
         // Okunup yazısız ya da gürültülü çıkan otomatik alan dedektöre bildirilir (o görüntüde yeniden önerilmez).
-        watcher.onAutoRejected = { [weak self] id in self?.screenTextDetector?.reject(id) }
+        watcher.onAutoRejected = { [weak self] id, readAt in self?.screenTextDetector?.reject(id, readAt: readAt) }
         // Menüde okunan tuş ipucu ya da görev/HUD yazısı menü bileşeni sayılmaz (#1240).
         watcher.onAutoHud = { [weak self] id in self?.screenTextDetector?.markHud(id) }
+        // Haritanın yazısı ekranda durdukça dedektör yazıyı menüdeki gibi arar (CS-37EEVX).
+        watcher.onMap = { [weak self] shown in self?.screenTextDetector?.noteMap(shown, now: SubtitleStabilizer.uptimeMs()) }
         // Konsolun ana ekranı görülünce paketten tanınan oyun bırakılır (#1576: GTA 6'dan Lies of P'ye geçilince GTA 6'nın
         // alanları ve telefon araması sürüyordu). Windows ve Android aynı.
         watcher.onTextRead = { [weak self] text in
@@ -4229,12 +4269,29 @@ final class AppModel: ObservableObject {
         return watcher
     }
 
-    private func refreshTranslatorStatus() async {
-        if onlineTranslationActive {
+    /// Çeviri sonucunun durumu (çeviri sürerken son satırın durumu; dururken bkz. `refreshTranslatorStatus`).
+    private func noteTranslation(_ error: TranslatorError?) {
+        let online = onlineTranslationActive
+        fallbackDownload.lineResult(error, onlineActive: online)
+        translatorStatus = TranslatorStatus.after(error, onlineActive: online)
+    }
+
+    /// Eksik dil paketi çevrimiçi motorda da söylensin mi: yedek gerektiyse (`FallbackDownload`). Çeviri sürerken sorun kartı
+    /// canlı akışın yerine geçtiği için yalnız satır şu an çevrilemiyorsa.
+    private var showsFallbackDownload: Bool {
+        fallbackDownload.needed && (!(isRunning || isStarting) || translatorStatus == .needsDownload)
+    }
+
+    func refreshTranslatorStatus() async {
+        let online = onlineTranslationActive
+        if online, !showsFallbackDownload {
             translatorStatus = .ready
             return
         }
-        translatorStatus = await Translator.status(source: settings.sourceLanguage, target: settings.targetLanguage)
+        let local = await Translator.status(source: settings.sourceLanguage, target: settings.targetLanguage)
+        // Beklerken motor ya da dil değiştiyse o değişiklik durumu kendisi yeniler; çeviri başladıysa satırın sonucu geçerlidir.
+        guard online == onlineTranslationActive, !online || showsFallbackDownload else { return }
+        translatorStatus = fallbackDownload.status(local: local, onlineActive: online)
     }
 
     // MARK: - Çevrimiçi çeviri (DeepL ve yapay zekâ)
@@ -4509,6 +4566,8 @@ final class AppModel: ObservableObject {
         tvPairingRequest = nil
         isRunning = false
         onlineIssue = nil
+        // Yedek bu oturumda gerekti ama dil paketi yoktu: ana ekranda uyarı paket inene dek kalır (#1977).
+        if fallbackDownload.needed { Task { await refreshTranslatorStatus() } }
         sessionState = .disconnected(.stopped)
         reconnectOffer.reset()
         sessionIsConsole = false
@@ -4667,13 +4726,13 @@ final class AppModel: ObservableObject {
             case .rescueFailed(let stall, let failures):
                 SubtitleLog.write("yedek okuyucu da takıldı (\(failures). kez): \(stall.logText); takılan istek iptal edildi; \(failures >= ReadQueue.defaultMaxRescueFailures ? "yedek \(ReadQueue.defaultRescueRetryMs / 1000) sn sonra yeniden denenecek" : "yedek yeniden açılıyor")")
             case .degraded(let stalls):
-                SubtitleLog.write("okuma \(stalls) kez takıldı; \(queue.fastLevelHoldMs / 1000) sn hızlı düzeyde okunacak (Neural Engine yolu bırakıldı), sonra isabetli düzey yeniden denenecek")
-            case .restored(let ms):
-                SubtitleLog.write("hızlı düzeyin süresi doldu (\(ms / 1000) sn); okuma yeniden isabetli düzeyde")
+                SubtitleLog.write("okuma \(stalls) kez takıldı; \(queue.accurateRetryMs / 1000) sn hızlı düzeyde okunacak (Neural Engine yolu bırakıldı), sonra isabetli düzey yeniden denenecek")
+            case .restored, .accurateFailing, .accurateProbeFailed, .primaryFailing, .recoveredFromErrors, .rescueFailing:
+                if let line = event.errorLogText { SubtitleLog.write(line) }
             case .backgroundYielded(let stall, let dropped, let rescued):
                 SubtitleLog.write("altyazı arka plan okumasını bekledi (takılma sayılmadı): \(stall.logText); sıradaki \(dropped) arka plan okuması düşürüldü; \(rescued ? "altyazı bu tur yedekten okunuyor" : "altyazı sırada öne geçti")")
-            case .abandonedFinished(let still):
-                SubtitleLog.write("bırakılan takılı okuma sonunda bitti (bitmeyen bırakılmış okuma: \(still))")
+            case .abandonedFinished(let still, let error):
+                SubtitleLog.write("bırakılan takılı okuma sonunda bitti\(error.map { ", okuyamadı: \($0)" } ?? "") (bitmeyen bırakılmış okuma: \(still))")
             case .abandoned(let ms, let rescued, let cancelled):
                 SubtitleLog.write("takılan okuma bırakıldı, okuyucu yeniden kuruldu: okuma \(ms) ms'dir dönmüyordu\(cancelled ? " (istek iptal edildi)" : ""); \(rescued ? "yeni okuyucu sınanıyor, altyazı yedek okuyucudan sürüyor" : "okuma yeni okuyucuda sürüyor")")
             case .recoveredAfterRebuild(let reads):
@@ -5021,10 +5080,12 @@ final class AppModel: ObservableObject {
             screenTextBusy = true
             // Hazır alanlar (GTA 6 yardım/mesaj köşesi) dışlanmaz: üstlerine taşan yazı (haritanın konum kartı) tek alan
             // olarak bulunur, hazır alan o sırada okunmaz (`RegionWatcher.yieldingPresets`, #1391).
-            let excluded = [settings.region] + watched.filter { !GameAreaPresets.isPreset($0.id) }.map(\.region)
+            // Kullanıcının kendi ek alanı ayrı verilir: içindeki yazı önerilmez, kenarını aşan yazı bütün önerilir (`OwnAreas`).
+            let excluded = [settings.region] + watched.filter { !GameAreaPresets.isPreset($0.id) && !OwnAreas.isOwn($0) }.map(\.region)
+            let owns = watched.filter(OwnAreas.isOwn).map(\.region)
             let blocked = (phone.map { [ScreenTextDetector.paddedPhone($0)] } ?? []) + WindowPicture.outside(picture)
             Task.detached(priority: .utility) { [weak self] in
-                autoreleasepool { _ = detector.sample(frame, now: capturedAt, excluded: excluded, blocked: blocked) }
+                autoreleasepool { _ = detector.sample(frame, now: capturedAt, excluded: excluded, blocked: blocked, owns: owns) }
                 await MainActor.run { self?.screenTextBusy = false }
             }
         }

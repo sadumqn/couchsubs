@@ -197,6 +197,8 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     private bool sawFrame;
     private bool sawText;
     private StabilizerNote? lastNote;
+    /// <summary>Sonuna kırıntı okunduğu günlüğe yazılan son satır; her karede başka okunan kırıntı aynı satırda bir kez yazılır.</summary>
+    private string loggedCrumb = "";
     /// <summary>Altyazı alanında yazı çıkmayan sürenin tanısı (<see cref="QuietReads"/>); sessizlik
     /// <see cref="QuietReads.ReportAfterMs"/> sürerse nedeni günlüğe yazılır (Mac, iPhone, Android ile aynı).</summary>
     private QuietReads quiet = new((clock ?? DefaultClock)());
@@ -438,6 +440,11 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
     private int phoneMisses;
     /// <summary>Açık telefonun ekran ışığı: karanlıkta arama ıskalasa da ışığı tutan telefon bırakılmaz (<see cref="PhoneGlowKeeper"/>, #1443).</summary>
     private readonly PhoneGlowKeeper phoneGlow = new();
+    /// <summary>
+    /// Açık telefonun yerindeki sahne: izleyici gibi, sahne aynıyken ıskalanan ya da yanlış ölçülen telefon bırakılmaz
+    /// (<see cref="PhoneSceneKeeper"/>, #1862).
+    /// </summary>
+    private readonly PhoneSceneKeeper phoneScene = new();
     /// <summary>Günlüğe yazılmış son telefon yazısı (her karede yeniden yazılmasın).</summary>
     private string? loggedPhone;
     /// <summary>
@@ -585,13 +592,16 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                 ScreenPhoneCard.Handset? next;
                 lock (gate)
                 {
+                    // Yerindeki sahne aynıysa kısa ölçülen telefon tutulan yerinde sayılır (izleyiciyle aynı, #1862).
+                    var scene = phoneScene.Observe(found?.Pose, phone?.Pose, captured, pose => GamePhoneGeometry.Scene(frame, pose));
+                    if (scene.Misread) found = phone;
                     // Karanlıkta arama ıskalarsa son yerinde ekranın ışığına bakılır (izleyiciyle aynı eşikler ve süre, #1443).
                     var glowing = phoneGlow.Observe(found?.Pose, phone?.Pose, captured, pose => GamePhoneGeometry.Glow(frame, pose));
                     if (glowing.Began is { } began)
                         Write("telefon karanlıkta ekranının ışığıyla tutuluyor, ekranındaki satırlar altyazı sayılmıyor (ekran "
                               + $"{(int)Math.Round(began.Screen, MidpointRounding.AwayFromZero)}/255, çevresi "
                               + $"{(int)Math.Round(began.Ring, MidpointRounding.AwayFromZero)}/255)");
-                    next = phone = HeldPhone(found, phone, ref phoneMisses, glowing.Holds);
+                    next = phone = HeldPhone(found, phone, ref phoneMisses, glowing.Holds || scene.Holds);
                     (phoneCandidate, phoneCandidateSince) = Candidate(next is null ? weak : null, phoneCandidate, phoneCandidateSince, captured);
                 }
                 PhoneLooked?.Invoke(next is not null);
@@ -851,6 +861,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
                 }
             LogStale(staleTexts);
             subtitleBand.Record(reading, area, English);
+            mission.Hear(reading, area);
             noticesMoved = notices.Observe(edge, now(), [.. cards.Select(entry => entry.Card)]);
             noticeAreas = notices.Areas;
         }
@@ -872,6 +883,17 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         CancellationTokenSource? abandoned = null;
         lock (gate)
         {
+            // Az önce gösterilen satırın sonuna okunan kırıntı ("I'm out! 71"; #1978) çıkarılır: satır kırıntısız okunmuş sayılır.
+            if (stabilizer.HasRereadCrumb(reading.Text))
+            {
+                var crumb = reading.Text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)[^1];
+                reading = reading.WithoutLastToken();
+                if (reading.Text != loggedCrumb)
+                {
+                    loggedCrumb = reading.Text;
+                    Write($"yeniden-okuma: gösterilen satırın sonuna kırıntı (\"{crumb}\") okundu, atıldı: {SubtitleLog.Excerpt(reading.Text)}");
+                }
+            }
             if (!sawText && reading.Text.Trim().Length > 0)
             {
                 sawText = true;
@@ -2200,6 +2222,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             sawFrame = false;
             sawText = false;
             lastNote = null;
+            loggedCrumb = "";
             quiet = new QuietReads(now());
             silence = new SilenceWatch();
             session++;
@@ -2243,6 +2266,7 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
             phoneLookedAt = null;
             phoneMisses = 0;
             phoneGlow.Reset();
+            phoneScene.Reset();
             loggedPhone = null;
             phoneCandidate = null;
             phoneCandidateSince = 0;
@@ -2273,9 +2297,10 @@ public sealed class SubtitlePipeline(ITextReader reader, ITextTranslator transla
         candidate is not null && now >= since && now - since < CandidateHoldMs;
 
     /// <summary>
-    /// <paramref name="glowing"/>: açık telefon son yerinde ekran ışığıyla tutuluyor (<see cref="PhoneGlowKeeper"/>, #1443):
-    /// telefon bırakılmaz, ıskalar <see cref="GamePhoneTracker.MissGrace"/>'te durur; ışık tutmayınca (süre doldu, telefon
-    /// indirildi) ilk ıskada kalkar (izleyiciyle aynı süre).
+    /// <paramref name="glowing"/>: açık telefon son yerinde ekran ışığıyla (<see cref="PhoneGlowKeeper"/>, #1443) ya da
+    /// yerindeki sahneyle (<see cref="PhoneSceneKeeper"/>, #1862) tutuluyor: telefon bırakılmaz, ıskalar
+    /// <see cref="GamePhoneTracker.MissGrace"/>'te durur; tutmayınca (süre doldu, telefon indirildi) ilk ıskada kalkar
+    /// (izleyiciyle aynı süre).
     /// </summary>
     internal static ScreenPhoneCard.Handset? HeldPhone(ScreenPhoneCard.Handset? found, ScreenPhoneCard.Handset? shown, ref int misses,
                                                       bool glowing = false)

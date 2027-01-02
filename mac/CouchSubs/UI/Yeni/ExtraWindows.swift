@@ -81,7 +81,17 @@ enum ReleaseNotes {
     static func load() -> (current: [String], previous: [String]) {
         guard let url = Bundle.main.url(forResource: "surum-notlari", withExtension: "md"),
               let text = try? String(contentsOf: url, encoding: .utf8) else { return ([], []) }
-        return parse(text)
+        let notes = parse(text)
+        return Distribution.isAppStore ? (forAppStore(notes.current), forAppStore(notes.previous)) : notes
+    }
+
+    /// App Store sürümünde yalnız bu uygulamayla ilgili notlar: başka platform ve mağaza adı geçen satırlar gösterilmez
+    /// (App Store incelemesi 2.3.10). "Mac ve Windows" satırları kalır.
+    static func forAppStore(_ lines: [String]) -> [String] {
+        lines.filter { line in
+            !["Android", "Google Play", "Play Store"].contains { line.localizedCaseInsensitiveContains($0) }
+                && (!line.contains("Windows") || line.contains("Mac"))
+        }
     }
 
     static func parse(_ text: String) -> (current: [String], previous: [String]) {
@@ -200,7 +210,7 @@ struct MenuBarPanel: View {
 
     private var subtitle: String {
         let console = model.isXbox ? "Xbox" : model.console.map { $0.name.isEmpty ? "PS5" : $0.name } ?? model.pictureSourceName
-        return [console, model.tv?.name].compactMap { $0 }.joined(separator: " · ")
+        return [console, model.tv?.shownName].compactMap { $0 }.joined(separator: " · ")
     }
 
     private struct MenuRow: View {

@@ -321,10 +321,9 @@ public partial class MainView : UserControl
         {
             var engine = controller.Settings.OnlineEngine;
             OnlineTitle.Text = text.Format("%@ is not translating right now", engine.DisplayName());
-            // Cihaz üstü model kurulu değilse ya da açılamadıysa "ücretsiz çeviri kullanılıyor" denmez: bu arada yalnız
-            // oyun paketleri çevirir (GitHub #1322; Mac ve iPhone ile aynı metin).
-            OnlineReason.Text = state.Describe(engine, text, controller.Settings.LocalAiServer) + " "
-                + text[controller.FreeTranslationWorks ? "Meanwhile the free translation is used." : "The free translation doesn't work on this system, so meanwhile only game packs translate."];
+            // Cihaz üstü model indirilmemişse ya da açılamadıysa "ücretsiz çeviri kullanılıyor" denmez (GitHub #1322, #1977; Mac
+            // ve iPhone ile aynı metinler).
+            OnlineReason.Text = state.Describe(engine, text, controller.Settings.LocalAiServer) + " " + text[controller.OnlineMeanwhile];
         }
         Preview.SetLive(running);
         ShowNotices();
@@ -434,7 +433,7 @@ public partial class MainView : UserControl
             var tone = controller.TvTone == StatusTone.Warning ? StatusTone.Warning : controller.TvClients > 0 || !running ? StatusTone.Good : StatusTone.Idle;
             // TV koptuysa bir dakika "Yeniden bağlanılıyor…" (TV alındısı; Mac ile aynı), sonra "Bekleniyor".
             var more = controller.TvClients > 0 ? null : controller.TvReconnecting ? text["Reconnecting…"] : running ? text["Waiting"] : null;
-            TvTile.Show("TV", controller.Tv?.Name ?? "TV", more, tone, "\uE7F4", IconTone.Amber);
+            TvTile.Show("TV", controller.Tv?.ShownName ?? "TV", more, tone, "\uE7F4", IconTone.Amber);
         }
 
         var packs = GameCatalog.PackShelf(controller.InstalledPacks);

@@ -130,6 +130,7 @@ public final class ScreenTextDetector: @unchecked Sendable {
     public var onLog: ((String) -> Void)?
     private var notes: [String] = []
     private var areaLog = AutoAreaLog()
+    private var rejectLoggedAt: Int?
     /// Soluk görüntünün açılması (`DimTone`, #1385).
     private var tone = DimTone.full()
     /// Görüntü soluk, ekran yazısı aranırken parlaklık açılıyor (`DimTone`; tanı).
@@ -184,11 +185,13 @@ public final class ScreenTextDetector: @unchecked Sendable {
         lock.withLock { lastSample.map { now - $0 >= Self.sampleIntervalMs * pacing } ?? true }
     }
 
-    /// Kareyi örnekler ve alanları günceller. `excluded`: altyazı alanı ve kullanıcının etkin ek alanları (merkezi
-    /// bunların içinde kalan karo aday olmaz). `blocked`: menüde de dışlanan yerler (açık oyun telefonu, bkz.
-    /// `outsidePhone`). Alan listesi değiştiyse true.
+    /// Kareyi örnekler ve alanları günceller. `excluded`: altyazı alanı, görev satırı ve kenar bildirimi (merkezi bunların
+    /// içinde kalan karo aday olmaz). `blocked`: menüde de dışlanan yerler (açık oyun telefonu, bkz. `outsidePhone`).
+    /// `owns`: kullanıcının okunan ek alanları; içlerinde kalan yazı önerilmez, kenarlarını aşan yazı bütün önerilir
+    /// (`whole`). Alan listesi değiştiyse true.
     @discardableResult
-    public func sample(_ frame: CGImage, now: Int, excluded: [CropRegion], blocked: [CropRegion] = []) -> Bool {
+    public func sample(_ frame: CGImage, now: Int, excluded: [CropRegion], blocked: [CropRegion] = [],
+                       owns: [CropRegion] = []) -> Bool {
         guard due(now) else { return false }
         // Nokta örnekleri: kare, her karoya 24x24 piksel düşecek boya (768x432) ara değerlemesiz küçültülür.
         guard let pixels = GamePhonePixels(frame, width: Self.columns * Self.samples, height: Self.rows * Self.samples)
@@ -196,7 +199,11 @@ public final class ScreenTextDetector: @unchecked Sendable {
         defer {
             let pending: [String] = lock.withLock {
                 // Önerilen alan sayısı (`AutoAreaLog`, #1654 tanısı): değişince, en çok 5 sn'de bir.
-                if let line = areaLog.line(count: current().count, menu: menu, map: mapPanelSeen != nil, now: now) {
+                let places = current().map { area in
+                    AutoAreaTrace.Place(region: area.region, left: AutoAreaTrace.leftRejected(area.region) { tiles[$1 * Self.columns + $0].isRejected })
+                }
+                if let line = areaLog.line(count: places.count, menu: menu, map: mapPanelSeen != nil, now: now, places: places,
+                                           rejected: tiles.filter(\.isRejected).count) {
                     notes.append(line)
                 }
                 let list = notes
@@ -221,11 +228,18 @@ public final class ScreenTextDetector: @unchecked Sendable {
             if let last = lastSample, now - last < Self.sampleIntervalMs * pacing { return false }
             lastSample = now
             let before = current()
-            noteInfoBox(found, now: now, avoid: excluded + blocked)
+            noteInfoBox(found, now: now, avoid: excluded + blocked, owns: owns)
             let boxed = infoBox.map { [Self.padded($0)] } ?? []
             var candidate = [Bool](repeating: false, count: tiles.count)
             var paper = [Bool](repeating: false, count: tiles.count)
             var dimOnly = [Bool](repeating: false, count: tiles.count)
+            // Menü dışındaki kuralla da aday olan karolar (`mapTexts`; menü dışında menü kanıtı yalnız bunlar).
+            var plain = [Bool](repeating: false, count: tiles.count)
+            // Harita ekranda ama menü sayılmadı (`noteMap`): yazı menüdeki gibi aranır, alanlar menü alanı sayılmaz.
+            let onMap = mapNoted(now) && !menu
+            // Kendi ek alanların içindeki yazı karoları (menü kanıtı değildir; bkz. `whole`).
+            var inner = [Bool](repeating: false, count: tiles.count)
+            var innerPaper = [Bool](repeating: false, count: tiles.count)
             var surface = [Bool](repeating: false, count: tiles.count)
             var tone = [Double](repeating: 0, count: tiles.count)
             // Basılı sayfanın karoları aday olmaz: ne alan ne menü bileşeni ne de kâğıt kartı (`PrintedPage`, #1385).
@@ -267,16 +281,21 @@ public final class ScreenTextDetector: @unchecked Sendable {
                     let dim = dimAllowed && Self.dimText(m)
                     let textLike = lightOnDark
                         || dim
-                        || (menu && (24...288).contains(dark) && bright >= 144)
-                        || (menu && Self.outlined(bright: bright, dark: dark))
+                        || ((menu || onMap) && (24...288).contains(dark) && bright >= 144)
+                        || ((menu || onMap) && Self.outlined(bright: bright, dark: dark))
                     let allowed = now - tile.stableSince >= Self.stableMs && !tile.isRejected
                         && !onPage[index]
                         // Menü durumunda altyazı alanı dışlanmaz (menü satırları orada da olabilir).
                         && (menu || !Self.excluded(column, row, excluded))
                         && !Self.excluded(column, row, blocked) && !Self.excluded(column, row, boxed)
-                    candidate[index] = textLike && allowed
+                    let owned = Self.excluded(column, row, owns)
+                    let onPaper = !textLike && paperLike && allowed && now - tile.inkSince >= Self.stableMs
+                    candidate[index] = textLike && allowed && (menu || !owned)
                     dimOnly[index] = !lightOnDark && dim
-                    paper[index] = !textLike && paperLike && allowed && now - tile.inkSince >= Self.stableMs
+                    plain[index] = candidate[index] && (lightOnDark || dim)
+                    paper[index] = onPaper && (menu || !owned)
+                    inner[index] = owned && textLike && allowed
+                    innerPaper[index] = owned && onPaper
                     surface[index] = Self.paperSurface(m)
                     tone[index] = m.mean
                 }
@@ -291,30 +310,103 @@ public final class ScreenTextDetector: @unchecked Sendable {
             // Soluk yazı karoları (`dimText`) menü kanıtı sayılmaz: menü kararı eskisi gibi yalnız açık yazı karolarından
             // (karanlık oyun sahnesinin HUD'u, görev yazısı menü sanılıp altyazı bekletilmesin); menüde ve menü dışında
             // alan olurlar.
-            let classic = zip(candidate, dimOnly).map { $0 && !$1 }
+            let classic = zip(menu ? candidate : plain, dimOnly).map { $0 && !$1 }
             let inMenu = isMenu(Self.components(classic) + cards, candidate: classic, now: now, card: !cards.isEmpty)
             if inMenu, paper.contains(true) {
                 candidate = zip(candidate, paper).map { $0 || $1 }
+                inner = zip(inner, innerPaper).map { $0 || $1 }
                 all = Self.components(candidate)
+            }
+            let wide = inMenu || onMap
+            if mapNoted(now) { all = mapTexts(all, plain: plain, now: now) }
+            // Menü durumunda da kendi alanın içindeki yazı ayrıca önerilmez (menü kanıtı yukarıda, eskisi gibi).
+            if inner.contains(true) {
+                candidate = zip(candidate, inner).map { $0 && !$1 }
+                all = Self.components(candidate)
+                if mapNoted(now) { all = mapTexts(all, plain: zip(plain, inner).map { $0 && !$1 }, now: now) }
             }
             // Menü dışında tek karoluk bileşen (kısa etiket, simge) alan olmaz.
             // Menü dışında yalnız arayüz kanıtı olan bileşen alan olur: düz panel zemini ve yerinde sabitlik. Oyun dünyasındaki
             // yazı (poster, plaka, tabela) dokulu zeminde ya da kamerayla kayarak durur, çevrilmez (Windows ile aynı).
-            let components = inMenu ? Self.menuColumns(all) : all.filter { $0.tiles.count >= 2 && isInterface($0.cells, $0.tiles, now: now) }
+            // Kendi alanın kenarını aşan yazı menüde sütunlar birleşmeden bütünlenir: sütun ekranın büyük bölümünü kaplıyorsa
+            // yazı kesik kalmasın.
+            let components = wide ? Self.menuColumns(whole(all, outer: candidate, inner: inner, limit: .max) { _ in true })
+                : all.filter { $0.tiles.count >= 2 && isInterface($0.cells, $0.tiles, now: now) }
             let ranked = components.enumerated()
                 .sorted { ($0.element.tiles.count, -$0.offset) > ($1.element.tiles.count, -$1.offset) }
-                .map(\.element).prefix(inMenu ? Self.menuMaxAreas : Self.maxAreas)
-            update(Array(ranked), candidate: candidate, now: now, inMenu: inMenu)
+                .map(\.element).prefix(wide ? Self.menuMaxAreas : Self.maxAreas)
+            update(wide ? Array(ranked) : whole(Array(ranked), outer: candidate, inner: inner, limit: Self.maxAreas) {
+                       isInterface($0.cells, $0.tiles, now: now)
+                   },
+                   candidate: zip(candidate, inner).map { $0 || $1 }, now: now, inMenu: inMenu, limit: wide ? Self.menuMaxAreas : Self.maxAreas)
             return before != current()
         }
     }
 
+    /// Kendi ek alanın kenarını aşan yazının alanı bütün yazıyı kapsar (`OwnAreas`, CS-HHF85X: "Bildirim" alanı görev kartının
+    /// ortasından geçince otomatik alan kartın yalnız dışarıda kalan yarısını buluyordu). `ranked`: kendi alanların dışında
+    /// (`outer`) bulunan alanlar; içerideki karolarla (`inner`) aynı bileşende olan alan bütün bileşene büyür, ekranın büyük
+    /// bölümünü kaplayacaksa bütün yazı ayrı alan olur. Yazının dışarıda kalan ucu tek başına alan olmayacak kadar küçükse bütünü
+    /// arayüz yazısıysa (`accepts`; menüde hep) önerilir.
+    private func whole(_ ranked: [(cells: Cells, tiles: [Int])], outer: [Bool], inner: [Bool], limit: Int,
+                       accepts: ((cells: Cells, tiles: [Int])) -> Bool) -> [(cells: Cells, tiles: [Int])] {
+        guard inner.contains(true) else { return ranked }
+        // Yalnız bitişik karolar: yakındaki başka yazı (listenin üstündeki sekmeler) aynı yazı sayılmaz.
+        let joined = Self.components(zip(outer, inner).map { $0 || $1 }, whole: true).filter { text in
+            text.tiles.contains { inner[$0] } && text.tiles.contains { outer[$0] }
+        }
+        func item(_ tiles: Set<Int>) -> (cells: Cells, tiles: [Int]) {
+            let columns = tiles.map { $0 % Self.columns }, rows = tiles.map { $0 / Self.columns }
+            return (Cells(left: columns.min()!, top: rows.min()!, right: columns.max()!, bottom: rows.max()!), tiles.sorted())
+        }
+        func fits(_ cells: Cells) -> Bool { Double(cells.area) <= Self.maxShare * Double(tiles.count) }
+        var result: [(cells: Cells, tiles: [Int])] = []
+        var used = Set<Int>()
+        for area in ranked {
+            let parts = joined.indices.filter { index in joined[index].tiles.contains { area.tiles.contains($0) } }
+            let inside = Set(parts.flatMap { joined[$0].tiles })
+            let grown = item(inside.union(area.tiles))
+            if parts.isEmpty {
+                result.append(area)
+            } else if fits(grown.cells) {
+                // İki dış parça aynı yazının uçları (kendi alan ortasından geçiyor): tek alan.
+                if let same = result.firstIndex(where: { $0.tiles.contains { grown.tiles.contains($0) } }),
+                   case let both = item(Set(grown.tiles).union(result[same].tiles)), fits(both.cells) {
+                    result[same] = both
+                } else {
+                    result.append(grown)
+                }
+            } else if parts.allSatisfy({ fits(joined[$0].cells) }) {
+                // Alan yazının ucunu başka yazıyla (sekmeler) birleştirmiş: bütün yazı kendi alanı olur, kalanı eski alan.
+                let rest = Set(area.tiles).subtracting(inside)
+                if !rest.isEmpty { result.append(item(rest)) }
+                result += parts.filter { !used.contains($0) }.map { joined[$0] }
+            } else {
+                result.append(area)
+            }
+            used.formUnion(parts)
+        }
+        for index in joined.indices where !used.contains(index) && result.count < limit && fits(joined[index].cells) && accepts(joined[index]) {
+            result.append(joined[index])
+        }
+        return Array(result.prefix(limit))
+    }
+
     /// Alan okundu ama yazı bulunmadı ya da gürültüydü: karoları bu görüntüde reddedilir (görüntü belirgin değişene dek
-    /// yeniden önerilmez) ve alan çıkar.
-    public func reject(_ id: String) {
+    /// yeniden önerilmez) ve alan çıkar. `readAt`: okunan karenin zamanı (`sample`in `now`'ı ile aynı saat; bilinmiyorsa nil).
+    /// O kareden sonra değişen karo okunmadı, reddedilmez: yavaş okuma sürerken aynı yerde açılan yazı (haritadaki görev
+    /// kartı, CS-HHF85X) hiç önerilmiyordu. Ret okumayla aynı anda gelseydi karo değişince zaten yeniden aday olurdu.
+    /// Windows (Reject) ve Android (rejected) aynı.
+    public func reject(_ id: String, readAt: Int? = nil) {
         lock.withLock {
             guard let index = tracked.firstIndex(where: { $0.id == id }) else { return }
-            for tile in tracked[index].tiles {
+            // Okuma sürerken ekrandaki yazı değiştiyse ret yeni yazıya kalır; günlükte görünsün (`AutoAreaTrace`, CS-HHF85X).
+            if let now = lastSample, rejectLoggedAt.map({ now < $0 || now - $0 >= AutoAreaTrace.rejectIntervalMs }) ?? true,
+               let line = AutoAreaTrace.rejectLine(Self.region(tracked[index].cells), ages: tracked[index].tiles.map { now - tiles[$0].stableSince }) {
+                rejectLoggedAt = now
+                notes.append(line)
+            }
+            for tile in tracked[index].tiles where readAt.map({ tiles[tile].stableSince <= $0 }) ?? true {
                 tiles[tile].rejected = tiles[tile].last
                 tiles[tile].rejectedInk = tiles[tile].lastInk
                 tiles[tile].isRejected = true
@@ -358,15 +450,16 @@ public final class ScreenTextDetector: @unchecked Sendable {
     private var infoBox: CropRegion?
     private var infoTrack = InfoBox.Track()
 
-    /// Bilgi kutusu izlenir; en az yarısı altyazı alanının, kullanıcının ek alanının ya da telefonun içindeyse kendi alanı olmaz.
-    private func noteInfoBox(_ found: TextBox?, now: Int, avoid: [CropRegion]) {
+    /// Bilgi kutusu izlenir; en az yarısı altyazı alanının ya da telefonun içindeyse, bütün yazısı kullanıcının ek alanının
+    /// içindeyse (`OwnAreas.holdsBox`) kendi alanı olmaz. Ek alanın kenarını aşan kutuyu kendi alanı bütün okur.
+    private func noteInfoBox(_ found: TextBox?, now: Int, avoid: [CropRegion], owns: [CropRegion]) {
         let region = infoTrack.next(found, now: now).map { CropRegion(top: $0.top, bottom: $0.bottom, left: $0.left, right: $0.right) }
         let free = region.flatMap { box in
             avoid.contains { other in
                 let w = min(box.right, other.right) - max(box.left, other.left)
                 let h = min(box.bottom, other.bottom) - max(box.top, other.top)
                 return w > 0 && h > 0 && w * h >= 0.5 * (box.right - box.left) * (box.bottom - box.top)
-            } ? nil : box
+            } || owns.contains { OwnAreas.holdsBox($0, box) } ? nil : box
         }
         if (free == nil) != (infoBox == nil) {
             notes.append(free.map { InfoBox.foundLine($0) } ?? InfoBox.goneLine)
@@ -402,10 +495,55 @@ public final class ScreenTextDetector: @unchecked Sendable {
         lock.withLock { listAt = now }
     }
 
+    /// Haritanın yazısı son bildirildiğinden bu kadar süre sonra (izleyici durduysa) harita sayılmaz.
+    public static let mapNoteMs = 5000
+    private var mapNotedAt: Int?
+
+    /// Haritanın yazısı (tuş çubuğu) ekranda mı (`RegionWatcher.onMap`; CS-37EEVX, CS-M56QGJ). Yanında liste paneli olmayan
+    /// haritada harita düzeni (`mapPanel`) bulunmuyor: menü ya hiç açılmıyor ya da oyuncu haritaya hareketsiz bakarken
+    /// `menuLifeMs` dolunca bitiyor, sonradan açılan görev kartı tek başına menüyü açamıyordu. Menü dışında, siyahı yüksek
+    /// yakalamada yarı saydam kartın karoları aday olmadığı için kart hiç önerilmiyor ya da ortasından kesiliyordu. Yazı
+    /// ekranda durdukça açık menü sürer; menü açılmadıysa yazı menüdeki kuralla aranır ama alanlar menü alanı sayılmaz (türü
+    /// yazısından çıkar). Konuşma satırı (`noteDialogue`) ve bilgi kutusu önceliklidir. Windows (NoteMap) ve Android (noteMap)
+    /// aynı.
+    public func noteMap(_ shown: Bool, now: Int) {
+        lock.withLock { mapNotedAt = shown ? now : nil }
+    }
+
+    private func mapNoted(_ now: Int) -> Bool {
+        guard let noted = mapNotedAt, now - noted <= Self.mapNoteMs, infoBox == nil else { return false }
+        return dialogueAt.map { now - $0 > Self.dialogueMs } ?? true
+    }
+
+    /// Haritada menü kuralı (kontur yazı) haritanın yollarını ve kıyılarını da aday yapıyor; görev kartı onlarla ekranın büyük
+    /// bölümünü kaplayan tek bileşende kalıp hiç önerilmiyordu (gerçek kare `gta6-1717-kart-casa`). Böyle kaybolan yazı menü
+    /// dışındaki kuralla (`plain`: koyu zeminde açık yazı, `isInterface`) bulunur: kart menü dışında bulunuyorsa haritada da
+    /// bulunur. `all`: menü kuralının bileşenleri. Windows ve Android aynı.
+    private func mapTexts(_ all: [(cells: Cells, tiles: [Int])], plain: [Bool], now: Int) -> [(cells: Cells, tiles: [Int])] {
+        var result = all
+        for text in Self.components(plain) where text.tiles.count >= 2 && isInterface(text.cells, text.tiles, now: now) {
+            let list = Set(text.tiles)
+            if result.contains(where: { list.isSubset(of: $0.tiles) }) { continue }
+            // Yazının bir parçasını taşıyan bileşen bütün yazıya büyür; sığmıyorsa yazı kendi alanı olur.
+            var grown = text
+            result.removeAll { part in
+                guard part.tiles.contains(where: list.contains) else { return false }
+                let union = Cells(left: min(part.cells.left, grown.cells.left), top: min(part.cells.top, grown.cells.top),
+                                  right: max(part.cells.right, grown.cells.right), bottom: max(part.cells.bottom, grown.cells.bottom))
+                guard Double(union.area) <= Self.maxShare * Double(tiles.count) else { return false }
+                grown = (union, Array(Set(grown.tiles).union(part.tiles)).sorted())
+                return true
+            }
+            result.append(grown)
+        }
+        return result
+    }
+
     /// Çeviri durdu ya da oturum sıfırlandı: alanlar ve karo durumu silinir.
     public func reset() {
         lock.withLock {
             listAt = nil
+            mapNotedAt = nil
             tiles = [Tile](repeating: Tile(), count: tiles.count)
             pageSeen = [Int?](repeating: nil, count: tiles.count)
             pageReach = nil
@@ -422,6 +560,7 @@ public final class ScreenTextDetector: @unchecked Sendable {
             infoTrack = InfoBox.Track()
             notes = []
             areaLog = AutoAreaLog()
+            rejectLoggedAt = nil
             tone.reset()
         }
     }
@@ -797,7 +936,8 @@ public final class ScreenTextDetector: @unchecked Sendable {
         notePanel(panel, quietShare: quietShare)
         // Harita düzeni yerinde: menü sürer (`menuLifeMs` dolmaz, bileşen ve sakin zemin şartı aranmaz); oyuncu haritaya
         // hareketsiz baksa da, harita kayıp kararsa da liste, görev kartı ve tuş çubuğu menü alanı kalır (#1365).
-        if panel != nil {
+        // Haritanın tuş çubuğu ekrandaysa (`noteMap`) açık menü yan panel olmasa da sürer (CS-37EEVX).
+        if panel != nil || (menu && mapNoted(now)) {
             if !menu { menuEnteredAt = now }
             if !components.isEmpty { menuAnchors = Set(components.flatMap(\.tiles)) }
             return true
@@ -969,17 +1109,31 @@ public final class ScreenTextDetector: @unchecked Sendable {
 
     /// Harita düzeninde panelin içindeki (karolarının en az yarısı panelde) alanın bölgesi panelin kenarında biter: bölge
     /// yazının karolarından bir karo geniş olduğu için okuma haritaya taşıyor, haritanın yer adları ("Lake Leonida",
-    /// "Draper Islan") listeye ve karta karışıyordu (#1365). Panelin dışındaki alana (görev kartı, tuş çubuğu) dokunulmaz.
-    static func clipped(_ region: CropRegion, tiles: [Int], panel: (left: Bool, width: Int)) -> CropRegion {
+    /// "Draper Islan") listeye ve karta karışıyordu (#1365). Panelin dışındaki alana (görev kartı, tuş çubuğu) dokunulmaz;
+    /// yazısı panelin kenarını aşan alana da (`crossesEdge`).
+    static func clipped(_ region: CropRegion, tiles: [Int], panel: (left: Bool, width: Int), dark: (Int) -> Bool) -> CropRegion {
         let own = tiles.filter { tile in
             let column = tile % columns
             return panel.left ? column < panel.width : column >= columns - panel.width
         }.count
-        guard !tiles.isEmpty, Double(own) >= 0.5 * Double(tiles.count) else { return region }
+        guard !tiles.isEmpty, Double(own) >= 0.5 * Double(tiles.count), !crossesEdge(tiles, panel: panel, dark: dark) else { return region }
         var region = region
         let edge = Double(panel.width) / Double(columns)
         if panel.left { region.right = min(region.right, edge) } else { region.left = max(region.left, 1 - edge) }
         return region
+    }
+
+    /// Alanın yazısı panelin kenarını aşıyor: en az iki satırda kenarın iki yanındaki karo da alanın ve dıştakinin zemini de
+    /// koyu (`dark`). Liste panelin kenarından önce biter, yanındaki yer adı açık haritadadır. GTA 6 haritasının sağındaki koyu
+    /// deniz panel sanılıyor, üstüne taşan görev kartı x 0,625'te kesilip açıklaması hiç çevrilmiyordu (CS-4RTRJH).
+    /// Windows (CrossesEdge) ve Android (crossesEdge) aynı.
+    static func crossesEdge(_ tiles: [Int], panel: (left: Bool, width: Int), dark: (Int) -> Bool) -> Bool {
+        let inner = panel.left ? panel.width - 1 : columns - panel.width
+        let outer = panel.left ? inner + 1 : inner - 1
+        let own = Set(tiles)
+        return (0..<rows).filter { row in
+            own.contains(row * columns + inner) && own.contains(row * columns + outer) && dark(row * columns + outer)
+        }.count >= 2
     }
 
     /// Harita düzeninin bulunuşu ve bitişi günlüğe bir kez yazılır (`onLog`; #1365 tanısı).
@@ -1000,7 +1154,7 @@ public final class ScreenTextDetector: @unchecked Sendable {
     /// beliren sabit HUD yazıları da menü sanılabiliyor; menü durumu altyazıyı en çok bu kadar susturur.
     public static let menuLifeMs = 5000
 
-    private func update(_ components: [(cells: Cells, tiles: [Int])], candidate: [Bool], now: Int, inMenu: Bool) {
+    private func update(_ components: [(cells: Cells, tiles: [Int])], candidate: [Bool], now: Int, inMenu: Bool, limit: Int) {
         let closed = menu && !inMenu
         menu = inMenu
         // Menü kapandı: menüde bulunan bütün alanlar hemen kalkar (700 ms beklemez).
@@ -1014,7 +1168,7 @@ public final class ScreenTextDetector: @unchecked Sendable {
         for (cells, list) in components {
             var existing = tracked.first { !matched.contains(ObjectIdentifier($0)) && $0.cells.overlap(cells) >= Self.keepOverlap }
             if existing == nil {
-                guard tracked.count < (inMenu ? Self.menuMaxAreas : Self.maxAreas) else { continue }
+                guard tracked.count < limit else { continue }
                 counter += 1
                 let made = Tracked(id: "auto-\(counter)", cells: cells, tiles: list, seen: now)
                 tracked.append(made)
@@ -1043,7 +1197,9 @@ public final class ScreenTextDetector: @unchecked Sendable {
         let boxes = infoBox.map { [ExtraArea(id: InfoBox.areaId, name: InfoBox.areaName, region: $0)] } ?? []
         return boxes + tracked.map {
             var region = Self.region($0.cells)
-            if $0.menu, let panel { region = Self.clipped(region, tiles: $0.tiles, panel: panel) }
+            if $0.menu, let panel {
+                region = Self.clipped(region, tiles: $0.tiles, panel: panel) { tiles[$0].darkCount >= Self.samples * Self.samples / 2 }
+            }
             var area = ExtraArea(id: $0.id, name: Self.areaName, region: region, auto: true)
             area.menu = $0.menu
             area.map = $0.menu && panel != nil
@@ -1150,17 +1306,20 @@ struct AutoAreaLog {
     private var last: String?
     private var at: Int?
 
-    mutating func line(count: Int, menu: Bool, map: Bool, now: Int) -> String? {
+    /// `places`, `rejected`: satıra eklenen yerler ve reddedilmiş karolar (`AutoAreaTrace`, CS-HHF85X). Yerin değişmesi
+    /// yeni satır yazdırmaz; bir alanın solunda reddedilmiş karo belirmesi ya da kalkması yazdırır.
+    mutating func line(count: Int, menu: Bool, map: Bool, now: Int, places: [AutoAreaTrace.Place] = [], rejected: Int = 0) -> String? {
         let line = Self.text(count: count, menu: menu, map: map)
-        guard line != last else { return nil }
+        let key = line + (places.contains { $0.left > 0 } ? ", ret" : "")
+        guard key != last else { return nil }
         if last == nil, count == 0 {
-            last = line
+            last = key
             return nil
         }
         if let at, now >= at, now - at < Self.intervalMs { return nil }
-        last = line
+        last = key
         at = now
-        return line
+        return line + AutoAreaTrace.places(places, rejected: rejected)
     }
 
     static func text(count: Int, menu: Bool, map: Bool) -> String {

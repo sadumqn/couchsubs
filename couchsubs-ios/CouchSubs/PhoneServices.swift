@@ -24,9 +24,12 @@ protocol StreamControlling: AnyObject {
     var pendingDecodes: Int? { get }
     /// Çözücü kareleri reddediyor (#1803): otomatik ekran yazısı bulucusu seyrekleşir.
     var decoderStrained: Bool { get }
+    /// PS5: oturum sürerken ağa yapılan duyuruda seçilmeyecek bilinen adresler (TV; `NetworkNotice`, #1862).
+    func avoidHosts(_ hosts: [String])
 }
 
 extension StreamControlling {
+    func avoidHosts(_ hosts: [String]) {}
     func setPlayAudio(_ enabled: Bool) {}
     var connectStep: ConnectStep? { nil }
     var pendingDecodes: Int? { nil }
@@ -38,6 +41,12 @@ protocol KeeperControlling: AnyObject {
     func start(interval: Duration)
     func stop()
     func reconnect()
+    /// Kullanıcı açılmasını istedi ("Otomatik açmayı dene"; `TVKeeper.openNow`).
+    func openNow()
+}
+
+extension KeeperControlling {
+    func openNow() { reconnect() }
 }
 
 extension StreamSession: StreamControlling {
@@ -222,10 +231,12 @@ final class LivePhoneServices: PhoneServices {
             SamsungAppKnowledge.installLog = { InstallLog.shared.write($0) }
             let token = SamsungTokenHolder(token: key, onChange: onKey)
             let paired = tv.host
+            let ask = SamsungOpenAsk()
             let locator = TVLocator(tv: tv, connect: { tv in
                 // Adresi değişen TV'de kurulu olduğu bilgisi yeni adrese de geçer (yoksa bekçi listeye bakıp açmayabilir).
                 SamsungAppKnowledge.shared.carry(from: paired, to: tv.host)
                 let client = SamsungClient(tv: tv, token: token.current)
+                client.appConnected = appConnected
                 do {
                     let received = try await client.connect()
                     token.received(received)
@@ -240,11 +251,18 @@ final class LivePhoneServices: PhoneServices {
             // "resumed" (uygulama çalışıyor ama bağlı değil) 8002'ye düşmez; bağlanmazsa sdb ile kapatılıp açılır (#1248).
             // sdb yeniden bulucunun o anki adresine gider; TV yeni adreste bulunduysa 8002'den önce sdb orada denenir
             // (Tizen 9.0 8002'den açmayı yok sayıyor; Samsung 55QN70F, 30 Kas; Mac ve Windows ile aynı).
+            // TV uygulaması bağlıyken ve sdb ile açılan TV'de kısa kesintide 8002 açılmaz, TV izin sormaz (SamsungRemoteRule).
             return TVKeeper(connect: { SamsungLauncher(openWithSdb: { await Self.openSamsungApp(host: locator.current.host, restart: $0) },
                                                        appConnected: appConnected,
                                                        currentHost: { locator.current.host },
+                                                       ask: ask, hasPermission: { !(token.current ?? "").isEmpty },
+                                                       relocate: {
+                                                           guard await locator.relocate() else { return false }
+                                                           SamsungAppKnowledge.shared.carry(from: paired, to: locator.current.host)
+                                                           return true
+                                                       },
                                                        connectRemote: { try await locator.connect() }) },
-                            appId: AppIdentity.samsungAppId, params: params, appConnected: appConnected, onOpenResult: onOpenResult)
+                            appId: AppIdentity.samsungAppId, params: params, appConnected: appConnected, onOpenResult: onOpenResult, ask: ask)
         case .lg:
             let locator = TVLocator(tv: tv, connect: { tv in
                 let client = SSAPClient(tv: tv, clientKey: key)
@@ -258,9 +276,9 @@ final class LivePhoneServices: PhoneServices {
     }
 
     /// Kurulu Samsung TV uygulamasını geliştirici bağlantısıyla açar (`restart`: önce kapatır); sdb portu (26101) kapalıysa
-    /// beklemeden `.failed`.
+    /// beklemeden `.unreachable`.
     static func openSamsungApp(host: String, restart: Bool = false) async -> SamsungSdbOpen {
-        guard !host.isEmpty, await DevModeInstaller.isPortOpen(host: host, port: 26101) else { return .failed }
+        guard !host.isEmpty, await DevModeInstaller.isPortOpen(host: host, port: 26101) else { return .unreachable }
         // openApp bloklar (sdb; aynı TV'de kurulum sürüyorsa sırası beklenir, #1223): iş parçacığı havuzunu tıkamasın diye
         // ayrı kuyrukta çalışır.
         return await withCheckedContinuation { continuation in

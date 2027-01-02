@@ -6,17 +6,13 @@ CouchSubs'ın yeni deneme sürümü. Türkçe dil desteği olmayan PS5 oyunları
 
 **Bu sürümde yeni**
 
-- **Yeni ekran düzeni:** Ayarlar sadeleşti: altyazının bütün görünüm ayarları Altyazı'da, TV uygulaması ve TV girişi Cihazlar'daki TV kartında, klavye kısayolları Uygulama'da. Uygulama sürümü Ayarlar'da hep görünüyor. Hata çıkınca Günlüğü Gönder düğmesi hemen yanında. Bilgisayarda ana ekran konsol, TV, oyun ve çeviriyi dört karoda gösteriyor; kurulumda konsol kodu alanı kaydırmadan görünüyor. Telefonda büyük yazı boyutunda taşan ekranlar düzeldi.
-- **Çeviri:** Oyunun dili Fransızca, İspanyolca, Almanca ya da Japoncaysa altyazılar bozulmadan ve gereksiz beklemeden çevriliyor. Bir kartta tek bir yazı çevrilemezse diğerleri yine Türkçe gösteriliyor. Yapay zekâ hizmeti bir kez geç yanıt verirse bir dakika yerine 15 saniye sonra yeniden deneniyor.
-- **Mac ve Windows:** Bağlantı Testi konsolu, çeviriyi ve altyazıyı gerçekten deniyor; olmayan adımda nedenini yazıyor. Kurulumda TV'nin eşleşme kodu artık görünüyor. Oyun paketleri tek tek kapatılıp silinebiliyor, Geçmiş günlere ayrılıyor. Uygulama kapanınca PS5 bağlantısı da kapatılıyor. Altyazının yerini kendiniz ayarlamadıysanız altyazı penceresi oyun penceresinin bulunduğu ekranda açılıyor. Oyunu bir yakalama programının penceresinden okuturken, programın kendi bilgi paneli menü ve harita çevirilerini kapatmıyor.
-- **Mac:** Ekran Kaydı izni eksikse ana ekranda izin kartı çıkıyor.
-- **Windows:** Girişleriniz ve eşleşmeleriniz yedekli saklanıyor, bozulan dosya yüzünden kaybolmuyor. Ekran değişince altyazı penceresi görünen yerde kalıyor.
-- **iPhone ve iPad:** Kurulum bitince çeviri sürerken ekran kilitlenmiyor, uyarılar çeviri ekranında görünüyor. Ağdaki bütün konsollar listeleniyor. Oyunun dilini değiştirmek için çeviriyi durdurmak gerekmiyor.
-- **Android:** Ekrandan çıkınca TV kurulumu yarıda kalmıyor. Çeviri sürerken motor, dil ve paket değişiklikleri hemen uygulanıyor. PS5 eşleşmesindeki hatalar nedenini söylüyor. Eski Android sürümlü telefonlarda TV hata ayıklama iznini her seferinde yeniden sormuyor.
-- **PS4:** Konsol seçiminde artık PS5 / PS4 yazıyor; PS4 de aynı seçenekten kuruluyor.
-- **Türkçe seslendirme (Windows):** Doğal sesleri işlemcisi desteklemeyen bilgisayarlarda anlaşılmaz bir hata kodu yerine nedeni ve ne yapılacağı yazıyor.
-- **Google TV ve Android TV:** TV uygulamasını TV'nin mağazasından kurduysanız mağazada olmayan bir güncelleme artık önerilmiyor. Kurulum ekranı mağazayı dakikalarca beklemiyor.
-- **TV uygulaması:** Samsung TV'de bağlı olmayan HDMI girişi açılmıyor. TV'de seçilen giriş telefonda ve bilgisayarda da kaydediliyor. Yönergeler sayı tuşu olmayan kumandalara da uyuyor.
+- **PS5 ve PS4 bağlantısı:** Uzun oyunlarda görüntünün aniden donup yarım dakika kadar sonra geri gelmesine yol açan bir hata giderildi. Telefonunuz ya da bilgisayarınız birkaç saniye zorlanınca bağlantı artık baştan kurulmuyor. PS5'e yeniden bağlanırken uygulama "kullanımda" hatasına takılmıyor, görüntü daha çabuk geliyor.
+- **Mac ve iPhone:** Yazı tanıma arka arkaya hata verirse altyazı artık kesilmiyor, okuma hızlı düzeyde sürüyor. macOS 27.3.1'de bazı Mac'lerde altyazı iki dakika sonra tamamen duruyordu.
+- **Windows ve Android:** Arka arkaya hata veren yazı tanıma kendiliğinden yeniden başlıyor.
+
+**beta.136'da gelenler:** TV'de takılı kalan çeviriler, GTA 6'nın görev yazısı, haritası ve bilgi kutuları, erkek karakterlere erkek sesi, cihazın kendi ağı kopunca doğru uyarı, Mac'te pencereden okurken çökme düzeltmesi, Windows'ta Xbox'tan daha net okuma.
+
+**beta.135'te gelenler:** Yeni ekran düzeni ve sade ayarlar, gerçek Bağlantı Testi, Fransızca, İspanyolca, Almanca ve Japonca oyunlar, TV uygulamasının mağazadan güncellenmesi, PS5 / PS4 seçimi.
 
 **beta.134'te gelenler:** Google TV / Android TV Play Store kurulumunda kapalı kalan düğmeler, GTA 6 mesaj kartı aydınlık sahnede, desenli sayfalardaki uzun açıklamalar.
 
